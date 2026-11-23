@@ -928,7 +928,7 @@ def test_grid_generation_memory():
         "import warnings\n"
         "warnings.simplefilter('ignore')\n"
         "from zoidberg import unstructured as us\n"
-        "us.make_test_grid('bout_mms', 16)\n"
+        "us.make_test_grid('bout_mms', 16, k2=True)\n"
         "line = [l for l in open('/proc/self/status') if l.startswith('VmHWM')][0]\n"
         "print(int(line.split()[1]))\n"
     )
@@ -959,7 +959,8 @@ def test_grid_generation_memory_scaling():
         "    return [int(l.split()[1]) for l in open('/proc/self/status')\n"
         "            if l.startswith(key)][0]\n"
         "base = st('VmRSS')\n"
-        "_, data, _ = us.make_test_grid('bout_mms_cyl_sheared', int(sys.argv[1]))\n"
+        "_, data, _ = us.make_test_grid('bout_mms_cyl_sheared', int(sys.argv[1]),\n"
+        "                               k2=True)\n"
         "print(int(data['total_cells']), st('VmHWM') - base)\n"
     )
     per_cell = {}
@@ -1013,7 +1014,7 @@ def test_parallel_planes_identical():
     results = []
     for processes in (1, 3):
         _, data, _ = us.make_unstructured_grid(
-            None, planes, field, ny=4, Ly=1.0, processes=processes
+            None, planes, field, ny=4, Ly=1.0, processes=processes, k2=True
         )
         results.append(data)
     assert results[0].keys() == results[1].keys()
