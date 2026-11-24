@@ -348,6 +348,14 @@ def test_dagp_stable():
         assert ev.real.max() < 1e-8 * np.abs(ev.real).max()
 
 
+def test_nonuniform_planes_refused():
+    # The maps trace one plane spacing, so the planes must be uniform in y
+    pol = us.UnstructuredPoloidalGrid.slab(4, 4, 1.0, 1.0)
+    us.UnstructuredGrid(pol, [0.0, 0.25, 0.5, 0.75], 1.0)
+    with pytest.raises(ValueError, match="uniformly spaced"):
+        us.UnstructuredGrid(pol, [0.0, 0.2, 0.5, 0.75], 1.0)
+
+
 def test_dirichlet_walls_layout_and_order():
     # Wall nodes go into the x guard cells and get no divergence row; with
     # exact wall values the operator is second order on the evolving nodes
@@ -1407,7 +1415,7 @@ def test_field_attributes_in_grid_data():
     # written at the unknowns, as for structured grids
     field = zbfield.Slab(By=1.0, Bz=0.1, Bzprime=0.0)
     field.attributes = {"psi": lambda R, Z, phi: R**2 + Z + phi}
-    grid = us.UnstructuredGrid(strip(nR=8, nZ=8), np.linspace(0, 1, 4), 4.0)
+    grid = us.UnstructuredGrid(strip(nR=8, nZ=8), np.linspace(0, 1, 4), 4 / 3)
     data, _ = us.build_grid_data(grid, field, k2=False)
     R, Z = data["R"][..., 0], data["Z"][..., 0]
     y = np.broadcast_to(grid.ycoords, R.shape)

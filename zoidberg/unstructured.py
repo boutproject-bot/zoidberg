@@ -1191,6 +1191,11 @@ class UnstructuredGrid:
     def __post_init__(self):
         self.ycoords = np.asarray(self.ycoords, dtype=float)
         ny = len(self.ycoords)
+        if ny > 1:
+            # The maps trace one plane spacing (dy) to the next plane
+            spacing = np.diff(np.append(self.ycoords, self.ycoords[0] + self.Ly))
+            if not np.allclose(spacing, spacing[0]):
+                raise ValueError("The planes must be uniformly spaced in y")
         if isinstance(self.poloidal, UnstructuredPoloidalGrid):
             self._planes = [self.poloidal] * ny
         else:
