@@ -1176,7 +1176,8 @@ class UnstructuredGrid:
     ``poloidal`` is either one :class:`UnstructuredPoloidalGrid` (used for
     every plane) or a list of ``ny`` grids with the same ``n_nodes`` (and,
     with ``dirichlet_walls``, the same wall nodes); their triangulations may
-    differ (e.g. from :func:`gmsh_planes`).
+    differ (e.g. from :func:`gmsh_planes`). The planes ``ycoords`` must be
+    uniformly spaced over the period ``Ly``.
     """
 
     poloidal: object
@@ -1196,7 +1197,7 @@ class UnstructuredGrid:
         if ny > 1:
             # The maps trace one plane spacing (dy) to the next plane
             spacing = np.diff(np.append(self.ycoords, self.ycoords[0] + self.Ly))
-            if not np.allclose(spacing, spacing[0]):
+            if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0.0):
                 raise ValueError("The planes must be uniformly spaced in y")
         if isinstance(self.poloidal, UnstructuredPoloidalGrid):
             self._planes = [self.poloidal] * ny
@@ -1221,7 +1222,8 @@ class UnstructuredGrid:
             warnings.warn(
                 f"{self.n_interior} evolving nodes is not a multiple of "
                 f"{self.multiple_of}: BOUT++ can only use NXPE in {valid} "
-                "(NXPE must divide the number of evolving nodes, and each processor needs at least MXG of them). To allow "
+                "(NXPE must divide the number of evolving nodes, and each "
+                "processor needs at least MXG of them). To allow "
                 f"NXPE = {self.multiple_of}, mesh with "
                 f"gmsh_planes(..., multiple_of={self.multiple_of}, "
                 f"dirichlet_walls={self.dirichlet_walls})",
