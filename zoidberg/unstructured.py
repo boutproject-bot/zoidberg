@@ -1139,8 +1139,8 @@ class UnstructuredPoloidalGrid:
         return out + (info,)
 
     def in_domain(self, pos, tol=1e-9):
-        """True where positions lie inside the meshed domain, or within
-        ``tol*h`` of it. Uses a barycentric test against the triangles whose
+        """True where positions lie inside the meshed domain: a barycentric
+        test, with tolerance ``10*tol``, against the (up to) 12 triangles whose
         centroids are nearest to each point (periodic-aware)."""
         pos = np.atleast_2d(np.asarray(pos, dtype=float))
         if np.all(np.isfinite(self.period)):
@@ -1577,6 +1577,9 @@ def _max_real_eigenvalue(L, dense_limit=4096):
             ev = eigs(L, k=6, which="LR", return_eigenvectors=False, maxiter=20 * n)
         except ArpackNoConvergence as err:
             ev = err.eigenvalues
+    if ev.size == 0:
+        warnings.warn("No eigenvalue converged: stability not verified", stacklevel=2)
+        return np.inf
     return float(np.max(ev.real)) / scale
 
 
