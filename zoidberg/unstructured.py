@@ -21,8 +21,10 @@ Layout ("nodes along x")
     references them. Their geometric fields are copies of the nearest
     node, so all values are finite. BOUT++ splits the evolving nodes evenly
     between the ``NXPE`` processors in x, so ``NXPE`` must divide their
-    number. With the default ``multiple_of`` = 4, NXPE in {1, 2, 4} always
-    works; other counts only give a warning with the valid ``NXPE`` values.
+    number, and with ``NXPE > 1`` each processor needs at least ``MXG`` of
+    them. With the default ``multiple_of`` = 4, NXPE in {1, 2, 4} is valid
+    while ``evolving nodes / NXPE >= MXG``; other counts only give a warning
+    with the valid ``NXPE`` values.
     Nodes are sorted in Morton (Z-order) to improve locality.
 
 Dirichlet walls (optional, ``dirichlet_walls=True``)
@@ -1210,11 +1212,16 @@ class UnstructuredGrid:
         if self.n_interior % self.multiple_of != 0:
             # Only a restriction of the processor split: BOUT++ needs NXPE to
             # divide the number of evolving nodes (and checks it at start-up)
-            valid = [d for d in range(1, 129) if self.n_interior % d == 0]
+            valid = [
+                d
+                for d in range(1, 129)
+                if self.n_interior % d == 0
+                and (d == 1 or self.n_interior // d >= self.MXG)
+            ]
             warnings.warn(
                 f"{self.n_interior} evolving nodes is not a multiple of "
                 f"{self.multiple_of}: BOUT++ can only use NXPE in {valid} "
-                "(NXPE must divide the number of evolving nodes). To allow "
+                "(NXPE must divide the number of evolving nodes, and each processor needs at least MXG of them). To allow "
                 f"NXPE = {self.multiple_of}, mesh with "
                 f"gmsh_planes(..., multiple_of={self.multiple_of}, "
                 f"dirichlet_walls={self.dirichlet_walls})",
