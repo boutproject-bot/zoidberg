@@ -1581,7 +1581,7 @@ def _max_real_eigenvalue(L, dense_limit=4096):
             ev = err.eigenvalues
     if ev.size == 0:
         warnings.warn("No eigenvalue converged: stability not verified", stacklevel=2)
-        return np.inf
+        return np.nan
     return float(np.max(ev.real)) / scale
 
 
@@ -1754,10 +1754,14 @@ def _plane_dagp(
                     (w_grad.ravel(), (rows, inds.ravel())), shape=(nfp, n)
                 )
                 max_re = _max_real_eigenvalue(div @ grad)
-                if max_re <= stability_tol or 2 * beta > max_stabilisation:
+                if (
+                    not np.isfinite(max_re)  # not verified (warned)
+                    or max_re <= stability_tol
+                    or 2 * beta > max_stabilisation
+                ):
                     break
                 beta *= 2
-            if max_re > stability_tol:
+            if np.isfinite(max_re) and max_re > stability_tol:
                 warnings.warn(
                     f"Perpendicular operator still has growing modes "
                     f"(max Re = {max_re:.2g} * norm) with beta = {beta}"

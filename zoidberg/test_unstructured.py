@@ -348,6 +348,20 @@ def test_dagp_stable():
         assert ev.real.max() < 1e-8 * np.abs(ev.real).max()
 
 
+def test_stability_check_without_converged_eigenvalues(monkeypatch):
+    # ARPACK without any converged eigenvalue: warn, result not a number
+    import scipy.sparse
+    import scipy.sparse.linalg as sla
+
+    def no_convergence(*args, **kwargs):
+        raise sla.ArpackNoConvergence("none", np.array([]), np.array([]))
+
+    monkeypatch.setattr(sla, "eigs", no_convergence)
+    L = scipy.sparse.identity(8, format="csr")
+    with pytest.warns(UserWarning, match="not verified"):
+        assert np.isnan(us._max_real_eigenvalue(L, dense_limit=0))
+
+
 def test_nonuniform_planes_refused():
     # The maps trace one plane spacing, so the planes must be uniform in y
     pol = us.UnstructuredPoloidalGrid.slab(4, 4, 1.0, 1.0)
