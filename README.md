@@ -8,7 +8,8 @@ parallel to a magnetic field.
 
 `zoidberg.unstructured` generates FCI grids in which every poloidal plane
 is an unstructured triangle mesh. It writes the parallel maps, the
-perpendicular diffusion operator and, by default, the flux-reconstructed
+perpendicular diffusion operator and, by default for meshes whose unknowns
+are the dual-cell centroids (as from gmsh), the flux-reconstructed
 conservative parallel divergence (K2) for BOUT++'s unstructured FCI
 support. Meshing with gmsh needs the optional dependencies:
 
