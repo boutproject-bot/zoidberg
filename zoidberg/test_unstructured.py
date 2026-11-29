@@ -362,6 +362,50 @@ def test_stability_check_without_converged_eigenvalues(monkeypatch):
         assert np.isnan(us._max_real_eigenvalue(L, dense_limit=0))
 
 
+@pytest.mark.parametrize("perp_walls", [True, False])
+def test_stability_check_uses_written_block(perp_walls):
+    # With Dirichlet walls the operator that BOUT++ evolves is the block of
+    # the written matrices between evolving cells (wall values are fixed,
+    # wall rows are not written). The stability check must report the
+    # rightmost eigenvalue of that block, relative to its infinity norm.
+    # Reference: dense eigenvalues of the block assembled from the file arrays
+    from scipy.sparse import csr_matrix
+
+    pol = us.UnstructuredPoloidalGrid.slab(
+        17,
+        16,
+        1.0,
+        1.0,
+        R0=0.0,
+        jitter=0.2,
+        jitter_dirs="rz",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=23,
+        r_on_walls=True,
+    )
+    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
+    field = zbfield.Slab(Bz=0.0, Bzprime=0.0)
+    data, stats = us.build_grid_data(grid, field, perp_walls=perp_walls)
+    nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
+
+    def mat(name, shape):
+        return csr_matrix(
+            (
+                data[f"dagp_us_{name}_weights"],
+                data[f"dagp_us_{name}_columns"],
+                data[f"dagp_us_{name}_rows"],
+            ),
+            shape=shape,
+        )
+
+    ev = data["cell_number"][grid.node_x[grid.interior], 0, 0]
+    L = (mat("div", (nc, nfp)) @ mat("gradp", (nfp, nc)))[ev][:, ev].toarray()
+    ref = np.linalg.eigvals(L).real.max() / np.abs(L).sum(axis=1).max()
+    assert ref <= 1e-10  # no growing mode in what BOUT++ evolves
+    assert abs(stats["dagp"]["max_re"] - ref) <= 1e-12, (stats["dagp"], ref)
+
+
 def test_nonuniform_planes_refused():
     # The maps trace one plane spacing, so the planes must be uniform in y
     pol = us.UnstructuredPoloidalGrid.slab(4, 4, 1.0, 1.0)

@@ -1604,6 +1604,8 @@ def _plane_dagp(
     cylindrical=False,
     value_order=None,
     value_extra=4,
+    evolving=None,
+    perp_walls=True,
 ):
     """Per-plane CSR blocks (local node / face-point numbering).
 
@@ -1619,7 +1621,10 @@ def _plane_dagp(
     real part on irregular meshes, so explicit or implicit time stepping
     diverges. Starting from ``beta = stabilisation``, beta is doubled (up to
     ``max_stabilisation``) until the operator with a = 1 has no eigenvalue
-    with real part above ``stability_tol`` times its norm.
+    with real part above ``stability_tol`` times its norm. That operator is
+    the block that BOUT++ evolves: with Dirichlet walls (``evolving``: mask of
+    the evolving nodes) only evolving rows and columns, without the face
+    points that :func:`dagp_unstructured` drops (``perp_walls``).
 
     The fits use ``num_coefs(order) + extra`` nodes (default ``extra = 16``;
     order 4 is the default from :func:`build_grid_data`).
@@ -1747,12 +1752,21 @@ def _plane_dagp(
                 ),
                 shape=(n, nfp),
             )
+            # Evolving block: wall rows dropped, wall values fixed (their
+            # columns only add a source), dropped face points removed
+            ev = np.ones(n, dtype=bool) if evolving is None else evolving
+            kept = (ev[fi] | ev[fj]) if perp_walls else (ev[fi] & ev[fj])
+            block = not (ev.all() and kept.all())
+            if block:
+                div = div[ev][:, kept]
             beta = stabilisation
             while True:
                 w_grad = np.vstack([w_grad_q, beta * s_grad])
                 grad = csr_matrix(
                     (w_grad.ravel(), (rows, inds.ravel())), shape=(nfp, n)
                 )
+                if block:
+                    grad = grad[kept][:, ev]
                 max_re = _max_real_eigenvalue(div @ grad)
                 if (
                     not np.isfinite(max_re)  # not verified (warned)
@@ -1885,7 +1899,13 @@ def dagp_unstructured(
     # planes at once.
     remaining = Counter(id(grid.plane(y)) for y in range(grid.ny))
     cache = {}
-    plane_kwargs = dict(order=order, strict=strict, **plane_options)
+    plane_kwargs = dict(
+        order=order,
+        strict=strict,
+        evolving=interior,
+        perp_walls=perp_walls,
+        **plane_options,
+    )
     # First plane index of each distinct poloidal grid, in order of use
     first_use = sorted(
         {id(grid.plane(y)): y for y in reversed(range(grid.ny))}.values()
