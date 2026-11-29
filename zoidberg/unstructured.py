@@ -1585,6 +1585,15 @@ def _max_real_eigenvalue(L, dense_limit=4096):
     return float(np.max(ev.real)) / scale
 
 
+def _kept_face_points(evolving, fi, fj, perp_walls):
+    """Face points that :func:`dagp_unstructured` writes: those of a face
+    with an evolving node, or, with ``perp_walls=False``, of a face between
+    two evolving nodes."""
+    if perp_walls:
+        return evolving[fi] | evolving[fj]
+    return evolving[fi] & evolving[fj]
+
+
 def _drop_trees(pol):
     """Drop the search trees of ``pol``, which depend on its scaling ``pol.h``."""
     pol._kdtree = None
@@ -1755,7 +1764,7 @@ def _plane_dagp(
             # Evolving block: wall rows dropped, wall values fixed (their
             # columns only add a source), dropped face points removed
             ev = np.ones(n, dtype=bool) if evolving is None else evolving
-            kept = (ev[fi] | ev[fj]) if perp_walls else (ev[fi] & ev[fj])
+            kept = _kept_face_points(ev, fi, fj, perp_walls)
             block = not (ev.all() and kept.all())
             if block:
                 div = div[ev][:, kept]
@@ -1973,9 +1982,7 @@ def dagp_unstructured(
             else:
                 cache.pop(key, None)
 
-            keep = interior[b["fi"]] | interior[b["fj"]]
-            if not perp_walls:
-                keep = interior[b["fi"]] & interior[b["fj"]]
+            keep = _kept_face_points(interior, b["fi"], b["fj"], perp_walls)
             cells = cell_number[grid.node_x, y, 0]
             nfp = int(np.sum(keep))
             rows = offset + np.arange(nfp)
