@@ -1213,7 +1213,7 @@ class UnstructuredGrid:
             raise ValueError("All planes must have the same number of nodes")
         self.n_nodes = n.pop()
         for p in self._planes:
-            made_with = p._planes_dirichlet_walls
+            made_with = getattr(p, "_planes_dirichlet_walls", None)
             if made_with is not None and made_with != self.dirichlet_walls:
                 warnings.warn(
                     f"The planes were made with gmsh_planes(dirichlet_walls="
@@ -1227,7 +1227,7 @@ class UnstructuredGrid:
                     )
                     + ". Pass the same dirichlet_walls to gmsh_planes and to "
                     "UnstructuredGrid / make_unstructured_grid",
-                    stacklevel=2,
+                    stacklevel=3  # the caller (past the dataclass __init__),
                 )
                 break
         self._layout()

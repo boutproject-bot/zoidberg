@@ -781,7 +781,9 @@ def test_gmsh_planes_node_count_without_dirichlet_walls():
     shapes = [_curved_annulus(shift) for shift in (0.0, 0.03)]
     outers, inners = [o for o, _ in shapes], [i for _, i in shapes]
     planes = us.gmsh_planes(outers, inners, mesh_size=1 / 16, dirichlet_walls=False)
-    grid = us.UnstructuredGrid(planes, np.arange(2.0), 2.0, dirichlet_walls=False)
+    grid = us.UnstructuredGrid(
+            planes, np.arange(2.0), 2.0, multiple_of=1, dirichlet_walls=False
+        )
     assert grid.n_interior == planes[0].n_nodes
     assert grid.n_interior % 4 == 0
 
@@ -1565,13 +1567,36 @@ def test_dirichlet_walls_match_is_silent(walls):
         us.UnstructuredGrid(planes, np.arange(2.0), 2.0, dirichlet_walls=walls)
 
 
-def test_make_unstructured_grid_dirichlet_walls_mismatch_warns():
+def test_make_unstructured_grid_dirichlet_walls_mismatch_warns(monkeypatch):
     planes = _wall_planes(True)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
+
+    class Stop(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Stop
+
+    monkeypatch.setattr(us, "build_grid_data", stop)  # stop after the grid
     with pytest.warns(UserWarning, match="gmsh_planes\\(dirichlet_walls=True\\)"):
-        try:
-            us.make_unstructured_grid(
-                None, planes, field, 2, 2.0, dirichlet_walls=False
-            )
-        except Exception:
-            pass  # only the warning (raised first, at grid construction) matters
+        with pytest.raises(Stop):
+            us.make_unstructured_grid(None, planes, field, 2, 2.0, dirichlet_walls=False)
+
+
+def test_dirichlet_walls_warning_points_at_caller():
+    planes = _wall_planes(True)
+    with pytest.warns(UserWarning, match="dirichlet_walls") as rec:
+        us.UnstructuredGrid(planes, np.arange(2.0), 2.0, multiple_of=1)
+    assert Path(rec[0].filename).name == Path(__file__).name
+
+
+def test_planes_without_wall_marker_attribute():
+    # e.g. planes unpickled from before the marker existed: no check, no error
+    planes = _wall_planes(True)
+    for p in planes:
+        del p.__dict__["_planes_dirichlet_walls"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        us.UnstructuredGrid(
+            planes, np.arange(2.0), 2.0, multiple_of=1, dirichlet_walls=False
+        )
