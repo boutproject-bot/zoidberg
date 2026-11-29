@@ -1571,6 +1571,8 @@ def _max_real_eigenvalue(L, dense_limit=4096):
     from scipy.sparse.linalg import ArpackNoConvergence, eigs
 
     scale = abs(L).sum(axis=1).max()
+    if scale == 0:
+        return 0.0  # zero operator: marginally stable
     n = L.shape[0]
     if n <= dense_limit:
         ev = np.linalg.eigvals(L.toarray())
@@ -1769,7 +1771,10 @@ def _plane_dagp(
             if block:
                 div = div[ev][:, kept]
             beta = stabilisation
-            while True:
+            if not ev.any():
+                warnings.warn("No evolving nodes; stability check skipped")
+                w_grad = np.vstack([w_grad_q, beta * s_grad])
+            while ev.any():
                 w_grad = np.vstack([w_grad_q, beta * s_grad])
                 grad = csr_matrix(
                     (w_grad.ravel(), (rows, inds.ravel())), shape=(nfp, n)
@@ -1784,7 +1789,7 @@ def _plane_dagp(
                 ):
                     break
                 beta *= 2
-            if np.isfinite(max_re) and max_re > stability_tol:
+            if max_re is not None and np.isfinite(max_re) and max_re > stability_tol:
                 warnings.warn(
                     f"Perpendicular operator still has growing modes "
                     f"(max Re = {max_re:.2g} * norm) with beta = {beta}"

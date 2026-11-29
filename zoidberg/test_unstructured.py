@@ -368,7 +368,9 @@ def test_stability_check_uses_written_block(perp_walls):
     # the written matrices between evolving cells (wall values are fixed,
     # wall rows are not written). The stability check must report the
     # rightmost eigenvalue of that block, relative to its infinity norm.
-    # Reference: dense eigenvalues of the block assembled from the file arrays
+    # Reference: dense eigenvalues of the block assembled from the file arrays.
+    # Only the dense path of _max_real_eigenvalue (<= 4096 rows) is tested;
+    # the ARPACK path for larger planes is not (known limitation)
     from scipy.sparse import csr_matrix
 
     pol = us.UnstructuredPoloidalGrid.slab(
@@ -404,6 +406,33 @@ def test_stability_check_uses_written_block(perp_walls):
     ref = np.linalg.eigvals(L).real.max() / np.abs(L).sum(axis=1).max()
     assert ref <= 1e-10  # no growing mode in what BOUT++ evolves
     assert abs(stats["dagp"]["max_re"] - ref) <= 1e-12, (stats["dagp"], ref)
+
+
+def test_stability_check_without_evolving_nodes():
+    # A plane without evolving nodes has nothing to check: warn, keep beta,
+    # and give the same gradient weights as an unchanged beta
+    pol = periodic_slab(n=12)
+    ref = us._plane_dagp(pol, order=4)
+    assert ref["beta"] == 1.0
+    with pytest.warns(UserWarning, match="evolving nodes; stability check skipped"):
+        b = us._plane_dagp(pol, order=4, evolving=np.zeros(pol.n_nodes, dtype=bool))
+    assert b["beta"] == 1.0 and b["max_re"] is None
+    assert np.array_equal(b["w_grad"], ref["w_grad"])
+
+
+def test_stability_check_without_kept_faces():
+    # An isolated evolving node with insulating walls keeps no face: the
+    # evolving block is zero, which is marginally stable (max_re = 0)
+    from scipy.sparse import csr_matrix
+
+    pol = periodic_slab(n=12)
+    evolving = np.zeros(pol.n_nodes, dtype=bool)
+    evolving[0] = True
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert us._max_real_eigenvalue(csr_matrix((3, 3))) == 0.0
+        b = us._plane_dagp(pol, order=4, evolving=evolving, perp_walls=False)
+    assert b["beta"] == 1.0 and b["max_re"] == 0.0
 
 
 def test_nonuniform_planes_refused():
