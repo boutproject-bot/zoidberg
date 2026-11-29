@@ -42,6 +42,18 @@ Dirichlet walls (optional, ``dirichlet_walls=True``)
     ``MXG`` x guard cells between processors, ``NXPE > 1`` needs at least
     ``MXG`` evolving nodes per processor (BOUT++ checks this at start-up).
 
+Wall layout (``wall_layout``, grid integer)
+    Absent or 0: the layout above (wall nodes in the x guard cells). 1
+    (``UnstructuredGrid(..., wall_layout=1)``): the wall nodes lie inside
+    ``xstart..xend`` like the evolving nodes, in the order inner-wall nodes,
+    evolving nodes, outer-wall nodes; ``MXG = 1`` (padding only),
+    ``nx = n_nodes + 2``, and ``NXPE`` must divide ``n_nodes``. The 3D
+    integer ``wall_node`` marks them: 0 evolving node, 1 inner wall, 2 outer
+    wall, -1 padding. Wall nodes are never parallel-boundary points: their
+    ``forward_xt_prime``/``backward_xt_prime`` are their own x index. The
+    cell numbering and all matrices are the same as with layout 0; only the
+    x index of each node differs. BOUT++ refuses other values.
+
 Meshing
     :meth:`UnstructuredPoloidalGrid.from_gmsh` meshes a disc or annulus with
     gmsh; :func:`gmsh_planes` meshes every poloidal cross-section
@@ -1180,7 +1192,9 @@ class UnstructuredGrid:
     every plane) or a list of ``ny`` grids with the same ``n_nodes`` (and,
     with ``dirichlet_walls``, the same wall nodes); their triangulations may
     differ (e.g. from :func:`gmsh_planes`). The planes ``ycoords`` must be
-    uniformly spaced over the period ``Ly``.
+    uniformly spaced over the period ``Ly``. ``wall_layout``: 0 (default)
+    stores the Dirichlet wall nodes in the x guard cells, 1 inside the x
+    range (see the module docstring).
     """
 
     poloidal: object
@@ -1192,9 +1206,12 @@ class UnstructuredGrid:
     MYG: int = 1
     multiple_of: int = 4
     dirichlet_walls: bool = False
+    wall_layout: int = 0
     _planes: list = dc_field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self):
+        if self.wall_layout not in (0, 1):
+            raise ValueError(f"Unknown wall_layout {self.wall_layout} (0 or 1)")
         self.ycoords = np.asarray(self.ycoords, dtype=float)
         ny = len(self.ycoords)
         if ny > 1:
@@ -1230,24 +1247,44 @@ class UnstructuredGrid:
                     stacklevel=3  # the caller (past the dataclass __init__),
                 )
                 break
+        for p in self._planes:
+            made_with = getattr(p, "_planes_wall_layout", None)
+            if (
+                self.dirichlet_walls
+                and made_with is not None
+                and made_with != self.wall_layout
+            ):
+                warnings.warn(
+                    f"The planes were made with gmsh_planes(wall_layout={made_with}) "
+                    f"but the grid has wall_layout={self.wall_layout}: the planes' "
+                    "node count is rounded for the other layout. Pass the same "
+                    "wall_layout to gmsh_planes and to UnstructuredGrid / "
+                    "make_unstructured_grid",
+                    stacklevel=3,
+                )
+                break
         self._layout()
-        if self.n_interior % self.multiple_of != 0:
+        n_x = self.nx - 2 * self.MXG  # nodes in the x range (xstart..xend)
+        if n_x % self.multiple_of != 0:
             # Only a restriction of the processor split: BOUT++ needs NXPE to
-            # divide the number of evolving nodes (and checks it at start-up)
+            # divide the number of nodes in the x range (and checks it at
+            # start-up): the evolving nodes, or all nodes with wall_layout = 1
+            what = "nodes" if self.wall_layout == 1 else "evolving nodes"
             valid = [
                 d
                 for d in range(1, 129)
-                if self.n_interior % d == 0
-                and (d == 1 or self.n_interior // d >= self.MXG)
+                if n_x % d == 0 and (d == 1 or n_x // d >= self.MXG)
             ]
+            hint = f"dirichlet_walls={self.dirichlet_walls}"
+            if self.wall_layout == 1:
+                hint += ", wall_layout=1"
             warnings.warn(
-                f"{self.n_interior} evolving nodes is not a multiple of "
+                f"{n_x} {what} is not a multiple of "
                 f"{self.multiple_of}: BOUT++ can only use NXPE in {valid} "
-                "(NXPE must divide the number of evolving nodes, and each "
+                f"(NXPE must divide the number of {what}, and each "
                 "processor needs at least MXG of them). To allow "
                 f"NXPE = {self.multiple_of}, mesh with "
-                f"gmsh_planes(..., multiple_of={self.multiple_of}, "
-                f"dirichlet_walls={self.dirichlet_walls})",
+                f"gmsh_planes(..., multiple_of={self.multiple_of}, {hint})",
                 stacklevel=2,
             )
         if self.MYG != 1:
@@ -1258,18 +1295,23 @@ class UnstructuredGrid:
         return len(self.ycoords)
 
     def _layout(self):
-        """x index of every node (``node_x``) and which nodes evolve.
+        """x index of every node (``node_x``), which nodes evolve, and
+        ``wall_kind`` (0 evolving, 1 inner wall, 2 outer wall).
 
         Without Dirichlet walls node k is at ``MXG + k``. With
         ``dirichlet_walls`` the wall nodes go into the x guard cells:
         inner-wall nodes at the start, outer-wall nodes at the end. ``MXG``
-        is the larger of the two counts. The walls are the planes' marked
+        is the larger of the two counts. With ``wall_layout = 1`` they stay
+        inside the x range instead, in the same order (inner walls,
+        evolving nodes, outer walls), and ``MXG`` is unchanged (1). The
+        walls are the planes' marked
         ``walls`` (any shape, e.g. from :meth:`UnstructuredPoloidalGrid.from_gmsh`)
         or, if unmarked, the lines of minimum and maximum R.
-        BOUT++ does not evolve guard cells and sets them with the
+        BOUT++ does not evolve the wall nodes and sets them with the
         ``dirichlet_node`` boundary condition.
         """
         n = self.n_nodes
+        self.wall_kind = np.zeros(n, dtype=int)
         if not self.dirichlet_walls:
             self.node_x = self.MXG + np.arange(n)
             self.interior = np.ones(n, dtype=bool)
@@ -1302,15 +1344,22 @@ class UnstructuredGrid:
                         )
                     ):
                         raise ValueError("All planes must have the same wall nodes")
-            self.MXG = max(len(inner), len(outer))
+            self.wall_kind[inner] = 1
+            self.wall_kind[outer] = 2
             self.interior = np.ones(n, dtype=bool)
             self.interior[inner] = False
             self.interior[outer] = False
             n_int = int(self.interior.sum())
             self.node_x = np.empty(n, dtype=int)
-            self.node_x[inner] = np.arange(len(inner))
-            self.node_x[self.interior] = self.MXG + np.arange(n_int)
-            self.node_x[outer] = self.MXG + n_int + np.arange(len(outer))
+            if self.wall_layout == 1:
+                self.node_x[inner] = self.MXG + np.arange(len(inner))
+                start = self.MXG + len(inner)
+            else:
+                self.MXG = max(len(inner), len(outer))
+                self.node_x[inner] = np.arange(len(inner))
+                start = self.MXG
+            self.node_x[self.interior] = start + np.arange(n_int)
+            self.node_x[outer] = start + n_int + np.arange(len(outer))
         self.n_interior = int(self.interior.sum())
         # For guard-cell padding: copy from the nearest occupied x index
         occupied = np.zeros(self.nx, dtype=bool)
@@ -1328,7 +1377,9 @@ class UnstructuredGrid:
 
     @property
     def nx(self):
-        return self.n_interior + 2 * self.MXG
+        # The x range holds the evolving nodes, or all nodes with wall_layout = 1
+        n = self.n_nodes if self.wall_layout == 1 else self.n_interior
+        return n + 2 * self.MXG
 
     @property
     def shape(self):
@@ -3247,6 +3298,9 @@ def build_grid_data(
         hit = maps[f"{name}_hit"]
         node_index = grid.node_x[None, :] + 0.0 * hit
         xt = np.where(hit == 0, node_index, np.where(hit > 0, grid.nx, -1.0))
+        if grid.wall_layout == 1:
+            # Wall nodes are not evolved: never parallel-boundary points
+            xt[:, ~grid.interior] = node_index[:, ~grid.interior]
         data[f"{name}_xt_prime"] = grid.to3d(xt)
         data[f"{name}_zt_prime"] = np.zeros(grid.shape)
         # The leg classification must agree with the sentinels
@@ -3272,6 +3326,11 @@ def build_grid_data(
         )
         data.update(k2_data)
     data["unstructured"] = 1
+    if grid.wall_layout == 1:
+        data["wall_layout"] = 1
+        wall_node = np.full(grid.shape, -1, dtype=int)
+        wall_node[grid.node_x, :, 0] = grid.wall_kind[:, None]
+        data["wall_node"] = wall_node
     data["MXG"] = grid.MXG
     data["MYG"] = grid.MYG
     data["n_nodes"] = grid.n_nodes
@@ -3311,12 +3370,15 @@ def make_unstructured_grid(
     multiple_of=4,
     dirichlet_walls=False,
     domain_tol=1e-9,
+    wall_layout=0,
     **grid_options,
 ):
     """Convenience wrapper: build the 3D grid, compute and write all data.
 
     ``poloidal`` is one :class:`UnstructuredPoloidalGrid` for every plane or
-    a list of ``ny`` of them (e.g. from :func:`gmsh_planes`). Further keyword
+    a list of ``ny`` of them (e.g. from :func:`gmsh_planes`). ``wall_layout``:
+    see :class:`UnstructuredGrid` (0, the default: Dirichlet wall nodes in
+    the x guard cells; 1: inside the x range, ``MXG = 1``). Further keyword
     arguments (``map_extra``, ``dagp_extra``, ``value_order``, ...) are passed
     to :func:`build_grid_data`.
     """
@@ -3329,6 +3391,7 @@ def make_unstructured_grid(
         walls_y=walls_y,
         multiple_of=multiple_of,
         dirichlet_walls=dirichlet_walls,
+        wall_layout=wall_layout,
     )
     data, stats = build_grid_data(
         grid,
@@ -3355,6 +3418,7 @@ def gmsh_planes(
     wall_size=None,
     wall_distance=None,
     polygon=False,
+    wall_layout=0,
 ):
     """Mesh every poloidal cross-section independently with gmsh.
 
@@ -3367,9 +3431,10 @@ def gmsh_planes(
     their largest triangles. The total is rounded up so that the number of
     evolving nodes is a multiple of ``multiple_of``: the non-wall nodes with
     ``dirichlet_walls=True`` (the default; the wall nodes then go into the x
-    guard cells), all nodes with ``dirichlet_walls=False``. Pass the same
-    ``dirichlet_walls`` as to :class:`UnstructuredGrid`. ``relax``,
-    ``centroid_dofs``, ``wall_size``, ``wall_distance`` and ``polygon``: see
+    guard cells), all nodes with ``dirichlet_walls=False`` or
+    ``wall_layout=1`` (the nodes in the x range). Pass the same
+    ``dirichlet_walls`` and ``wall_layout`` as to :class:`UnstructuredGrid`.
+    ``relax``, ``centroid_dofs``, ``wall_size``, ``wall_distance`` and ``polygon``: see
     :meth:`UnstructuredPoloidalGrid.from_gmsh`.
     """
     ny = len(outers)
@@ -3387,7 +3452,7 @@ def gmsh_planes(
         UnstructuredPoloidalGrid.from_gmsh(o, i, relax=False, **kw)
         for o, i in zip(outers, inners)
     ]
-    n_walls = n_outer + (n_inner or 0) if dirichlet_walls else 0
+    n_walls = n_outer + (n_inner or 0) if dirichlet_walls and not wall_layout else 0
     target = max(p.n_nodes for p in planes)
     target += -(target - n_walls) % multiple_of
     planes = [
@@ -3398,6 +3463,7 @@ def gmsh_planes(
     ]
     for p in planes:
         p._planes_dirichlet_walls = bool(dirichlet_walls)
+        p._planes_wall_layout = wall_layout
         if relax:
             p.centroidal_relax(omega=1.5)
         if centroid_dofs:
