@@ -410,6 +410,9 @@ class UnstructuredPoloidalGrid:
             h_Z = h if h_Z is None else h_Z
         self.h = np.array([float(h_R), float(h_Z)])
         self.walls = None
+        # dirichlet_walls given to gmsh_planes (None: not made by it); only
+        # used to warn when the grid is built with another setting
+        self._planes_dirichlet_walls = None
         self.centroid_dofs = False
         self._dof = None
         if walls is not None:
@@ -1209,6 +1212,24 @@ class UnstructuredGrid:
         if len(n) != 1:
             raise ValueError("All planes must have the same number of nodes")
         self.n_nodes = n.pop()
+        for p in self._planes:
+            made_with = p._planes_dirichlet_walls
+            if made_with is not None and made_with != self.dirichlet_walls:
+                warnings.warn(
+                    f"The planes were made with gmsh_planes(dirichlet_walls="
+                    f"{made_with}) but the grid has dirichlet_walls="
+                    f"{self.dirichlet_walls}: "
+                    + (
+                        "the wall nodes are then not put into the x guard cells"
+                        if made_with
+                        else "the planes' node count is not rounded for the "
+                        "non-wall nodes"
+                    )
+                    + ". Pass the same dirichlet_walls to gmsh_planes and to "
+                    "UnstructuredGrid / make_unstructured_grid",
+                    stacklevel=2,
+                )
+                break
         self._layout()
         if self.n_interior % self.multiple_of != 0:
             # Only a restriction of the processor split: BOUT++ needs NXPE to
@@ -3376,6 +3397,7 @@ def gmsh_planes(
         for p, o, i in zip(planes, outers, inners)
     ]
     for p in planes:
+        p._planes_dirichlet_walls = bool(dirichlet_walls)
         if relax:
             p.centroidal_relax(omega=1.5)
         if centroid_dofs:

@@ -1529,3 +1529,49 @@ def test_gmsh_polygon_walls():
     # No wall node next to the merged point
     near = np.hypot(*(pol.points[w_out] - [1.0005, 1.0]).T)
     assert np.sum(near < 0.01) == 1
+
+
+def _wall_planes(dirichlet_walls):
+    pytest.importorskip("gmsh")
+    shapes = [_curved_annulus(shift) for shift in (0.0, 0.03)]
+    return us.gmsh_planes(
+        [o for o, _ in shapes],
+        [i for _, i in shapes],
+        mesh_size=1 / 16,
+        dirichlet_walls=dirichlet_walls,
+    )
+
+
+@pytest.mark.parametrize("planes_walls", [True, False])
+def test_dirichlet_walls_mismatch_warns(planes_walls):
+    # gmsh_planes defaults to dirichlet_walls=True, UnstructuredGrid to False:
+    # a mismatch (either way) must not pass silently
+    planes = _wall_planes(planes_walls)
+    ycoords = np.arange(2.0)
+    with pytest.warns(UserWarning, match="dirichlet_walls") as rec:
+        us.UnstructuredGrid(
+            planes, ycoords, 2.0, multiple_of=1, dirichlet_walls=not planes_walls
+        )
+    msg = " ".join(str(w.message) for w in rec)
+    assert f"gmsh_planes(dirichlet_walls={planes_walls})" in msg
+    assert f"dirichlet_walls={not planes_walls}" in msg
+
+
+@pytest.mark.parametrize("walls", [True, False])
+def test_dirichlet_walls_match_is_silent(walls):
+    planes = _wall_planes(walls)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        us.UnstructuredGrid(planes, np.arange(2.0), 2.0, dirichlet_walls=walls)
+
+
+def test_make_unstructured_grid_dirichlet_walls_mismatch_warns():
+    planes = _wall_planes(True)
+    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
+    with pytest.warns(UserWarning, match="gmsh_planes\\(dirichlet_walls=True\\)"):
+        try:
+            us.make_unstructured_grid(
+                None, planes, field, 2, 2.0, dirichlet_walls=False
+            )
+        except Exception:
+            pass  # only the warning (raised first, at grid construction) matters
