@@ -1194,7 +1194,8 @@ class UnstructuredGrid:
     differ (e.g. from :func:`gmsh_planes`). The planes ``ycoords`` must be
     uniformly spaced over the period ``Ly``. ``wall_layout``: 0 (default)
     stores the Dirichlet wall nodes in the x guard cells, 1 inside the x
-    range (see the module docstring).
+    range (see the module docstring; without ``dirichlet_walls`` it only
+    writes ``wall_layout = 1`` and ``wall_node = 0`` at every node).
     """
 
     poloidal: object
@@ -1212,6 +1213,8 @@ class UnstructuredGrid:
     def __post_init__(self):
         if self.wall_layout not in (0, 1):
             raise ValueError(f"Unknown wall_layout {self.wall_layout} (0 or 1)")
+        if self.wall_layout == 1 and self.MXG != 1:
+            raise ValueError("wall_layout = 1 needs MXG = 1")
         self.ycoords = np.asarray(self.ycoords, dtype=float)
         ny = len(self.ycoords)
         if ny > 1:
@@ -3536,6 +3539,13 @@ class ShearedCylinderField(MagneticField):
         return np.asarray(x, dtype=float)
 
 
+def _family_params(defaults, kwargs):
+    unknown = set(kwargs) - set(defaults)
+    if unknown:
+        raise ValueError(f"Unknown test-grid family parameters {sorted(unknown)}")
+    return dict(defaults, **kwargs)
+
+
 def family_spec(family, n, **kwargs):
     """Poloidal mesh, field and layout of a test-grid family (see
     :func:`make_test_grid`). Returns ``(poloidal, field, layout)`` with
@@ -3550,7 +3560,7 @@ def family_spec(family, n, **kwargs):
     K2 divergence needs for second order next to walls."""
     centroid_dofs = kwargs.pop("centroid_dofs", False)
     if family == "bout_mms_cyl_sheared":
-        p = dict(BOUT_MMS_CYL_SHEARED, **kwargs)
+        p = _family_params(BOUT_MMS_CYL_SHEARED, kwargs)
         pol = UnstructuredPoloidalGrid.slab(
             n + 1,
             n,
@@ -3575,7 +3585,7 @@ def family_spec(family, n, **kwargs):
     elif family == "bout_mms_cyl":
         from .field import Screwpinch
 
-        p = dict(BOUT_MMS_CYL, **kwargs)
+        p = _family_params(BOUT_MMS_CYL, kwargs)
         pol = UnstructuredPoloidalGrid.slab(
             n + 1,
             n,
@@ -3598,7 +3608,7 @@ def family_spec(family, n, **kwargs):
             "dirichlet_walls": True,
         }
     elif family == "bout_mms_iso":
-        p = dict(BOUT_MMS_ISO, **kwargs)
+        p = _family_params(BOUT_MMS_ISO, kwargs)
         pol = UnstructuredPoloidalGrid.slab(
             max(p["nR_min"], n // p["nR_divisor"]),
             n,
@@ -3616,7 +3626,7 @@ def family_spec(family, n, **kwargs):
         field = Slab(Bz=0.05, Bzprime=0.1)
         layout = {"ny": n, "Ly": p["Ly"], "yperiodic": True, "dirichlet_walls": False}
     elif family == "bout_mms":
-        p = dict(BOUT_MMS, **kwargs)
+        p = _family_params(BOUT_MMS, kwargs)
         pol = UnstructuredPoloidalGrid.slab(
             p["nR"],
             n,
@@ -3651,8 +3661,9 @@ def make_test_grid(family, n, filename=None, **kwargs):
     :func:`make_unstructured_grid`.
 
     Keyword arguments that are options of :func:`build_grid_data` (e.g.
-    ``k2=False``, ``processes``) are passed to it; the others override the
-    family parameters (``seed``, ``jitter``, ...).
+    ``k2=False``, ``processes``) are passed to it, ``wall_layout`` to the
+    grid (see :class:`UnstructuredGrid`); the others override the family
+    parameters (``seed``, ``jitter``, ...; unknown ones are refused).
     """
     import inspect
 
@@ -3661,11 +3672,14 @@ def make_test_grid(family, n, filename=None, **kwargs):
         "field",
     }
     build = {k: kwargs.pop(k) for k in list(kwargs) if k in build_keys}
+    wall_layout = kwargs.pop("wall_layout", 0)
     pol, field, layout = family_spec(family, n, **kwargs)
-    return make_unstructured_grid(filename, pol, field, **layout, **build)
+    return make_unstructured_grid(
+        filename, pol, field, **layout, wall_layout=wall_layout, **build
+    )
 
 
-def family_grid(family, n, **kwargs):
+def family_grid(family, n, wall_layout=0, **kwargs):
     """The :class:`UnstructuredGrid` and field of a test-grid family, without
     computing the grid data (e.g. for :func:`add_k2_to_file`)."""
     pol, field, layout = family_spec(family, n, **kwargs)
@@ -3676,6 +3690,7 @@ def family_grid(family, n, **kwargs):
         layout["Ly"],
         yperiodic=layout["yperiodic"],
         dirichlet_walls=layout["dirichlet_walls"],
+        wall_layout=wall_layout,
     )
     return grid, field
 
@@ -3694,8 +3709,9 @@ def add_k2_to_file(
 
     The file stores neither the triangulations nor the field, so ``grid``
     (:class:`UnstructuredGrid`) and ``field`` must be the ones the file was
-    made with (e.g. from :func:`family_grid`). They are checked against
-    the file: the unknowns' positions, the traced end points and the leg
+    made with (e.g. from :func:`family_grid`, with the same ``wall_layout``).
+    They are checked against the file: its ``wall_layout`` must be the
+    grid's, and the unknowns' positions, the traced end points and the leg
     classification must agree to 1e-10 (relative to the node spacing).
     The numbering, the leg stencils, ``dy``, ``g_22`` and ``dagp_us_volume``
     are read from the file, so the matrices match its other variables.
@@ -3738,6 +3754,13 @@ def add_k2_to_file(
             v = np.asarray(f[k][...])
             data[k] = v if v.ndim else v.item()
         existing = [k for k in f.variables if k.startswith("k2_")]
+        file_layout = 0
+        if "wall_layout" in f.variables:
+            file_layout = int(np.asarray(f["wall_layout"][...]))
+    if file_layout != grid.wall_layout:
+        raise ValueError(
+            f"{filename} has wall_layout {file_layout}, the grid {grid.wall_layout}"
+        )
     if tuple(data["cell_number"].shape) != grid.shape:
         raise ValueError(
             f"Grid shape {grid.shape} does not match the file {data['cell_number'].shape}"

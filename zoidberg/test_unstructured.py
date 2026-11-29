@@ -1782,3 +1782,39 @@ def test_gmsh_planes_node_count_wall_layout(wall_layout):
             dirichlet_walls=True,
             wall_layout=1 - wall_layout,
         )
+
+
+def test_test_grid_families_wall_layout():
+    # make_test_grid and family_grid pass wall_layout to the grid; unknown
+    # family parameters are refused instead of being ignored
+    grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, wall_layout=1, k2=False)
+    assert grid.wall_layout == 1 and data["wall_layout"] == 1 and data["MXG"] == 1
+    grid0, data0, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
+    assert grid0.wall_layout == 0 and "wall_layout" not in data0
+    assert data0["MXG"] == 8
+    cn, cn0 = data["cell_number"], data0["cell_number"]
+    assert np.array_equal(cn[grid.node_x], cn0[grid0.node_x])
+    grid, _ = us.family_grid("bout_mms_cyl", 8, wall_layout=1)
+    assert grid.wall_layout == 1 and grid.MXG == 1
+    with pytest.raises(ValueError, match="Unknown test-grid family parameters"):
+        us.make_test_grid("bout_mms", 8, wall_layuot=1, k2=False)
+
+
+def test_wall_layout_needs_mxg_1():
+    pol = strip(nR=8, nZ=8)
+    with pytest.raises(ValueError, match="MXG = 1"):
+        us.UnstructuredGrid(pol, np.array([0.0]), 1.0, MXG=2, wall_layout=1)
+
+
+def test_add_k2_to_file_wall_layout_mismatch(tmp_path):
+    path = str(tmp_path / "g.nc")
+    us.make_test_grid("bout_mms_cyl", 8, filename=path, wall_layout=1, k2=False)
+    grid0, field = us.family_grid("bout_mms_cyl", 8)
+    with pytest.raises(ValueError, match="wall_layout 1, the grid 0"):
+        us.add_k2_to_file(path, grid0, field)
+    grid1, field = us.family_grid("bout_mms_cyl", 8, wall_layout=1)
+    us.add_k2_to_file(path, grid1, field)
+    from boututils.datafile import DataFile
+
+    with DataFile(path) as f:
+        assert int(f["wall_layout"]) == 1 and "k2_forward_rows" in f.keys()
