@@ -2395,10 +2395,12 @@ def _clip_tri_tri(S, D):
         dist = ed[:, None, 0] * (Q[..., 1] - a[:, None, 1]) - ed[:, None, 1] * (
             Q[..., 0] - a[:, None, 0]
         )
-        # Next vertex (cyclic within the first cnt slots)
-        Qn = np.empty_like(Q)
+        # Next vertex (cyclic within the first cnt slots). Zeros, not
+        # empty: the slots >= cnt are masked out but still enter the
+        # arithmetic, and uninitialised values could raise RuntimeWarnings
+        Qn = np.zeros_like(Q)
         Qn[:, :-1] = Q[:, 1:]
-        dn = np.empty_like(dist)
+        dn = np.zeros_like(dist)
         dn[:, :-1] = dist[:, 1:]
         rows = np.arange(len(ca))
         last = np.maximum(ca, 1) - 1
