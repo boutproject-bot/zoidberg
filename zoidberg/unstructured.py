@@ -3236,6 +3236,14 @@ def build_grid_data(
     extrapolate one-sidedly, so use ``map_walls=False`` only together with
     ``near_wall_hits=True``. ``perp_walls=False`` makes the walls insulating
     for the perpendicular operator (see :func:`dagp_unstructured`).
+    Which wall options to use: walls that field lines cross between planes
+    (divertor plates, limiters): ``map_walls=False`` with
+    ``near_wall_hits=True`` (as the Hermes-3 TCV-X21 example); walls that
+    are flux surfaces: keep the defaults (``map_walls=True``,
+    ``near_wall_hits=False``), since ``near_wall_hits`` would create
+    artificial wall hits (parallel boundaries) and costs about 3x. With
+    ``map_walls=True`` K2 deposits only about half of the side-wall
+    parallel flux into the wall nodes (K2-03).
     ``dagp_extra`` is the number of extra nodes of
     the face-gradient fits (16 by default, needed
     on coarse anisotropic meshes; 4 is enough on near-isotropic gmsh meshes)

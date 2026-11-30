@@ -34,6 +34,12 @@ us.make_unstructured_grid(
 )
 ```
 
+Wall options of `build_grid_data`: for walls that field lines cross between
+planes (divertor plates, limiters) use `map_walls=False, near_wall_hits=True`;
+for walls that are flux surfaces keep the defaults (`near_wall_hits` would
+create artificial wall hits and costs about 3x). With `map_walls=True`, K2
+deposits only about half of the side-wall parallel flux into the wall nodes.
+
 For a jittered slab use `us.UnstructuredPoloidalGrid.slab(nR, nZ, Lx, Lz)`
 as `poloidal` instead. The grid-file contract (variables and numbering) is
 documented in the docstring of `zoidberg/unstructured.py`.
