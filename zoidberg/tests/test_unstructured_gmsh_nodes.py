@@ -3,7 +3,9 @@
 The re-meshing with embedded points (``n_nodes``) uses gmsh's Delaunay
 algorithm, which can insert an extra node in triangles with three wall nodes
 (narrow tongues, acute corners). Then the re-meshing is repeated with
-``Mesh.Algorithm 3`` (initial mesh only: boundary and embedded nodes).
+``Mesh.Algorithm 3`` (initial mesh only: boundary and embedded nodes). If
+that also misses the count, the missing nodes are added at the centroids of
+the largest triangles of the first-pass mesh.
 """
 
 import numpy as np
@@ -129,7 +131,9 @@ def test_fallback_forced_by_patched_gmsh(monkeypatch):
     grid = P.from_gmsh(outer, INNER, n_nodes=n_base + ADD, **KW)
     assert grid.n_nodes == n_base + ADD
     assert calls == [5, 5, 3]
-    # Still wrong after the fallback: raise
+
+    # Still wrong after the fallback: split the largest triangles of the
+    # first-pass mesh, which is exact and keeps every first-pass node
 
     def short(*args, **kwargs):
         pts, tri, wall_nodes = orig(*args, **kwargs)
@@ -138,5 +142,6 @@ def test_fallback_forced_by_patched_gmsh(monkeypatch):
         return pts, tri, wall_nodes
 
     monkeypatch.setattr(us, "_gmsh_mesh", short)
-    with pytest.raises(RuntimeError, match="re-triangulation gave"):
-        P.from_gmsh(outer, INNER, n_nodes=n_base + ADD, **KW)
+    grid = P.from_gmsh(outer, INNER, n_nodes=n_base + ADD, **KW)
+    assert grid.n_nodes == n_base + ADD
+    assert len(grid.walls[0]) == 51 and len(grid.walls[1]) == 132

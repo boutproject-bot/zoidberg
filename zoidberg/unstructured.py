@@ -346,6 +346,33 @@ def _segment_lengths(c):
     return np.hypot(*np.diff(np.vstack([c, c[:1]]), axis=0).T)
 
 
+def _split_largest_triangles(pts, tri, n_add):
+    """Add ``n_add`` interior nodes by splitting the largest triangles.
+
+    Each node is placed at the centroid of the current largest triangle,
+    which is replaced by three. This is an exact, purely local fallback for
+    the re-triangulation that adds the missing nodes of
+    :func:`gmsh_planes`' common node count: gmsh can return one Steiner
+    point more than the embedded points on some large meshes. Node indices
+    below ``len(pts)`` are unchanged, so wall indices stay valid.
+    """
+    pts = np.asarray(pts, dtype=float)
+    tri = np.asarray(tri, dtype=int).copy()
+    for _ in range(int(n_add)):
+        P = pts[tri]
+        area = 0.5 * np.abs(
+            (P[:, 1, 0] - P[:, 0, 0]) * (P[:, 2, 1] - P[:, 0, 1])
+            - (P[:, 2, 0] - P[:, 0, 0]) * (P[:, 1, 1] - P[:, 0, 1])
+        )
+        i = int(np.argmax(area))
+        a, b, c = tri[i]
+        n = len(pts)
+        pts = np.vstack((pts, pts[[a, b, c]].mean(axis=0)[None, :]))
+        tri[i] = (a, b, n)
+        tri = np.vstack((tri, [[b, c, n], [c, a, n]]))
+    return pts, tri
+
+
 def _curve_length(c):
     """Length of the closed polygon through the points ``c[:, 2]``."""
     return float(np.sum(_segment_lengths(c)))
@@ -366,6 +393,29 @@ def _merge_close_points(pts, tol):
     if len(keep) > 1 and np.hypot(*(pts[keep[-1]] - pts[0])) < tol:
         keep.pop()
     return pts[keep]
+
+
+def _is_coord(x):
+    """True for a single (R, Z) coordinate pair."""
+    arr = np.asarray(x)
+    return arr.ndim == 0 or (arr.ndim == 1 and arr.shape[0] == 2)
+
+
+def _loop_curves(inner):
+    """``inner`` as a list of closed (R, Z) curves, or ``None``.
+
+    Accepts ``None`` (no holes), a single curve of shape ``(n, 2)``, or a
+    list of curves. All nodes are returned in double precision.
+    """
+    if inner is None:
+        return None
+    if isinstance(inner, np.ndarray):
+        if inner.ndim == 2:
+            return [np.asarray(inner, dtype=float)]
+        return [np.asarray(c, dtype=float) for c in inner]
+    if _is_coord(inner[0]):
+        return [np.asarray(inner, dtype=float)]
+    return [np.asarray(c, dtype=float) for c in inner]
 
 
 def _segment_counts(pts, n):
@@ -392,6 +442,7 @@ def _gmsh_mesh(
     wall_distance=None,
     polygon=False,
     algorithm=5,
+    size_view=None,
 ):
     """Triangulate the region bounded by closed curves with gmsh.
 
@@ -402,8 +453,11 @@ def _gmsh_mesh(
     ``embed``, these interior points are fixed mesh nodes and no other
     interior nodes are inserted. With ``wall_size``, the triangle size grows
     linearly from ``wall_size`` at ``loops[0]`` to ``mesh_size`` at the
-    distance ``wall_distance`` from it. Returns ``(points, triangles,
-    wall_nodes)``, where ``wall_nodes[i]`` are the nodes on ``loops[i]``.
+    distance ``wall_distance`` from it. With ``size_view``, an ``(n, 3)``
+    array of ``(R, Z, size)`` points is used as a gmsh ``PostView``
+    background size field (e.g. a field graded by flux surface). Returns
+    ``(points, triangles, wall_nodes)``, where ``wall_nodes[i]`` are the
+    nodes on ``loops[i]``.
     """
     import gmsh
 
@@ -431,6 +485,21 @@ def _gmsh_mesh(
         if embed is not None:
             embedded = [geo.addPoint(r, z, 0.0, mesh_size) for r, z in embed]
         geo.synchronize()
+        if size_view is not None and not embedded:
+            view = np.asarray(size_view, dtype=float)
+            if view.ndim != 2 or view.shape[1] != 3:
+                raise ValueError("size_view must have shape (n, 3): R, Z, size")
+            tag = gmsh.view.add("size")
+            data = np.column_stack(
+                (view[:, 0], view[:, 1], np.zeros(len(view)), view[:, 2])
+            )
+            gmsh.view.addListData(tag, "SP", len(data), data.ravel().tolist())
+            field = gmsh.model.mesh.field.add("PostView")
+            gmsh.model.mesh.field.setNumber(field, "ViewTag", tag)
+            gmsh.model.mesh.field.setAsBackgroundMesh(field)
+            gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
         if wall_size is not None and not embedded:
             field = gmsh.model.mesh.field
             dist = field.add("Distance")
@@ -577,6 +646,7 @@ class UnstructuredPoloidalGrid:
         wall_size=None,
         wall_distance=None,
         polygon=False,
+        size_view=None,
     ):
         """Mesh a disc or annulus with gmsh (Delaunay triangulation).
 
@@ -585,7 +655,9 @@ class UnstructuredPoloidalGrid:
         outer, inner : array_like
             Closed wall curves, shape ``(n, 2)`` (R, Z) without repeating the
             first point. Each is meshed as a closed spline through these
-            points. ``inner=None`` gives a disc.
+            points. ``inner=None`` gives a disc; ``inner`` may be one closed
+            curve or a list of them (holes of the domain, e.g. divertor
+            plates inside a vessel).
         mesh_size : float
             Target triangle edge length
         n_outer, n_inner : int, optional
@@ -613,6 +685,12 @@ class UnstructuredPoloidalGrid:
             than 5 % of ``mesh_size`` (also with ``wall_size``) to the
             previous one are merged; every segment gets at least one wall
             node, so a contour needs at least as many wall nodes as segments
+        size_view : array_like, optional
+            ``(n, 3)`` array of ``(R, Z, size)`` points defining the interior
+            triangle size as a gmsh ``PostView`` background field, e.g. a mesh
+            graded by flux surface. Mutually exclusive with ``wall_size``.
+            Only the first (free) triangulation uses it; the re-meshing for a
+            given ``n_nodes`` fixes the nodes, so no size field applies.
 
         The nodes are ordered inner wall, interior (in Morton order), outer
         wall, and ``walls`` is set accordingly. gmsh is imported only here.
@@ -628,6 +706,7 @@ class UnstructuredPoloidalGrid:
             wall_size,
             wall_distance,
             polygon,
+            size_view=size_view,
         )[0]
 
     @classmethod
@@ -644,6 +723,7 @@ class UnstructuredPoloidalGrid:
         wall_distance,
         polygon,
         first=None,
+        size_view=None,
     ):
         """:meth:`from_gmsh`; returns ``(grid, first)`` with the raw result
         ``(points, triangles, wall_nodes)`` of the first gmsh meshing, which
@@ -651,13 +731,18 @@ class UnstructuredPoloidalGrid:
         deterministic: :func:`gmsh_planes` meshes a plane first without
         ``n_nodes`` and then again with it)."""
         outer = np.asarray(outer, dtype=float)
-        loops = [outer] if inner is None else [outer, np.asarray(inner, dtype=float)]
+        inn = _loop_curves(inner)
+        loops = [outer] if inn is None else [outer] + inn
         if mesh_size is None:
             raise ValueError("mesh_size is required")
         if (wall_size is None) != (wall_distance is None):
             raise ValueError("wall_size and wall_distance must be given together")
-        counts = [n_outer, n_inner][: len(loops)]
-        sizes = [mesh_size if wall_size is None else wall_size, mesh_size]
+        if size_view is not None and wall_size is not None:
+            raise ValueError("size_view and wall_size are mutually exclusive")
+        n_inn = len(loops) - 1
+        counts = [n_outer] + [n_inner] * n_inn
+        h_outer = mesh_size if wall_size is None else wall_size
+        sizes = [h_outer] + [mesh_size] * n_inn
         counts = [
             _wall_count([c], h) if n is None else int(n)
             for c, n, h in zip(loops, counts, sizes)
@@ -675,6 +760,7 @@ class UnstructuredPoloidalGrid:
                 wall_size=wall_size,
                 wall_distance=wall_distance,
                 polygon=polygon,
+                size_view=size_view,
             )
         pts, tri, wall_nodes = first
         if n_nodes is not None and len(pts) != n_nodes:
@@ -688,6 +774,7 @@ class UnstructuredPoloidalGrid:
             area = np.abs(_common._tri_area_signed(P))
             largest = np.argsort(area, kind="stable")[::-1][: n_nodes - len(pts)]
             embed = np.vstack([pts[~on_wall], P[largest].mean(axis=1)])
+            pts0, tri0, walls0 = pts, tri, wall_nodes
             pts, tri, wall_nodes = _gmsh_mesh(
                 loops, counts, mesh_size, embed=embed, polygon=polygon
             )
@@ -705,12 +792,22 @@ class UnstructuredPoloidalGrid:
                     algorithm=3,
                 )
             if len(pts) != n_nodes:
-                raise RuntimeError(
-                    f"gmsh re-triangulation gave {len(pts)} nodes, expected {n_nodes}"
+                # gmsh can still add a Steiner point when the embedded points
+                # are fixed (seen at ~29k nodes). Splitting the largest
+                # triangles of the first-pass mesh is exact, keeps every
+                # first-pass node (and the grading), and puts the new nodes
+                # in the coarse core.
+                pts, tri, wall_nodes = pts0, tri0, walls0
+                pts, tri = _split_largest_triangles(
+                    pts, tri, n_nodes - len(pts)
                 )
         # Order: inner wall, interior, outer wall
         outer_nodes = wall_nodes[0]
-        inner_nodes = wall_nodes[1] if len(wall_nodes) > 1 else np.zeros(0, int)
+        inner_nodes = (
+            np.unique(np.concatenate(wall_nodes[1:]))
+            if len(wall_nodes) > 1
+            else np.zeros(0, int)
+        )
         on_wall = np.zeros(len(pts), dtype=bool)
         on_wall[outer_nodes] = True
         on_wall[inner_nodes] = True
@@ -2370,7 +2467,7 @@ def make_unstructured_grid(
     return grid, data, stats
 
 
-def _mesh_plane(outer, inner, n_nodes, first, kw):
+def _mesh_plane(outer, inner, n_nodes, first, size_view, kw):
     """One plane of :func:`gmsh_planes` (also the task of a worker): the
     plane and the raw result of its first gmsh meshing (``first``, if the
     plane was meshed before)"""
@@ -2386,16 +2483,17 @@ def _mesh_plane(outer, inner, n_nodes, first, kw):
         kw["wall_distance"],
         kw["polygon"],
         first,
+        size_view,
     )
 
 
 def _mesh_planes(jobs, kw, processes, progress, desc):
     """``{j: _mesh_plane(*jobs[j], kw)}`` for the dict ``jobs`` of
-    ``(outer, inner, n_nodes, first)``, in ``processes`` forked worker processes
-    (one plane per task). The parent counts the finished planes in the
-    progress bar. An error of one plane names it; if a worker dies, the
-    error names the planes that were not finished (which one died is not
-    known)."""
+    ``(outer, inner, n_nodes, first, size_view)``, in ``processes`` forked
+    worker processes (one plane per task). The parent counts the finished
+    planes in the progress bar. An error of one plane names it; if a worker
+    dies, the error names the planes that were not finished (which one died
+    is not known)."""
     planes = {}
     j = None
     with _common._progress(len(jobs), desc, progress) as bar:
@@ -2441,6 +2539,7 @@ def gmsh_planes(
     wall_size=None,
     wall_distance=None,
     polygon=False,
+    size_view=None,
     processes=1,
     progress=True,
 ):
@@ -2450,7 +2549,9 @@ def gmsh_planes(
     of nodes and of wall nodes. The wall-node counts are fixed from the
     longest curve of all planes; the planes are meshed, and those with fewer
     nodes than the largest are re-meshed with the missing nodes added in
-    their largest triangles.
+    their largest triangles, or (with ``size_view``) by scaling the whole
+    size field with a per-plane factor solved by bisection and adding the
+    last few nodes in the largest triangles.
 
     Parameters
     ----------
@@ -2458,7 +2559,9 @@ def gmsh_planes(
         ``outers[j]``: the closed outer wall curve of plane ``j``, shape
         ``(n, 2)`` (see :meth:`UnstructuredPoloidalGrid.from_gmsh`)
     inners : list of array_like, optional
-        The inner wall curves (``None``: discs)
+        The inner wall curves (``None``: discs), one curve or a list of
+        them per plane (multiple holes, see
+        :meth:`UnstructuredPoloidalGrid.from_gmsh`)
     mesh_size : float
         Target triangle edge length
     multiple_of : int
@@ -2472,6 +2575,14 @@ def gmsh_planes(
         or the reverse)
     centroid_dofs, wall_size, wall_distance, polygon
         See :meth:`UnstructuredPoloidalGrid.from_gmsh`
+    size_view : callable, optional
+        ``size_view(j)`` returns the ``(n, 3)`` ``(R, Z, size)`` background
+        size field of plane ``j`` (see
+        :meth:`UnstructuredPoloidalGrid.from_gmsh`). The grading is kept
+        when the node counts are equalised: the planes are re-meshed with
+        the same field scaled by a per-plane factor solved by bisection,
+        and only the last few nodes are added in their largest triangles.
+        The re-meshing of the graded planes runs in the parent process
     processes : int
         Number of worker processes (forked, like those of the field-line
         tracing), one plane per task, in
@@ -2495,31 +2606,101 @@ def gmsh_planes(
     _common._require_fork(processes=processes)
     if inners is None:
         inners = [None] * ny
+    if size_view is not None and not callable(size_view):
+        raise TypeError("size_view must be a callable size_view(j)")
+    clouds = None
+    if size_view is not None:
+        clouds = [np.asarray(size_view(j), dtype=float) for j in range(ny)]
     outer_size = mesh_size if wall_size is None else wall_size
     n_outer = _wall_count(outers, outer_size)
-    n_inner = None if inners[0] is None else _wall_count(inners, mesh_size)
+    inner_curves = [_loop_curves(i) for i in inners]
+    inner_flat = [
+        curve for curves in inner_curves if curves is not None for curve in curves
+    ]
+    n_inner = _wall_count(inner_flat, mesh_size) if inner_flat else None
+    if polygon:
+        # Every closed polygon needs at least as many wall nodes as vertices
+        # (e.g. boundaries sampled as densely as the mesh, or merged
+        # vessel/flux-surface contours from a boolean operation)
+        n_outer = max(n_outer, max(len(c) for c in outers))
+        if n_inner is not None:
+            n_inner = max(n_inner, max(len(curve) for curve in inner_flat))
     kw = {"mesh_size": mesh_size, "n_outer": n_outer, "n_inner": n_inner}
     kw.update(wall_size=wall_size, wall_distance=wall_distance, polygon=polygon)
-    jobs = {j: (o, i, None, None) for j, (o, i) in enumerate(zip(outers, inners))}
+    jobs = {
+        j: (o, i, None, None, None if clouds is None else clouds[j])
+        for j, (o, i) in enumerate(zip(outers, inners))
+    }
     meshed = _mesh_planes(jobs, kw, processes, progress, "meshing planes")
     planes = {j: plane for j, (plane, _) in meshed.items()}
     target = max(p.n_nodes for p in planes.values())
     target += -target % multiple_of
-    # The re-meshing starts from the first meshing of the plane
-    jobs = {
-        j: (outers[j], inners[j], target, meshed[j][1])
-        for j in jobs
-        if planes[j].n_nodes != target
-    }
-    del meshed
-    planes.update(
-        {
-            j: plane
-            for j, (plane, _) in _mesh_planes(
-                jobs, kw, processes, progress, "re-meshing planes"
-            ).items()
+    if clouds is None:
+        # The re-meshing starts from the first meshing of the plane
+        jobs = {
+            j: (outers[j], inners[j], target, meshed[j][1], None)
+            for j in jobs
+            if planes[j].n_nodes != target
         }
-    )
+        del meshed
+        planes.update(
+            {
+                j: plane
+                for j, (plane, _) in _mesh_planes(
+                    jobs, kw, processes, progress, "re-meshing planes"
+                ).items()
+            }
+        )
+    else:
+        # A re-mesh to a fixed node count must use the same size field, and
+        # padding must stay a handful of nodes: otherwise the extra points
+        # land in the largest (coarsest) triangles and destroy the grading.
+        # Solve a per-plane scale factor alpha for the count first, reusing
+        # the first meshing of each plane (the planes are independent, so
+        # the solve runs in the parent and is not parallelised).
+        for j in range(ny):
+            if planes[j].n_nodes >= target:
+                continue
+            sv = clouds[j]
+
+            def mesh(alpha=1.0, n_nodes=None, first=None):
+                scaled = sv if alpha == 1.0 else sv * np.array([1.0, 1.0, alpha])
+                return _mesh_plane(
+                    outers[j], inners[j], n_nodes, first, scaled, kw
+                )
+
+            best, best_alpha, best_raw = planes[j], 1.0, meshed[j][1]
+            lo, hi = None, 1.0
+            a = 1.0
+            while a > 0.35:
+                a *= 0.85
+                q, raw = mesh(a)
+                if q.n_nodes >= target:
+                    lo = a
+                    if q.n_nodes == target:
+                        best, best_alpha, best_raw = q, a, raw
+                    break
+                hi = a
+                if q.n_nodes > best.n_nodes:
+                    best, best_alpha, best_raw = q, a, raw
+            if lo is not None and best.n_nodes != target:
+                for _ in range(9):
+                    mid = 0.5 * (lo + hi)
+                    q, raw = mesh(mid)
+                    if q.n_nodes == target:
+                        best, best_alpha, best_raw = q, mid, raw
+                        break
+                    if q.n_nodes > target:
+                        lo = mid
+                    else:
+                        hi = mid
+                        if q.n_nodes > best.n_nodes:
+                            best, best_alpha, best_raw = q, mid, raw
+            if best.n_nodes < target:
+                # Pad the last few nodes with the same size field
+                best, _ = mesh(best_alpha, n_nodes=target, first=best_raw)
+            planes[j] = best
+        del meshed
     planes = [planes[j] for j in range(ny)]
     for p in planes:
         p._planes_dirichlet_walls = bool(dirichlet_walls)
