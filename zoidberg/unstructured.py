@@ -1699,10 +1699,19 @@ def som_weights(
 # Perpendicular diffusion operator (poloidal-plane form)
 
 
-def _max_real_eigenvalue(L, dense_limit=4096):
+def _max_real_eigenvalue(
+    L, dense_limit=4096, threshold=None, krylov_min=512, krylov_margin=1e-6
+):
     """Largest real part of the eigenvalues of the sparse matrix ``L``,
     relative to its infinity norm. Dense for small matrices, ARPACK
-    otherwise."""
+    otherwise.
+
+    With ``threshold`` (the stability tolerance the caller compares with),
+    matrices with ``krylov_min < n <= dense_limit`` are screened with ARPACK
+    first (:func:`_krylov_max_re`); its value is used only when it is
+    decisive: two fully converged runs from different start vectors agree,
+    and it is at least ``krylov_margin`` away from ``threshold``. Otherwise
+    the dense eigenvalues decide."""
     from scipy.sparse.linalg import ArpackNoConvergence, eigs
 
     scale = abs(L).sum(axis=1).max()
@@ -1710,6 +1719,10 @@ def _max_real_eigenvalue(L, dense_limit=4096):
         return 0.0  # zero operator: marginally stable
     n = L.shape[0]
     if n <= dense_limit:
+        if threshold is not None and n > krylov_min:
+            max_re = _krylov_max_re(L, scale, krylov_margin)
+            if max_re is not None and abs(max_re - threshold) >= krylov_margin:
+                return max_re
         ev = np.linalg.eigvals(L.toarray())
     else:
         try:
@@ -1720,6 +1733,37 @@ def _max_real_eigenvalue(L, dense_limit=4096):
         warnings.warn("No eigenvalue converged: stability not verified", stacklevel=2)
         return np.nan
     return float(np.max(ev.real)) / scale
+
+
+def _krylov_max_re(L, scale, agree):
+    """Largest real part of the 6 rightmost eigenvalues (ARPACK, "LR") of
+    ``L`` relative to ``scale``, from two runs with fixed, different start
+    vectors. None unless both runs converge fully and agree within
+    ``1e-3 * agree``: a partly converged run can miss the rightmost
+    eigenvalue (P-323)."""
+    from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigs
+
+    n = L.shape[0]
+    rng = np.random.default_rng(20261130)
+    vals = []
+    for _ in range(2):
+        try:
+            ev = eigs(
+                L,
+                k=6,
+                which="LR",
+                v0=rng.standard_normal(n),
+                return_eigenvectors=False,
+                maxiter=20 * n,
+            )
+        except (ArpackNoConvergence, ArpackError):
+            return None
+        if ev.size < 6 or not np.all(np.isfinite(ev)):
+            return None
+        vals.append(float(np.max(ev.real)) / scale)
+    if abs(vals[0] - vals[1]) > 1e-3 * agree:
+        return None
+    return max(vals)
 
 
 def _kept_face_points(evolving, fi, fj, perp_walls):
@@ -1916,7 +1960,7 @@ def _plane_dagp(
                 )
                 if block:
                     grad = grad[kept][:, ev]
-                max_re = _max_real_eigenvalue(div @ grad)
+                max_re = _max_real_eigenvalue(div @ grad, threshold=stability_tol)
                 if (
                     not np.isfinite(max_re)  # not verified (warned)
                     or max_re <= stability_tol
