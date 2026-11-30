@@ -1421,8 +1421,27 @@ class UnstructuredGrid:
 # Field-line maps
 
 
+_TRACE_MAPS = None  # (tracer, rtol) inherited by the trace_maps workers
+
+
+def _trace_maps_task(points, ys, trace=None):
+    """Positions in the planes at ``ys`` of the points of the plane at
+    ``ys[0]`` (``trace`` = (tracer, rtol), by default the inherited
+    ``_TRACE_MAPS``)"""
+    tracer, rtol = _TRACE_MAPS if trace is None else trace
+    return np.array(
+        tracer.follow_field_lines(points[:, 0], points[:, 1], ys, rtol=rtol)
+    )
+
+
 def trace_maps(
-    grid, field, rtol=1e-10, field_tracer=None, domain_tol=1e-9, near_wall_hits=False
+    grid,
+    field,
+    rtol=1e-10,
+    field_tracer=None,
+    domain_tol=1e-9,
+    near_wall_hits=False,
+    processes=1,
 ):
     """Trace field lines from every node to the neighbouring planes.
 
@@ -1442,10 +1461,46 @@ def trace_maps(
     beyond the last cell centre on structured grids, so that the sheath at
     the parallel boundary takes them instead of an extrapolation next to the
     wall.
+
+    ``processes > 1`` traces the planes and directions in that many worker
+    processes; each plane is traced with the same call as on one process,
+    so the results are identical.
     """
     tracer = field_tracer or fieldtracer.FieldTracer(field)
     ny, n = grid.ny, grid.n_nodes
     dy = grid.dy()
+
+    # The traces of the planes and directions are independent: in parallel
+    # if processes > 1 (fork, so that the tracer is inherited, not pickled)
+    tasks = [
+        (
+            grid.plane(j).dof,
+            [
+                grid.ycoords[j],
+                grid.ycoords[j] + 0.5 * sign * dy[j],
+                grid.ycoords[j] + sign * dy[j],
+            ],
+        )
+        for sign in (+1, -1)
+        for j in range(ny)
+    ]
+    if processes > 1 and len(tasks) > 1:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+
+        global _TRACE_MAPS
+        _TRACE_MAPS = (tracer, rtol)
+        try:
+            with ProcessPoolExecutor(
+                max_workers=processes, mp_context=multiprocessing.get_context("fork")
+            ) as ex:
+                futures = [ex.submit(_trace_maps_task, *task) for task in tasks]
+                traces = [f.result() for f in futures]
+        finally:
+            _TRACE_MAPS = None
+    else:
+        traces = [_trace_maps_task(*task, trace=(tracer, rtol)) for task in tasks]
+
     out = {}
     plasma_meshes = {}  # planes without the triangles that touch a wall
     for name, sign in (("forward", +1), ("backward", -1)):
@@ -1455,17 +1510,7 @@ def trace_maps(
         Zh = np.zeros((ny, n))
         hit = np.zeros((ny, n), dtype=int)
         for j in range(ny):
-            pol = grid.plane(j)
-            y0 = grid.ycoords[j]
-            y1 = y0 + sign * dy[j]
-            traced = np.array(
-                tracer.follow_field_lines(
-                    pol.dof[:, 0],
-                    pol.dof[:, 1],
-                    [y0, y0 + 0.5 * sign * dy[j], y1],
-                    rtol=rtol,
-                )
-            )
+            traced = traces[(0 if sign > 0 else ny) + j]
             Rh[j], Zh[j] = traced[1, :, 0], traced[1, :, 1]
             end = traced[-1]
             jn = j + sign
@@ -3338,7 +3383,8 @@ def build_grid_data(
     and ``value_order`` the order of the separate fit for the face values of
     the coefficient a (2 by default: second order with about a third of the
     nonzeros of the gradient fit; ``None`` reuses the gradient fit).
-    ``processes`` is the number of worker processes for the perpendicular
+    ``processes`` is the number of worker processes for the field-line
+    tracing of the maps (see :func:`trace_maps`) and the perpendicular
     operator of the planes (see :func:`dagp_unstructured`; each worker holds
     one plane, about 0.3 GB for a 7000-node gmsh plane).
     ``k2=True`` also computes the flux-reconstructed conservative
@@ -3352,7 +3398,12 @@ def build_grid_data(
     default when the grid file has the matrices.
     """
     maps = trace_maps(
-        grid, field, rtol=rtol, domain_tol=domain_tol, near_wall_hits=near_wall_hits
+        grid,
+        field,
+        rtol=rtol,
+        domain_tol=domain_tol,
+        near_wall_hits=near_wall_hits,
+        processes=processes,
     )
     som, som_stats = som_weights(
         grid,
