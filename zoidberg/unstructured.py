@@ -1893,26 +1893,49 @@ def _plane_dagp(
         lsq_v = dict(lsq, gradient=False)
 
         # Offsets from the unknowns (nodes or dual-cell centroids). Both
-        # sides in one call, sorted by unknown: lsq_weights fits each
-        # distinct target of a block once, so every unknown is fitted about
-        # once instead of once per block that contains one of its faces
+        # sides together, sorted by unknown: lsq_weights fits each distinct
+        # target of a block once, so every unknown is fitted about once
+        # instead of once per block that contains one of its faces. The
+        # blocks are passed one at a time (the same blocks as lsq_weights
+        # would form) and scattered straight into the left/right arrays, so
+        # that only one block of fit results is alive at a time
         off_l, off_r = pos_i, pos_i - edge_fp
         if shift is not None:
             off_l, off_r = off_l + shift[fi], off_r + shift[fj]
-        side = np.concatenate([fi, fj])
-        by_node = np.argsort(side, kind="stable")
-        r_inds, _, w_e, r_info = pol.lsq_weights(
-            pol.dof[side[by_node]],
-            eval_offsets=np.concatenate([off_l, off_r])[by_node, None, :],
-            **lsq_v,
-        )
-        back = np.empty_like(by_node)
-        back[by_node] = np.arange(len(by_node))
         nfp = len(fi)
-        left_inds, right_inds = r_inds[back[:nfp]], r_inds[back[nfp:]]
-        left_w, right_w = w_e[back[:nfp], 0, :], w_e[back[nfp:], 0, :]
-        del r_inds, w_e
-        fallback += r_info["fallback"]
+        side = np.concatenate([fi, fj])
+        off_s = np.concatenate([off_l, off_r])
+        by_node = np.argsort(side, kind="stable")
+        left_inds = right_inds = left_w = right_w = None
+        r_fallback = 0
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", StencilFallbackWarning)
+            for start in range(0, 2 * nfp, pol.lsq_block_size):
+                sel = by_node[start : start + pol.lsq_block_size]
+                r_inds, _, w_e, r_info = pol.lsq_weights(
+                    pol.dof[side[sel]], eval_offsets=off_s[sel, None, :], **lsq_v
+                )
+                r_fallback += r_info["fallback"]
+                if left_inds is None:
+                    shape = (nfp, r_inds.shape[1])
+                    left_inds = np.empty(shape, dtype=r_inds.dtype)
+                    right_inds = np.empty(shape, dtype=r_inds.dtype)
+                    left_w = np.empty(shape, dtype=w_e.dtype)
+                    right_w = np.empty(shape, dtype=w_e.dtype)
+                is_l = sel < nfp
+                left_inds[sel[is_l]] = r_inds[is_l]
+                left_w[sel[is_l]] = w_e[is_l, 0]
+                is_r = ~is_l
+                right_inds[sel[is_r] - nfp] = r_inds[is_r]
+                right_w[sel[is_r] - nfp] = w_e[is_r, 0]
+                del r_inds, _, w_e
+        if r_fallback:
+            warnings.warn(
+                f"{r_fallback} of {2 * nfp} stencils dropped below order "
+                f"{lsq_v['order']}",
+                StencilFallbackWarning,
+            )
+        fallback += r_fallback
 
         # Face values of the coefficient a. By default they come from the
         # gradient fit; a separate lower-order fit is enough for second order
