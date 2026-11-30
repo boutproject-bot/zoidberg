@@ -1703,7 +1703,7 @@ STABILITY_CHECKS = ("full", "fast")
 # Arnoldi restarts per ARPACK run of the "fast" stability check. The plane
 # operators of the test grids converge within 60-200 restarts; a run that
 # does not converge within 500 falls back to the dense eigenvalues after
-# about 6000 matrix-vector products (STAB-OPT)
+# about 7000 matrix-vector products per run (7021 measured, STAB-OPT)
 KRYLOV_MAXITER = 500
 
 
@@ -1740,11 +1740,15 @@ def _max_real_eigenvalue(
     from different start vectors agree, and it is at least ``krylov_margin``
     away from ``threshold``. Otherwise the dense eigenvalues decide. It is
     not a proof: both ARPACK runs can converge without the rightmost
-    eigenvalue when it lies only slightly to the right of eigenvalues with
-    large imaginary parts close to the imaginary axis (e.g. 600 rows, 8
-    pairs ``-1e-5 - 1e-4 (k/8)^2 +- 0.5i k/8`` and one pair ``1e-5 + 0.2i``
-    times the norm, the rest real in [-1, -0.1]: reported stable, see
-    test/test_stability_check.py). The plane operators checked so far
+    eigenvalue when it lies to the right of eigenvalues with large
+    imaginary parts close to the imaginary axis, and the miss need not be
+    small (e.g. 600 rows, 8 pairs ``-s - 1e-4 (k/8)^2 +- 0.5i k/8`` and
+    one pair ``1e-5 + 0.2i`` with ``s = 1e-5``, or one real eigenvalue
+    ``+1e-3`` with ``s = 1e-3``, times the norm, the rest real in
+    [-1, -0.1]: both reported stable, the latter 1e-3 times the norm, i.e.
+    1e7 times the default stability tolerance, above zero; misses were
+    also seen with 16 and 32 such pairs; see test/test_stability_check.py).
+    The plane operators checked so far
     (nearly real spectra with a gap) were all decided as by the dense
     eigenvalues."""
     from scipy.sparse.linalg import ArpackNoConvergence, eigs
@@ -1857,8 +1861,9 @@ def _plane_dagp(
     :func:`_max_real_eigenvalue`): ``"full"`` (default; dense eigenvalues,
     exact, up to 4096 evolving rows, ARPACK above) or ``"fast"`` (heuristic
     ARPACK screening for 512 to 4096 rows, with the dense eigenvalues near
-    the tolerance; it can miss an unstable eigenvalue that lies just right
-    of eigenvalues with large imaginary parts near the imaginary axis).
+    the tolerance; it can miss an unstable eigenvalue, also one 1e-3 times
+    the norm above zero, that lies right of eigenvalues with large
+    imaginary parts near the imaginary axis).
 
     The fits use ``num_coefs(order) + extra`` nodes (default ``extra = 16``;
     order 4 is the default from :func:`build_grid_data`).
@@ -3504,10 +3509,10 @@ def build_grid_data(
     planes with 512 to 4096 evolving nodes with ARPACK first and uses the
     dense eigenvalues only when that is not decisive (much faster for
     planes of a few thousand nodes). ``"fast"`` is a heuristic: it can miss
-    an unstable eigenvalue that lies just right of eigenvalues with large
-    imaginary parts near the imaginary axis (then the written beta may be
-    too small); the plane operators checked so far were all decided as
-    with ``"full"``.
+    an unstable eigenvalue (also one 1e-3 times the norm above zero) that
+    lies right of eigenvalues with large imaginary parts near the imaginary
+    axis (then the written beta may be too small); the plane operators
+    checked so far were all decided as with ``"full"``.
     """
     _check_stability_check(stability_check)
     maps = trace_maps(

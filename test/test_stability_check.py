@@ -4,9 +4,11 @@
 dense_limit rows and never calls ARPACK there. ``stability_check="fast"``
 screens with ARPACK first; it must give the same stable/unstable decision as
 the dense eigenvalues, also when the rightmost eigenvalue is just above or
-just below the tolerance, or far off the real axis. It is a heuristic: the
-documented failure class (an unstable eigenvalue just right of eigenvalues
-with large imaginary parts near the imaginary axis) is tested as such."""
+just below the tolerance, or far off the real axis, and the values it
+decides must be accurate (a loose ARPACK tolerance, a single run or runs
+that disagree must not be accepted). It is a heuristic: the documented
+failure class (an unstable eigenvalue right of eigenvalues with large
+imaginary parts near the imaginary axis) is kept as an expected failure."""
 
 import numpy as np
 import pytest
@@ -282,15 +284,88 @@ def test_full_and_fast_grid_data_identical(monkeypatch):
 
 
 @pytest.mark.parametrize("name", sorted(CROWDED_MISSED))
-def test_fast_misses_documented_class(name):
-    # "full" detects the unstable eigenvalue; "fast" reports the matrix as
-    # stable (documented in _max_real_eigenvalue). If ARPACK one day finds
-    # it, update the documentation rather than this test.
+def test_full_detects_documented_class(name):
+    # The documented example of _max_real_eigenvalue: "full" (the dense
+    # eigenvalues) detects the unstable eigenvalue
     L = _crowded(*CROWDED_MISSED[name])
     assert _dense(L) > 1e-6
     assert _full(L) == _dense(L)
+
+
+@pytest.mark.xfail(
+    strict=False,
+    reason='documented miss of stability_check="fast" (_max_real_eigenvalue): '
+    "both ARPACK runs converge to the stable pairs. Depends on ARPACK/BLAS; "
+    "if it passes, the method has improved (update the documentation)",
+)
+@pytest.mark.parametrize("name", sorted(CROWDED_MISSED))
+def test_fast_documented_miss(name):
+    L = _crowded(*CROWDED_MISSED[name])
     fast = us._max_real_eigenvalue(L, threshold=TOL, stability_check="fast")
-    assert fast < -1e-6
+    assert fast > TOL
+
+
+# Few crowded pairs: ARPACK with its default (machine precision) tolerance
+# finds the unstable eigenvalue; with tol=1e-3 both runs stop at the stable
+# pairs and agree, i.e. a loose tolerance gives a wrong decision
+CROWDED_FOUND = {
+    "three_pairs": (600, 3, 1e-5, 1e-5),
+    "four_pairs": (600, 4, 1e-4, 1e-4),
+}
+
+
+@pytest.mark.parametrize("name", sorted(CROWDED_FOUND))
+def test_fast_needs_tight_tolerance(name):
+    L = _crowded(*CROWDED_FOUND[name])
+    ref = _dense(L)
+    assert ref > 1e-6
+    fast = us._max_real_eigenvalue(L, threshold=TOL, stability_check="fast")
+    assert abs(fast - ref) <= 1e-9, (fast, ref)
+
+
+def _defective(L0, d, c):
+    """Real operator with a 3x3 Jordan block (eigenvalue -d, superdiagonal
+    c, times the norm of L0) appended: a sensitive rightmost eigenvalue"""
+    s0 = _scale(L0)
+    J = np.array([[-d, c, 0.0], [0.0, -d, c], [0.0, 0.0, -d]]) * s0
+    return _append_block(L0, J)
+
+
+@pytest.mark.parametrize("d, c", [(1e-5, 1e-2), (1e-4, 0.3)])
+def test_fast_disagreeing_runs_take_dense_value(real_operator, d, c):
+    # The two ARPACK runs give values that differ by more than the
+    # agreement tolerance (1e-3 * krylov_margin): neither is accepted (with
+    # tol=1e-3 one of them is even unstable), the dense value decides
+    L = _defective(real_operator, d, c)
+    ref = _dense(L)
+    assert ref < -1e-6
+    fast = _new(L)
+    assert abs(fast - ref) <= 1e-9, (fast, ref)
+
+
+def test_fast_margin_resolved(real_operator, monkeypatch):
+    # A rightmost eigenvalue 1e-7 times the norm from the tolerance (inside
+    # krylov_margin = 1e-6, but far outside the ARPACK accuracy) is decided
+    # by the dense eigenvalues
+    calls = []
+    orig = np.linalg.eigvals
+
+    def spy(A):
+        calls.append(A.shape)
+        return orig(A)
+
+    for side in (1.0, -1.0):
+        block = lambda a: np.array([[a]])  # noqa: E731
+        s = _scale(_append_block(real_operator, block(0.0)))
+        L = _append_block(real_operator, block((TOL + side * 1e-7) * s))
+        ref = _dense(L)
+        assert 0.5e-7 < abs(ref - TOL) < 1e-6
+        calls.clear()
+        monkeypatch.setattr(np.linalg, "eigvals", spy)
+        fast = _new(L)
+        monkeypatch.setattr(np.linalg, "eigvals", orig)
+        assert calls == [L.shape], side
+        assert fast == ref, side
 
 
 def test_fast_falls_back_within_iteration_cap(monkeypatch):
@@ -335,6 +410,85 @@ def test_fast_decided_values_accurate(real_operator):
         L = _cases(real_operator)[name]
         ref = _dense(L)
         assert abs(_new(L) - ref) <= 1e-10 * abs(ref), name
+
+
+def _wall_slab(seed, nx=33):
+    """Plane of test_dirichlet_walls_layout_and_order: 992 evolving nodes"""
+    return us.UnstructuredPoloidalGrid.slab(
+        nx,
+        32,
+        1.0,
+        1.0,
+        R0=0.0,
+        jitter=0.2,
+        jitter_dirs="rz",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=seed,
+        r_on_walls=True,
+    )
+
+
+def test_dagp_unstructured_default_is_full(monkeypatch):
+    # Called without stability_check, dagp_unstructured (and _plane_dagp)
+    # use "full": no ARPACK screening of a plane with > 512 evolving rows
+    import inspect
+
+    for func in (us.dagp_unstructured, us._plane_dagp, us.build_grid_data):
+        default = inspect.signature(func).parameters["stability_check"].default
+        assert default == "full", func.__name__
+
+    def fail(*args, **kwargs):
+        raise AssertionError("ARPACK screening used")
+
+    monkeypatch.setattr(us, "_krylov_max_re", fail)
+    pol = _wall_slab(39)
+    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
+    assert grid.interior.sum() > 512
+    cn = np.arange(pol.n_nodes).reshape(-1, 1, 1)
+    _, stats = us.dagp_unstructured(grid, cn, pol.n_nodes, order=4)
+    assert stats["beta"] == 1.0
+
+
+def test_fast_in_worker_processes(monkeypatch, tmp_path):
+    # stability_check="fast" reaches _plane_dagp in the worker processes
+    # (plane_kwargs): every plane is screened with ARPACK in a worker (the
+    # spy, inherited through fork, records the process id in a file), and
+    # the grid data are bitwise those of one process
+    import os
+
+    from zoidberg import field as zbfield
+
+    log = tmp_path / "screened.txt"
+    orig = us._krylov_max_re
+
+    def spy(*args, **kwargs):
+        val = orig(*args, **kwargs)
+        with open(log, "a") as f:
+            f.write(f"{os.getpid()} {None if val is None else float(val)!r}\n")
+        return val
+
+    monkeypatch.setattr(us, "_krylov_max_re", spy)
+    # two distinct plane objects (identical meshes: the wall nodes must agree)
+    pols = [_wall_slab(39), _wall_slab(39)]
+    grid = us.UnstructuredGrid(pols, np.array([0.0, 0.5]), 1.0, dirichlet_walls=True)
+    field = zbfield.Slab(Bz=0.0, Bzprime=0.0)
+    two, stats2 = us.build_grid_data(
+        grid, field, k2=False, stability_check="fast", processes=2
+    )
+    lines = log.read_text().split()
+    pids, vals = lines[::2], lines[1::2]
+    assert len(pids) == 2 and str(os.getpid()) not in pids
+    assert all(v != "None" and abs(float(v) - TOL) >= 1e-6 for v in vals)
+    log.unlink()
+    one, stats1 = us.build_grid_data(grid, field, k2=False, stability_check="fast")
+    assert log.read_text().split()[::2] == [str(os.getpid())] * 2
+    assert stats1["dagp"] == stats2["dagp"]
+    assert one.keys() == two.keys()
+    for name in one:
+        a, b = np.asarray(one[name]), np.asarray(two[name])
+        assert a.dtype == b.dtype and a.shape == b.shape, name
+        assert a.tobytes() == b.tobytes(), name
 
 
 @pytest.mark.parametrize("bad", ["Full", "exact", "", None, 1])
