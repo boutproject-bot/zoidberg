@@ -189,11 +189,20 @@ def num_coefs(order):
 
 def _monomials(u, v, order):
     """Vandermonde columns [1, u, v, u^2, uv, v^2, ...] for arrays u, v."""
-    cols = []
+    u, v = np.asarray(u), np.asarray(v)
+    # Each power once, the products written straight into the result
+    pu = [u**p for p in range(order + 1)]
+    pv = [v**p for p in range(order + 1)]
+    out = np.empty(
+        np.broadcast_shapes(u.shape, v.shape) + (num_coefs(order),),
+        dtype=np.result_type(u, v, 1.0),
+    )
+    col = 0
     for degree in range(order + 1):
         for j in range(degree + 1):
-            cols.append(u ** (degree - j) * v**j)
-    return np.stack(cols, axis=-1)
+            np.multiply(pu[degree - j], pv[j], out=out[..., col])
+            col += 1
+    return out
 
 
 def _pinv_from_svd(u, s, vt):
@@ -1877,19 +1886,27 @@ def _plane_dagp(
         # upwinding is on.)
         lsq_v = dict(lsq, gradient=False)
 
-        def recon(node, offset):
-            r_inds, _, w_e, r_info = pol.lsq_weights(
-                pol.dof[node], eval_offsets=offset[:, None, :], **lsq_v
-            )
-            return r_inds, w_e[:, 0, :], r_info["fallback"]
-
-        # Offsets from the unknowns (nodes or dual-cell centroids)
+        # Offsets from the unknowns (nodes or dual-cell centroids). Both
+        # sides in one call, sorted by unknown: lsq_weights fits each
+        # distinct target of a block once, so every unknown is fitted about
+        # once instead of once per block that contains one of its faces
         off_l, off_r = pos_i, pos_i - edge_fp
         if shift is not None:
             off_l, off_r = off_l + shift[fi], off_r + shift[fj]
-        left_inds, left_w, fb_l = recon(fi, off_l)
-        right_inds, right_w, fb_r = recon(fj, off_r)
-        fallback += fb_l + fb_r
+        side = np.concatenate([fi, fj])
+        by_node = np.argsort(side, kind="stable")
+        r_inds, _, w_e, r_info = pol.lsq_weights(
+            pol.dof[side[by_node]],
+            eval_offsets=np.concatenate([off_l, off_r])[by_node, None, :],
+            **lsq_v,
+        )
+        back = np.empty_like(by_node)
+        back[by_node] = np.arange(len(by_node))
+        nfp = len(fi)
+        left_inds, right_inds = r_inds[back[:nfp]], r_inds[back[nfp:]]
+        left_w, right_w = w_e[back[:nfp], 0, :], w_e[back[nfp:], 0, :]
+        del r_inds, w_e
+        fallback += r_info["fallback"]
 
         # Face values of the coefficient a. By default they come from the
         # gradient fit; a separate lower-order fit is enough for second order
