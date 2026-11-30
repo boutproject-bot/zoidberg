@@ -43,3 +43,9 @@ deposits only about half of the side-wall parallel flux into the wall nodes.
 For a jittered slab use `us.UnstructuredPoloidalGrid.slab(nR, nZ, Lx, Lz)`
 as `poloidal` instead. The grid-file contract (variables and numbering) is
 documented in the docstring of `zoidberg/unstructured.py`.
+
+All nodes, Dirichlet wall nodes included, lie inside the x range
+(`wall_layout = 1`, `MXG = 1`, `nx = n_nodes + 2`), so `NXPE` must divide
+`n_nodes`. Migration note: the old layout 0 (wall nodes in the x guard cells)
+was removed; `wall_layout=0` raises `ValueError`, and grid files written
+without `wall_layout = 1` must be regenerated.
