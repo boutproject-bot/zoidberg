@@ -1538,30 +1538,35 @@ def som_weights(
     by_x = np.argsort(node_x)
     evolving = by_x[grid.interior[by_x]]
     walls = by_x[~grid.interior[by_x]]
+    n_ev, n_w = len(evolving), len(walls)
+    x_ev = node_x[evolving]
 
-    cell_number = np.full((nx, ny, 1), -1, dtype=int)
-    next_cell = 0
-    for k in evolving:
-        for y in range(ny):
-            cell_number[node_x[k], y, 0] = next_cell
-            next_cell += 1
-    n_evolving = next_cell
+    # Interior cells in loop order (evolving nodes by x, then y), then the
     # Dirichlet wall nodes (x boundary cells), inner then outer
-    for k in walls:
-        for y in range(ny):
-            cell_number[node_x[k], y, 0] = next_cell
-            next_cell += 1
+    cell_number = np.full((nx, ny, 1), -1, dtype=int)
+    cell_number[x_ev, :, 0] = np.arange(n_ev * ny).reshape(n_ev, ny)
+    n_evolving = n_ev * ny
+    cell_number[node_x[walls], :, 0] = n_evolving + np.arange(n_w * ny).reshape(
+        n_w, ny
+    )
+    next_cell = n_evolving + n_w * ny
 
+    # Parallel-boundary virtual cells: for each evolving node and y the
+    # backward one, then the forward one
     fwd_bnd = np.full((nx, ny, 1), -1, dtype=int)
     bwd_bnd = np.full((nx, ny, 1), -1, dtype=int)
-    for k in evolving:
-        for y in range(ny):
-            if maps["backward_hit"][y, k] != 0:
-                bwd_bnd[node_x[k], y, 0] = next_cell
-                next_cell += 1
-            if maps["forward_hit"][y, k] != 0:
-                fwd_bnd[node_x[k], y, 0] = next_cell
-                next_cell += 1
+    has = np.stack(
+        [
+            maps["backward_hit"][:, evolving].T != 0,
+            maps["forward_hit"][:, evolving].T != 0,
+        ],
+        axis=-1,
+    )  # (n_ev, ny, 2)
+    number = next_cell + np.cumsum(has.ravel()).reshape(has.shape) - 1
+    for d, bnd in ((0, bwd_bnd), (1, fwd_bnd)):
+        kk, yy = np.nonzero(has[..., d])
+        bnd[x_ev[kk], yy, 0] = number[kk, yy, d]
+    next_cell += int(np.sum(has))
 
     result = {
         "total_cells": next_cell,
@@ -1573,19 +1578,15 @@ def som_weights(
 
     for name, sign, bnd in (("forward", +1, fwd_bnd), ("backward", -1, bwd_bnd)):
         hit = maps[f"{name}_hit"]
+        # One leg per evolving node and y, in the order of the cells
+        legs = np.arange(n_ev * ny).reshape(n_ev, ny)
+        inside = hit[:, evolving].T == 0
         interior_leg = np.full((nx, ny, 1), -1, dtype=int)
         boundary_leg = np.full((nx, ny, 1), -1, dtype=int)
-        next_leg = 0
-        for k in evolving:
-            for y in range(ny):
-                if hit[y, k] == 0:
-                    interior_leg[node_x[k], y, 0] = next_leg
-                else:
-                    boundary_leg[node_x[k], y, 0] = next_leg
-                next_leg += 1
-        n_legs = next_leg
+        interior_leg[x_ev, :, 0] = np.where(inside, legs, -1)
+        boundary_leg[x_ev, :, 0] = np.where(inside, -1, legs)
+        n_legs = n_ev * ny
 
-        rows = [None] * n_legs
         # Small meshes (e.g. the 1D test grids) cannot provide the full
         # stencil; use as many nodes as there are
         n_min = min(grid.plane(j).n_nodes for j in range(ny))
@@ -1595,7 +1596,9 @@ def som_weights(
                 f"(mesh too small for num_coefs({order}) + {extra})"
             )
             extra = max(n_min - num_coefs(order), 0)
-        # Stencils, computed per target plane in one batch
+        # Entries (leg, column, weight), each row in stencil order;
+        # stencils computed per target plane in one batch
+        e_leg, e_col, e_val = [], [], []
         for y in range(ny):
             yt = (y + sign) % ny
             target = grid.plane(yt)
@@ -1615,19 +1618,22 @@ def som_weights(
                 )
                 stats["fallback"] += info["fallback"]
                 stats["snapped"] += info["snapped"]
-                for s, ii, ww in zip(src, inds, w):
-                    keep = np.abs(ww) > 1e-14
-                    cols = cell_number[node_x[ii[keep]], yt, 0]
-                    rows[interior_leg[node_x[s], y, 0]] = (cols, ww[keep])
-            for s in np.flatnonzero((hit[y] != 0) & grid.interior):
-                rows[boundary_leg[node_x[s], y, 0]] = (
-                    np.array([bnd[node_x[s], y, 0]]),
-                    np.array([1.0]),
-                )
+                keep = np.abs(w) > 1e-14
+                leg = interior_leg[node_x[src], y, 0]
+                e_leg.append(np.broadcast_to(leg[:, None], keep.shape)[keep])
+                e_col.append(cell_number[node_x[inds], yt, 0][keep])
+                e_val.append(w[keep])
+            bsrc = np.flatnonzero((hit[y] != 0) & grid.interior)
+            e_leg.append(boundary_leg[node_x[bsrc], y, 0])
+            e_col.append(bnd[node_x[bsrc], y, 0])
+            e_val.append(np.ones(len(bsrc)))
+        # CSR: rows in leg order, each row's entries in stencil order
+        e_leg = np.concatenate(e_leg)
+        by_leg = np.argsort(e_leg, kind="stable")
         ptr = np.zeros(n_legs + 1, dtype=int)
-        ptr[1:] = np.cumsum([len(r[0]) for r in rows])
-        cols = np.concatenate([r[0] for r in rows]).astype(int)
-        wts = np.concatenate([r[1] for r in rows])
+        ptr[1:] = np.cumsum(np.bincount(e_leg, minlength=n_legs))
+        cols = np.concatenate(e_col)[by_leg].astype(int)
+        wts = np.concatenate(e_val)[by_leg]
         if np.any(cols < 0):
             raise ValueError(f"{name}: negative column index in stencil")
         result.update(
