@@ -1260,6 +1260,11 @@ class GEQDSK(MagneticField):
         from scipy import interpolate
 
         self.psi_func = interpolate.RectBivariateSpline(self.r, self.z, self.psi)
+        # The derivative splines of psi, computed once: evaluating them gives
+        # the same bits as psi_func(x, z, dx=.., dy=.., grid=False), which
+        # recomputes the derivative coefficients of the whole spline per call
+        self._dpsi_dR = self.psi_func.partial_derivative(1, 0)
+        self._dpsi_dZ = self.psi_func.partial_derivative(0, 1)
 
         self.attributes = {}
         # Add to the attributes so that it can be written to file
@@ -1302,10 +1307,10 @@ class GEQDSK(MagneticField):
             self.boundary = boundary.PolygonBoundaryXZ(rlim, zlim)
 
     def Bxfunc(self, x, z, phi):
-        return -self.psi_func(x, z, dy=1, grid=False) / x
+        return -self._dpsi_dZ(x, z, grid=False) / x
 
     def Bzfunc(self, x, z, phi):
-        return self.psi_func(x, z, dx=1, grid=False) / x
+        return self._dpsi_dR(x, z, grid=False) / x
 
     def Byfunc(self, x, z, phi):
         # Interpolate to get flux surface normalised psi
