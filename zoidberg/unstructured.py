@@ -1206,7 +1206,7 @@ class UnstructuredGrid:
     MXG: int = 1
     MYG: int = 1
     multiple_of: int = 4
-    dirichlet_walls: bool = False
+    dirichlet_walls: bool = True
     wall_layout: int = 0
     _planes: list = dc_field(default_factory=list, init=False, repr=False)
 
@@ -3379,7 +3379,7 @@ def make_unstructured_grid(
     dagp_order=4,
     strict=True,
     multiple_of=4,
-    dirichlet_walls=False,
+    dirichlet_walls=True,
     domain_tol=1e-9,
     wall_layout=0,
     **grid_options,

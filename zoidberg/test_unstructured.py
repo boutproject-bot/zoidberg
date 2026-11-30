@@ -1,3 +1,4 @@
+import dataclasses
 import warnings
 from pathlib import Path
 
@@ -126,7 +127,8 @@ def test_injection_maps_in_grid_file(tmp_path):
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(By=1.0, Bz=0.0, Bzprime=0.0)
     _grid, d, _stats = us.make_unstructured_grid(
-        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0
+        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0,
+        dirichlet_walls=False,
     )
     cell = np.asarray(d["cell_number"])[..., 0]
     R, Z = np.asarray(d["R"])[..., 0], np.asarray(d["Z"])[..., 0]
@@ -160,7 +162,10 @@ def test_dagp_laplacian_quadratic():
     errs = []
     for n in (16, 32):
         pol = periodic_slab(n=n)
-        grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, multiple_of=4)
+        grid = us.UnstructuredGrid(
+            pol, np.array([0.0]), 1.0, multiple_of=4,
+            dirichlet_walls=False,
+        )
         cell = np.arange(pol.n_nodes).reshape(1, -1, 1)
         cell_number = np.full(grid.shape, -1)
         cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
@@ -239,7 +244,8 @@ def test_contract_variables_finite(tmp_path):
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     grid, data, _stats = us.make_unstructured_grid(
-        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0
+        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0,
+        dirichlet_walls=False,
     )
     required = [
         "unstructured",
@@ -312,7 +318,8 @@ def test_walls_y_marks_boundaries():
     )
     field = zbfield.Slab(Bz=0.0, Bzprime=0.0)
     grid, data, stats = us.make_unstructured_grid(
-        None, pol, field, ny=8, Ly=100.0, walls_y=True
+        None, pol, field, ny=8, Ly=100.0, walls_y=True,
+        dirichlet_walls=False,
     )
     assert stats["forward_hits"] == pol.n_nodes
     assert stats["backward_hits"] == pol.n_nodes
@@ -327,7 +334,7 @@ def test_dagp_stable():
 
     for n in (16, 24):
         pol = periodic_slab(n=n)
-        grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0)
+        grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=False)
         cell_number = np.full(grid.shape, -1)
         cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
         d, _ = us.dagp_unstructured(grid, cell_number, pol.n_nodes)
@@ -438,9 +445,9 @@ def test_stability_check_without_kept_faces():
 def test_nonuniform_planes_refused():
     # The maps trace one plane spacing, so the planes must be uniform in y
     pol = us.UnstructuredPoloidalGrid.slab(4, 4, 1.0, 1.0)
-    us.UnstructuredGrid(pol, [0.0, 0.25, 0.5, 0.75], 1.0)
+    us.UnstructuredGrid(pol, [0.0, 0.25, 0.5, 0.75], 1.0, dirichlet_walls=False)
     with pytest.raises(ValueError, match="uniformly spaced"):
-        us.UnstructuredGrid(pol, [0.0, 0.2, 0.5, 0.75], 1.0)
+        us.UnstructuredGrid(pol, [0.0, 0.2, 0.5, 0.75], 1.0, dirichlet_walls=False)
 
 
 def test_dirichlet_walls_layout_and_order():
@@ -505,7 +512,7 @@ def test_dagp_flows_and_conservation():
     from scipy.sparse import csr_matrix
 
     pol = periodic_slab(n=12)
-    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0)
+    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=False)
     cell_number = np.full(grid.shape, -1)
     cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
     d, _ = us.dagp_unstructured(grid, cell_number, pol.n_nodes)
@@ -793,7 +800,10 @@ def test_node_count_not_multiple_only_warns():
     # the grid is built, with a warning listing the valid NXPE
     pol = strip(nR=5, nZ=5)  # 25 nodes
     with pytest.warns(UserWarning, match="NXPE in \\[1, 5, 25\\]"):
-        grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, multiple_of=4)
+        grid = us.UnstructuredGrid(
+            pol, np.array([0.0]), 1.0, multiple_of=4,
+            dirichlet_walls=False,
+        )
     assert grid.n_interior == 25
 
 
@@ -879,7 +889,7 @@ def test_upwind_reconstruction_order():
         pol = us.UnstructuredPoloidalGrid.slab(
             8, n, 0.1, 1.0, R0=-0.05, jitter=0.2, jitter_dirs="z", seed=1234 + n
         )
-        grid = us.UnstructuredGrid(pol, np.array([0.0]), 10.0)
+        grid = us.UnstructuredGrid(pol, np.array([0.0]), 10.0, dirichlet_walls=False)
         cn = np.full(grid.shape, -1)
         cn[1:-1, 0, 0] = np.arange(pol.n_nodes)
         d, _ = us.dagp_unstructured(grid, cn, pol.n_nodes, strict=False, order=4)
@@ -1111,7 +1121,8 @@ def test_parallel_planes_identical():
     results = []
     for processes in (1, 3):
         _, data, _ = us.make_unstructured_grid(
-            None, planes, field, ny=4, Ly=1.0, processes=processes, k2=True
+            None, planes, field, ny=4, Ly=1.0, processes=processes, k2=True,
+            dirichlet_walls=False,
         )
         results.append(data)
     assert results[0].keys() == results[1].keys()
@@ -1229,7 +1240,8 @@ def test_k2_order0_equals_support_operator():
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(By=1.0, Bz=0.0, Bzprime=0.0)
     _, data, stats = us.make_unstructured_grid(
-        None, pol, field, ny=4, Ly=10.0, yperiodic=False, k2_order=0, k2=True
+        None, pol, field, ny=4, Ly=10.0, yperiodic=False, k2_order=0, k2=True,
+        dirichlet_walls=False,
     )
     assert stats["k2"]["order"] == 0
     so, _ = _support_half_divergences(data)
@@ -1305,13 +1317,18 @@ def test_k2_variables_in_grid_file(tmp_path):
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     us.make_unstructured_grid(
-        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0, k2=True
+        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0, k2=True,
+        dirichlet_walls=False,
     )
     us.make_unstructured_grid(
-        str(tmp_path / "n.nc"), pol, field, ny=4, Ly=10.0, k2=False
+        str(tmp_path / "n.nc"), pol, field, ny=4, Ly=10.0, k2=False,
+        dirichlet_walls=False,
     )
     # Default: K2 only with centroid unknowns (not on this strip)
-    us.make_unstructured_grid(str(tmp_path / "a.nc"), pol, field, ny=4, Ly=10.0)
+    us.make_unstructured_grid(
+        str(tmp_path / "a.nc"), pol, field, ny=4, Ly=10.0,
+        dirichlet_walls=False,
+    )
     from boututils.datafile import DataFile
 
     with DataFile(str(tmp_path / "g.nc")) as f:
@@ -1373,7 +1390,15 @@ def test_k2_tiny_grids():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             _, data, stats = us.make_unstructured_grid(
-                None, pol, field, ny=16, Ly=10.0, walls_y=True, k2=True, **kw
+                None,
+                pol,
+                field,
+                ny=16,
+                Ly=10.0,
+                walls_y=True,
+                k2=True,
+                dirichlet_walls=False,
+                **kw,
             )
         st = stats["k2"]
         assert list(st["order_counts"]) == [order], (nR, nZ, st["order_counts"])
@@ -1393,7 +1418,8 @@ def test_same_plane_twice_gives_the_same_grid():
     results = []
     for _ in range(2):
         _, data, stats = us.make_unstructured_grid(
-            None, pol, field, ny=4, Ly=10.0, k2=False
+            None, pol, field, ny=4, Ly=10.0, k2=False,
+            dirichlet_walls=False,
         )
         results.append(
             (stats["forward_hits"], stats["backward_hits"], data["total_cells"])
@@ -1504,7 +1530,10 @@ def test_field_attributes_in_grid_data():
     # written at the unknowns, as for structured grids
     field = zbfield.Slab(By=1.0, Bz=0.1, Bzprime=0.0)
     field.attributes = {"psi": lambda R, Z, phi: R**2 + Z + phi}
-    grid = us.UnstructuredGrid(strip(nR=8, nZ=8), np.linspace(0, 1, 4), 4 / 3)
+    grid = us.UnstructuredGrid(
+        strip(nR=8, nZ=8), np.linspace(0, 1, 4), 4 / 3,
+        dirichlet_walls=False,
+    )
     data, _ = us.build_grid_data(grid, field, k2=False)
     R, Z = data["R"][..., 0], data["Z"][..., 0]
     y = np.broadcast_to(grid.ycoords, R.shape)
@@ -1546,8 +1575,8 @@ def _wall_planes(dirichlet_walls):
 
 @pytest.mark.parametrize("planes_walls", [True, False])
 def test_dirichlet_walls_mismatch_warns(planes_walls):
-    # gmsh_planes defaults to dirichlet_walls=True, UnstructuredGrid to False:
-    # a mismatch (either way) must not pass silently
+    # both default to dirichlet_walls=True: a mismatch (either way) must not
+    # pass silently
     planes = _wall_planes(planes_walls)
     ycoords = np.arange(2.0)
     with pytest.warns(UserWarning, match="dirichlet_walls") as rec:
@@ -1580,11 +1609,14 @@ def test_make_unstructured_grid_dirichlet_walls_mismatch_warns(monkeypatch):
     monkeypatch.setattr(us, "build_grid_data", stop)  # stop after the grid
     with pytest.warns(UserWarning, match="gmsh_planes\\(dirichlet_walls=True\\)"):
         with pytest.raises(Stop):
-            us.make_unstructured_grid(None, planes, field, 2, 2.0, dirichlet_walls=False)
+            us.make_unstructured_grid(
+                None, planes, field, 2, 2.0,
+                dirichlet_walls=False,
+            )
 
 
 def test_dirichlet_walls_warning_points_at_caller():
-    planes = _wall_planes(True)
+    planes = _wall_planes(False)  # mismatch with the default True
     with pytest.warns(UserWarning, match="dirichlet_walls") as rec:
         us.UnstructuredGrid(planes, np.arange(2.0), 2.0, multiple_of=1)
     assert Path(rec[0].filename).name == Path(__file__).name
@@ -1803,7 +1835,10 @@ def test_test_grid_families_wall_layout():
 def test_wall_layout_needs_mxg_1():
     pol = strip(nR=8, nZ=8)
     with pytest.raises(ValueError, match="MXG = 1"):
-        us.UnstructuredGrid(pol, np.array([0.0]), 1.0, MXG=2, wall_layout=1)
+        us.UnstructuredGrid(
+            pol, np.array([0.0]), 1.0, MXG=2, wall_layout=1,
+            dirichlet_walls=False,
+        )
 
 
 def test_add_k2_to_file_wall_layout_mismatch(tmp_path):
@@ -1818,3 +1853,25 @@ def test_add_k2_to_file_wall_layout_mismatch(tmp_path):
 
     with DataFile(path) as f:
         assert int(f["wall_layout"]) == 1 and "k2_forward_rows" in f.keys()
+
+
+def test_dirichlet_walls_defaults_are_true():
+    # Q-IMPL-1b: all three entry points default to dirichlet_walls=True
+    import inspect
+
+    for f in (us.make_unstructured_grid, us.gmsh_planes):
+        assert inspect.signature(f).parameters["dirichlet_walls"].default is True
+    fields = {f.name: f for f in dataclasses.fields(us.UnstructuredGrid)}
+    assert fields["dirichlet_walls"].default is True
+
+
+def test_gmsh_planes_to_make_unstructured_grid_defaults_are_silent():
+    pytest.importorskip("gmsh")
+    shapes = [_curved_annulus(shift) for shift in (0.0, 0.03)]
+    planes = us.gmsh_planes(
+        [o for o, _ in shapes], [i for _, i in shapes], mesh_size=1 / 16
+    )
+    field = us.ShearedCylinderField(Bz0=0.1, Bzprime=0.1, Rc=1.5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        us.make_unstructured_grid(None, planes, field, ny=2, Ly=2.0, k2=False)
