@@ -445,7 +445,8 @@ def test_dagp_unstructured_default_is_full(monkeypatch):
     pol = _wall_slab(39)
     grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
     assert grid.interior.sum() > 512
-    cn = np.arange(pol.n_nodes).reshape(-1, 1, 1)
+    cn = np.full(grid.shape, -1)
+    cn[1:-1, 0, 0] = np.arange(pol.n_nodes)
     _, stats = us.dagp_unstructured(grid, cn, pol.n_nodes, order=4)
     assert stats["beta"] == 1.0
 

@@ -1,4 +1,5 @@
 import dataclasses
+import inspect
 import warnings
 from pathlib import Path
 
@@ -451,8 +452,8 @@ def test_nonuniform_planes_refused():
 
 
 def test_dirichlet_walls_layout_and_order():
-    # Wall nodes go into the x guard cells and get no divergence row; with
-    # exact wall values the operator is second order on the evolving nodes
+    # Wall nodes lie at the two ends of the x range (MXG = 1) and get no
+    # divergence row; with exact wall values the operator is second order on the evolving nodes
     from scipy.sparse import csr_matrix
 
     errs = []
@@ -471,13 +472,20 @@ def test_dirichlet_walls_layout_and_order():
             r_on_walls=True,
         )
         grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
-        assert grid.MXG == n and grid.n_interior == (n - 1) * n
-        assert grid.nx == grid.n_interior + 2 * n
+        assert grid.MXG == 1 and grid.n_interior == (n - 1) * n
+        assert grid.nx == pol.n_nodes + 2
         field = zbfield.Slab(Bz=0.0, Bzprime=0.0)
         data, stats = us.build_grid_data(grid, field)
         assert stats["dagp"]["max_re"] <= 1e-10
         cn = data["cell_number"][:, 0, 0]
-        assert np.all(cn[: grid.MXG] >= 0) and np.all(cn[-grid.MXG :] >= 0)
+        wn = data["wall_node"][:, 0, 0]
+        assert data["MXG"] == 1 and data["wall_layout"] == 1
+        assert cn[0] == cn[-1] == -1 and np.all(cn[1:-1] >= 0)
+        # n inner-wall nodes first, n outer-wall nodes last
+        assert np.all(wn[1 : 1 + n] == 1) and np.all(wn[-1 - n : -1] == 2)
+        assert np.all(wn[1 + n : -1 - n] == 0)
+        # Walls are numbered after the evolving cells
+        assert np.all(cn[wn > 0] >= grid.n_interior)
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
         def mat(name, shape, data=data):
@@ -644,7 +652,8 @@ def _curved_annulus(shift=0.0, n=200):
 
 def test_gmsh_curved_walls_order():
     # gmsh annulus with two curved walls: walls ordered inner first, outer
-    # last, unmoved by relaxation, Dirichlet in the guard cells; the operator
+    # last, unmoved by relaxation, Dirichlet nodes at the two ends of the x
+    # range; the operator
     # is second order on the evolving nodes and has no growing modes
     pytest.importorskip("gmsh")
     from scipy.sparse import csr_matrix
@@ -671,7 +680,11 @@ def test_gmsh_curved_walls_order():
         grid = us.UnstructuredGrid(
             pol, np.array([0.0]), 1.0, dirichlet_walls=True, multiple_of=1
         )
-        assert grid.MXG == max(len(w_in), len(w_out))
+        assert grid.MXG == 1 and grid.nx == pol.n_nodes + 2
+        assert np.array_equal(np.sort(grid.node_x[w_in]), 1 + np.arange(len(w_in)))
+        assert np.array_equal(
+            np.sort(grid.node_x[w_out]), grid.nx - 1 - len(w_out) + np.arange(len(w_out))
+        )
         assert not np.any(grid.interior[walls])
         data, stats = us.build_grid_data(grid, zbfield.Slab(Bz=0.0, Bzprime=0.0))
         assert stats["dagp"]["max_re"] <= 1e-10
@@ -775,7 +788,8 @@ def test_gmsh_planes_equal_counts():
     assert len({tuple(len(w) for w in p.walls) for p in planes}) == 1
     assert not np.allclose(planes[0].points, planes[1].points)
     grid = us.UnstructuredGrid(planes, np.arange(3.0), 3.0, dirichlet_walls=True)
-    assert grid.n_interior % 4 == 0
+    # NXPE divides all nodes in the x range, wall nodes included
+    assert grid.nx - 2 == grid.n_nodes and grid.n_nodes % 4 == 0
     for p in planes:
         assert np.all(p.dual_volumes() > 0)
         p._check_orientation()
@@ -1573,19 +1587,23 @@ def _wall_planes(dirichlet_walls):
     )
 
 
-@pytest.mark.parametrize("planes_walls", [True, False])
-def test_dirichlet_walls_mismatch_warns(planes_walls):
-    # both default to dirichlet_walls=True: a mismatch (either way) must not
-    # pass silently
-    planes = _wall_planes(planes_walls)
-    ycoords = np.arange(2.0)
-    with pytest.warns(UserWarning, match="dirichlet_walls") as rec:
-        us.UnstructuredGrid(
-            planes, ycoords, 2.0, multiple_of=1, dirichlet_walls=not planes_walls
-        )
-    msg = " ".join(str(w.message) for w in rec)
-    assert f"gmsh_planes(dirichlet_walls={planes_walls})" in msg
-    assert f"dirichlet_walls={not planes_walls}" in msg
+def test_gmsh_planes_dirichlet_walls_no_effect():
+    # All nodes, wall nodes included, lie in the x range: gmsh_planes rounds
+    # the same total with either dirichlet_walls, and a grid with either
+    # setting is built silently from either set of planes
+    planes = {w: _wall_planes(w) for w in (True, False)}
+    assert planes[True][0].n_nodes == planes[False][0].n_nodes
+    assert planes[True][0].n_nodes % 4 == 0
+    for p in planes[True]:
+        assert not hasattr(p, "_planes_dirichlet_walls")
+        assert not hasattr(p, "_planes_wall_layout")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for made_with in (True, False):
+            for walls in (True, False):
+                us.UnstructuredGrid(
+                    planes[made_with], np.arange(2.0), 2.0, dirichlet_walls=walls
+                )
 
 
 @pytest.mark.parametrize("walls", [True, False])
@@ -1594,44 +1612,6 @@ def test_dirichlet_walls_match_is_silent(walls):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         us.UnstructuredGrid(planes, np.arange(2.0), 2.0, dirichlet_walls=walls)
-
-
-def test_make_unstructured_grid_dirichlet_walls_mismatch_warns(monkeypatch):
-    planes = _wall_planes(True)
-    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
-
-    class Stop(Exception):
-        pass
-
-    def stop(*args, **kwargs):
-        raise Stop
-
-    monkeypatch.setattr(us, "build_grid_data", stop)  # stop after the grid
-    with pytest.warns(UserWarning, match="gmsh_planes\\(dirichlet_walls=True\\)"):
-        with pytest.raises(Stop):
-            us.make_unstructured_grid(
-                None, planes, field, 2, 2.0,
-                dirichlet_walls=False,
-            )
-
-
-def test_dirichlet_walls_warning_points_at_caller():
-    planes = _wall_planes(False)  # mismatch with the default True
-    with pytest.warns(UserWarning, match="dirichlet_walls") as rec:
-        us.UnstructuredGrid(planes, np.arange(2.0), 2.0, multiple_of=1)
-    assert Path(rec[0].filename).name == Path(__file__).name
-
-
-def test_planes_without_wall_marker_attribute():
-    # e.g. planes unpickled from before the marker existed: no check, no error
-    planes = _wall_planes(True)
-    for p in planes:
-        del p.__dict__["_planes_dirichlet_walls"]
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        us.UnstructuredGrid(
-            planes, np.arange(2.0), 2.0, multiple_of=1, dirichlet_walls=False
-        )
 
 
 class _TiltedSlab(zbfield.Slab):
@@ -1643,7 +1623,7 @@ class _TiltedSlab(zbfield.Slab):
         return np.full(np.shape(x), 0.4)
 
 
-def _layout_grid(wall_layout, multiple_of=4):
+def _layout_grid(multiple_of=4, dirichlet_walls=True, **kwargs):
     # 9 x 8 nodes, Dirichlet walls at R = 1.5 (8 nodes) and R = 2.5 (8 nodes)
     pol = us.UnstructuredPoloidalGrid.slab(
         9,
@@ -1666,53 +1646,37 @@ def _layout_grid(wall_layout, multiple_of=4):
         pol,
         np.linspace(0, 2 * np.pi, 4, endpoint=False),
         2 * np.pi,
-        dirichlet_walls=True,
+        dirichlet_walls=dirichlet_walls,
         multiple_of=multiple_of,
-        wall_layout=wall_layout,
+        **kwargs,
     )
 
 
-def test_wall_layout_same_matrices():
-    # wall_layout = 1 puts the wall nodes inside the x range (MXG = 1) but
-    # changes nothing else: same matrices, the same cell numbers and metric
-    # per node, only the x index of each node differs
+def test_wall_layout_contract():
+    # wall_layout = 1, the only layout: all nodes inside the x range
+    # (MXG = 1), walls at the two ends, wall_node and the version key
+    # written, walls numbered after the evolving cells, never parallel
+    # boundary points. (That the matrices are those of the removed layout 0
+    # was checked bitwise against 91eef01 when layout 0 was removed, T-103.)
     field = _TiltedSlab()
-    grids, datas = {}, {}
-    for layout in (0, 1):
-        grids[layout] = _layout_grid(layout)
-        datas[layout], _ = us.build_grid_data(grids[layout], field, k2=True)
-    g0, g1 = grids[0], grids[1]
-    d0, d1 = datas[0], datas[1]
-    pol = g0.plane(0)
+    g1 = _layout_grid()
+    d1, _ = us.build_grid_data(g1, field, k2=True)
+    pol = g1.plane(0)
     n_in, n_out = len(pol.walls[0]), len(pol.walls[1])
-    assert g0.MXG == d0["MXG"] == max(n_in, n_out) == 8
-    assert g1.MXG == d1["MXG"] == 1
-    assert g0.nx == g0.n_interior + 16 and g1.nx == pol.n_nodes + 2
-    assert np.array_equal(g0.interior, g1.interior)
-    # Only layout 1 writes the version key and wall_node
-    assert "wall_layout" not in d0 and "wall_node" not in d0
+    assert n_in == n_out == 8
+    assert g1.wall_layout == 1 and g1.MXG == d1["MXG"] == 1
+    assert g1.nx == pol.n_nodes + 2 and g1.n_interior == pol.n_nodes - 16
     assert d1["wall_layout"] == 1
-    assert set(d1) - set(d0) == {"wall_layout", "wall_node"}
-    assert any(k.startswith("k2_") for k in d0)
+    assert any(k.startswith("k2_") for k in d1)
+    # Passing wall_layout = 1 explicitly changes nothing
+    d_explicit, _ = us.build_grid_data(_layout_grid(wall_layout=1), field, k2=True)
+    assert set(d_explicit) == set(d1)
+    for k in d1:
+        a, b = np.asarray(d1[k]), np.asarray(d_explicit[k])
+        assert a.dtype == b.dtype and a.shape == b.shape, k
+        assert a.tobytes() == b.tobytes(), k
 
-    ny = g0.ny
-    per_node = [k for k in d0 if np.shape(d0[k]) == g0.shape]
-    assert "cell_number" in per_node and "dagp_us_volume" in per_node
-    assert "g_22" in per_node and "forward_R" in per_node
-    for k in d0:
-        if k in ("MXG",) or k.endswith("_xt_prime"):
-            continue
-        a, b = np.asarray(d0[k]), np.asarray(d1[k])
-        if k in per_node:
-            # Per node, after un-permuting along x
-            assert b.shape == g1.shape, k
-            assert a.dtype == b.dtype, k
-            assert np.array_equal(a[g0.node_x], b[g1.node_x]), k
-        else:
-            # Matrices, counts and flags: byte-identical
-            assert a.dtype == b.dtype and a.shape == b.shape, k
-            assert a.tobytes() == b.tobytes(), k
-
+    ny = g1.ny
     # wall_node: 0 evolving, 1 inner, 2 outer, -1 padding; consistent with
     # cell_number (walls are numbered after the evolving cells)
     wn, cn = d1["wall_node"], d1["cell_number"]
@@ -1724,64 +1688,94 @@ def test_wall_layout_same_matrices():
     assert np.all(wn[g1.node_x[g1.interior]] == 0)
     n_evolving = g1.n_interior * ny
     assert np.array_equal(wn[1:-1] > 0, cn[1:-1] >= n_evolving)
+    # Every cell exactly once
+    assert np.array_equal(np.sort(cn[1:-1].ravel()), np.arange(pol.n_nodes * ny))
     # Walls at the two ends of the x order
     assert np.all(wn[1 : 1 + n_in] == 1) and np.all(wn[-1 - n_out : -1] == 2)
 
-    # xt_prime sentinels: evolving nodes as before, wall nodes at their own
-    # index in layout 1 (never parallel-boundary points)
-    walls = ~g0.interior
+    # xt_prime sentinels: evolving nodes by their traced hits, wall nodes at
+    # their own index although their field lines hit the walls too (never
+    # parallel-boundary points)
+    maps = us.trace_maps(g1, field)
+    walls = ~g1.interior
     for name in ("forward", "backward"):
-        x0 = d0[f"{name}_xt_prime"][g0.node_x, :, 0]
+        hit = maps[f"{name}_hit"]
         x1 = d1[f"{name}_xt_prime"][g1.node_x, :, 0]
-        own0 = x0 == g0.node_x[:, None]
         own1 = x1 == g1.node_x[:, None]
-        assert np.array_equal(own0[~walls], own1[~walls])
-        assert np.array_equal(x0[~walls] == -1, x1[~walls] == -1)
-        assert np.array_equal(x0[~walls] == g0.nx, x1[~walls] == g1.nx)
-        assert np.any(~own0[~walls])  # evolving nodes hit the walls
-        assert np.any(~own0[walls])  # and so do wall nodes (layout 0)
+        assert np.array_equal(own1[~walls], hit[:, ~walls].T == 0)
+        assert np.array_equal(x1[~walls] == -1, hit[:, ~walls].T < 0)
+        assert np.array_equal(x1[~walls] == g1.nx, hit[:, ~walls].T > 0)
+        assert np.any(~own1[~walls])  # evolving nodes hit the walls
+        assert np.any(hit[:, walls] != 0)  # and so do wall nodes
         assert np.all(own1[walls])
 
 
 def test_wall_layout_node_count_hints():
-    # NXPE must divide the nodes in the x range: the evolving nodes in
-    # layout 0 (56 here), all nodes in layout 1 (72)
-    with pytest.warns(UserWarning, match="56 evolving nodes"):
-        _layout_grid(0, multiple_of=3)
+    # NXPE must divide all nodes in the x range, wall nodes included (72)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        _layout_grid(1, multiple_of=3)
-        _layout_grid(0, multiple_of=7)
+        _layout_grid(multiple_of=3)
     with pytest.warns(UserWarning, match="72 nodes") as rec:
-        _layout_grid(1, multiple_of=7)
+        _layout_grid(multiple_of=7)
     msg = str(rec[0].message)
     assert "[1, 2, 3, 4, 6, 8, 9, 12, 18, 24, 36, 72]" in msg
-    assert "wall_layout=1" in msg
+    assert "multiple_of=7" in msg
 
 
 def test_unknown_wall_layout_refused():
-    with pytest.raises(ValueError, match="wall_layout"):
-        _layout_grid(2)
+    with pytest.raises(ValueError, match="Unknown wall_layout"):
+        _layout_grid(wall_layout=2)
 
 
-def test_wall_layout_written_to_file(tmp_path):
+def test_wall_layout_0_removed():
+    # Layout 0 (walls in the x guard cells) was removed: every entry point
+    # that takes wall_layout refuses 0 with a clear message
+    match = "wall_layout = 0 .* was removed"
+    for walls in (True, False):
+        with pytest.raises(ValueError, match=match):
+            _layout_grid(wall_layout=0, dirichlet_walls=walls)
+    pol = strip(nR=8, nZ=8)
+    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
+    with pytest.raises(ValueError, match=match):
+        us.make_unstructured_grid(None, pol, field, 2, 2.0, wall_layout=0)
+    with pytest.raises(ValueError, match=match):
+        us.make_test_grid("bout_mms_cyl", 8, wall_layout=0, k2=False)
+    with pytest.raises(ValueError, match=match):
+        us.family_grid("bout_mms_cyl", 8, wall_layout=0)
+    with pytest.raises(ValueError, match=match):
+        us.gmsh_planes([None], mesh_size=0.1, wall_layout=0)  # before meshing
+    for f in (us.make_unstructured_grid, us.gmsh_planes, us.family_grid):
+        assert inspect.signature(f).parameters["wall_layout"].default == 1
+    fields = {f.name: f for f in dataclasses.fields(us.UnstructuredGrid)}
+    assert fields["wall_layout"].default == 1
+
+
+@pytest.mark.parametrize("dirichlet_walls", [True, False])
+def test_wall_layout_written_to_file(tmp_path, dirichlet_walls):
+    # Every grid, also one without walls, gets wall_layout = 1, MXG = 1 and
+    # wall_node (all 0 in the x range without walls)
     from boututils.datafile import DataFile
 
     field = _TiltedSlab()
-    grid = _layout_grid(1)
+    grid = _layout_grid(dirichlet_walls=dirichlet_walls)
     data, _ = us.build_grid_data(grid, field, k2=False)
     us.write_unstructured(str(tmp_path / "g.nc"), grid, data)
     with DataFile(str(tmp_path / "g.nc")) as f:
         assert int(f["wall_layout"]) == 1
         assert int(f["MXG"]) == 1
         assert int(f["nx"]) == grid.n_nodes + 2
-        assert np.array_equal(np.asarray(f["wall_node"]), data["wall_node"])
+        wn = np.asarray(f["wall_node"])
+        assert np.array_equal(wn, data["wall_node"])
+    assert np.all(wn[[0, -1]] == -1)
+    if dirichlet_walls:
+        assert np.count_nonzero(wn[1:-1] > 0) == 16 * grid.ny
+    else:
+        assert np.all(wn[1:-1] == 0) and grid.n_interior == grid.n_nodes
 
 
-@pytest.mark.parametrize("wall_layout", [0, 1])
-def test_gmsh_planes_node_count_wall_layout(wall_layout):
-    # gmsh_planes rounds the nodes in the x range to multiple_of: the
-    # non-wall nodes in layout 0, all nodes in layout 1
+def test_gmsh_planes_node_count_wall_layout():
+    # gmsh_planes rounds all nodes (the nodes in the x range, wall nodes
+    # included) to multiple_of
     pytest.importorskip("gmsh")
     shapes = [_curved_annulus(shift) for shift in (0.0, 0.03)]
     planes = us.gmsh_planes(
@@ -1789,11 +1783,10 @@ def test_gmsh_planes_node_count_wall_layout(wall_layout):
         [i for _, i in shapes],
         mesh_size=1 / 16,
         multiple_of=8,
-        wall_layout=wall_layout,
     )
     n = planes[0].n_nodes
     n_walls = sum(len(w) for w in planes[0].walls)
-    assert ((n if wall_layout else n - n_walls) % 8 == 0) and n_walls % 8 != 0
+    assert n % 8 == 0 and n_walls % 8 != 0
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         us.UnstructuredGrid(
@@ -1802,31 +1795,20 @@ def test_gmsh_planes_node_count_wall_layout(wall_layout):
             2.0,
             multiple_of=8,
             dirichlet_walls=True,
-            wall_layout=wall_layout,
-        )
-    # A grid with the other layout is told
-    with pytest.warns(UserWarning, match="wall_layout"):
-        us.UnstructuredGrid(
-            planes,
-            np.arange(2.0),
-            2.0,
-            multiple_of=1,
-            dirichlet_walls=True,
-            wall_layout=1 - wall_layout,
         )
 
 
 def test_test_grid_families_wall_layout():
-    # make_test_grid and family_grid pass wall_layout to the grid; unknown
-    # family parameters are refused instead of being ignored
+    # make_test_grid and family_grid build layout 1 (by default and with
+    # wall_layout=1); unknown family parameters are refused instead of
+    # being ignored
     grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, wall_layout=1, k2=False)
     assert grid.wall_layout == 1 and data["wall_layout"] == 1 and data["MXG"] == 1
     grid0, data0, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
-    assert grid0.wall_layout == 0 and "wall_layout" not in data0
-    assert data0["MXG"] == 8
-    cn, cn0 = data["cell_number"], data0["cell_number"]
-    assert np.array_equal(cn[grid.node_x], cn0[grid0.node_x])
-    grid, _ = us.family_grid("bout_mms_cyl", 8, wall_layout=1)
+    assert grid0.wall_layout == 1 and data0["wall_layout"] == 1
+    assert data0["MXG"] == 1
+    assert np.array_equal(data["cell_number"], data0["cell_number"])
+    grid, _ = us.family_grid("bout_mms_cyl", 8)
     assert grid.wall_layout == 1 and grid.MXG == 1
     with pytest.raises(ValueError, match="Unknown test-grid family parameters"):
         us.make_test_grid("bout_mms", 8, wall_layuot=1, k2=False)
@@ -1834,20 +1816,25 @@ def test_test_grid_families_wall_layout():
 
 def test_wall_layout_needs_mxg_1():
     pol = strip(nR=8, nZ=8)
-    with pytest.raises(ValueError, match="MXG = 1"):
-        us.UnstructuredGrid(
-            pol, np.array([0.0]), 1.0, MXG=2, wall_layout=1,
-            dirichlet_walls=False,
-        )
+    for kw in ({}, {"wall_layout": 1}):
+        with pytest.raises(ValueError, match="MXG = 1"):
+            us.UnstructuredGrid(
+                pol, np.array([0.0]), 1.0, MXG=2, dirichlet_walls=False, **kw
+            )
 
 
-def test_add_k2_to_file_wall_layout_mismatch(tmp_path):
+def test_add_k2_to_file_wall_layout(tmp_path):
+    # A file without the version key (the removed layout 0) is refused; a
+    # layout-1 file gets its k2 variables
     path = str(tmp_path / "g.nc")
-    us.make_test_grid("bout_mms_cyl", 8, filename=path, wall_layout=1, k2=False)
-    grid0, field = us.family_grid("bout_mms_cyl", 8)
-    with pytest.raises(ValueError, match="wall_layout 1, the grid 0"):
-        us.add_k2_to_file(path, grid0, field)
-    grid1, field = us.family_grid("bout_mms_cyl", 8, wall_layout=1)
+    grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
+    old = {k: v for k, v in data.items() if k not in ("wall_layout", "wall_node")}
+    path0 = str(tmp_path / "g0.nc")
+    us.write_unstructured(path0, grid, old)
+    grid1, field = us.family_grid("bout_mms_cyl", 8)
+    with pytest.raises(ValueError, match="wall_layout 0: only wall_layout 1"):
+        us.add_k2_to_file(path0, grid1, field)
+    us.write_unstructured(path, grid, data)
     us.add_k2_to_file(path, grid1, field)
     from boututils.datafile import DataFile
 
