@@ -603,15 +603,17 @@ class DommaschkPotentials(MagneticField):
         self.Bxf = lambdify((self.R, self.phi, self.Z), Bx, "numpy")
         self.Byf = lambdify((self.R, self.phi, self.Z), By, "numpy")
         self.Bzf = lambdify((self.R, self.phi, self.Z), Bz, "numpy")
+        # Normalisation: B_y on the axis, evaluated once
+        self._By_axis = self.Byf(self.R_0, 0, 0)
 
     def Bxfunc(self, x, z, phi):
-        return self.Bxf(x, phi, z) / self.Byf(self.R_0, 0, 0) * self.B_0
+        return self.Bxf(x, phi, z) / self._By_axis * self.B_0
 
     def Byfunc(self, x, z, phi):
-        return self.Byf(x, phi, z) / self.Byf(self.R_0, 0, 0) * self.B_0
+        return self.Byf(x, phi, z) / self._By_axis * self.B_0
 
     def Bzfunc(self, x, z, phi):
-        return self.Bzf(x, phi, z) / self.Byf(self.R_0, 0, 0) * self.B_0
+        return self.Bzf(x, phi, z) / self._By_axis * self.B_0
 
     def Sfunc(self, x, z, y):
         """
