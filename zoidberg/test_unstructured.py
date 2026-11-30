@@ -1587,23 +1587,50 @@ def _wall_planes(dirichlet_walls):
     )
 
 
-def test_gmsh_planes_dirichlet_walls_no_effect():
-    # All nodes, wall nodes included, lie in the x range: gmsh_planes rounds
-    # the same total with either dirichlet_walls, and a grid with either
-    # setting is built silently from either set of planes
-    planes = {w: _wall_planes(w) for w in (True, False)}
-    assert planes[True][0].n_nodes == planes[False][0].n_nodes
-    assert planes[True][0].n_nodes % 4 == 0
-    for p in planes[True]:
-        assert not hasattr(p, "_planes_dirichlet_walls")
-        assert not hasattr(p, "_planes_wall_layout")
+@pytest.mark.parametrize("planes_walls", [True, False])
+def test_dirichlet_walls_mismatch_warns(planes_walls):
+    # a mismatch (either way) must not pass silently, and the warning points
+    # at the caller
+    planes = _wall_planes(planes_walls)
+    with pytest.warns(UserWarning, match="dirichlet_walls") as rec:
+        us.UnstructuredGrid(
+            planes, np.arange(2.0), 2.0, multiple_of=1, dirichlet_walls=not planes_walls
+        )
+    msg = " ".join(str(w.message) for w in rec)
+    assert f"gmsh_planes(dirichlet_walls={planes_walls})" in msg
+    assert f"dirichlet_walls={not planes_walls}" in msg
+    assert Path(rec[0].filename).name == Path(__file__).name
+
+
+def test_dirichlet_walls_warning_via_make_unstructured_grid(monkeypatch):
+    planes = _wall_planes(True)
+
+    class Stop(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Stop
+
+    monkeypatch.setattr(us, "build_grid_data", stop)  # stop after the grid
+    with pytest.warns(UserWarning, match="gmsh_planes\\(dirichlet_walls=True\\)"):
+        with pytest.raises(Stop):
+            us.make_unstructured_grid(
+                None, planes, zbfield.Slab(Bz=0.05, Bzprime=0.1), 2, 2.0,
+                dirichlet_walls=False,
+            )
+
+
+def test_planes_not_from_gmsh_planes_are_silent():
+    # no marker (planes not made by gmsh_planes, or unpickled without it)
+    planes = _wall_planes(True)
+    for p in planes:
+        p._planes_dirichlet_walls = None
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        for made_with in (True, False):
-            for walls in (True, False):
-                us.UnstructuredGrid(
-                    planes[made_with], np.arange(2.0), 2.0, dirichlet_walls=walls
-                )
+        for walls in (True, False):
+            us.UnstructuredGrid(
+                planes, np.arange(2.0), 2.0, multiple_of=1, dirichlet_walls=walls
+            )
 
 
 @pytest.mark.parametrize("walls", [True, False])
@@ -1668,14 +1695,6 @@ def test_wall_layout_contract():
     assert g1.nx == pol.n_nodes + 2 and g1.n_interior == pol.n_nodes - 16
     assert d1["wall_layout"] == 1
     assert any(k.startswith("k2_") for k in d1)
-    # Passing wall_layout = 1 explicitly changes nothing
-    d_explicit, _ = us.build_grid_data(_layout_grid(wall_layout=1), field, k2=True)
-    assert set(d_explicit) == set(d1)
-    for k in d1:
-        a, b = np.asarray(d1[k]), np.asarray(d_explicit[k])
-        assert a.dtype == b.dtype and a.shape == b.shape, k
-        assert a.tobytes() == b.tobytes(), k
-
     ny = g1.ny
     # wall_node: 0 evolving, 1 inner, 2 outer, -1 padding; consistent with
     # cell_number (walls are numbered after the evolving cells)

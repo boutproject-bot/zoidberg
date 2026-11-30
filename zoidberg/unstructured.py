@@ -425,6 +425,9 @@ class UnstructuredPoloidalGrid:
             h_Z = h if h_Z is None else h_Z
         self.h = np.array([float(h_R), float(h_Z)])
         self.walls = None
+        # dirichlet_walls given to gmsh_planes (None: not made by it); only
+        # used to warn when the grid is built with another setting
+        self._planes_dirichlet_walls = None
         self.centroid_dofs = False
         self._dof = None
         if walls is not None:
@@ -1242,6 +1245,23 @@ class UnstructuredGrid:
         if len(n) != 1:
             raise ValueError("All planes must have the same number of nodes")
         self.n_nodes = n.pop()
+        for p in self._planes:
+            made_with = getattr(p, "_planes_dirichlet_walls", None)
+            if made_with is not None and made_with != self.dirichlet_walls:
+                warnings.warn(
+                    f"The planes were made with gmsh_planes(dirichlet_walls="
+                    f"{made_with}) but the grid has dirichlet_walls="
+                    f"{self.dirichlet_walls}: "
+                    + (
+                        "the planes' wall nodes become evolving nodes"
+                        if made_with
+                        else "the planes' wall nodes become Dirichlet walls"
+                    )
+                    + ". Pass the same dirichlet_walls to gmsh_planes and to "
+                    "UnstructuredGrid / make_unstructured_grid",
+                    stacklevel=3,  # the caller (past the dataclass __init__)
+                )
+                break
         self._layout()
         n_x = self.nx - 2 * self.MXG  # nodes in the x range (xstart..xend)
         if n_x % self.multiple_of != 0:
@@ -3646,8 +3666,10 @@ def gmsh_planes(
     nodes than the largest are re-meshed with the missing nodes added in
     their largest triangles. The total is rounded up to a multiple of
     ``multiple_of``: all nodes, wall nodes included, lie in the x range, and
-    ``NXPE`` must divide their number. ``dirichlet_walls`` has no effect
-    (kept for the callers); ``wall_layout`` must be 1.
+    ``NXPE`` must divide their number. ``dirichlet_walls`` does not change the
+    meshing: it is recorded on the planes, and ``UnstructuredGrid`` warns if
+    it is built with another ``dirichlet_walls`` (the wall nodes would turn
+    into evolving nodes, or the reverse). ``wall_layout`` must be 1.
     ``relax``, ``centroid_dofs``, ``wall_size``, ``wall_distance`` and ``polygon``: see
     :meth:`UnstructuredPoloidalGrid.from_gmsh`.
     """
@@ -3676,6 +3698,7 @@ def gmsh_planes(
         for p, o, i in zip(planes, outers, inners)
     ]
     for p in planes:
+        p._planes_dirichlet_walls = bool(dirichlet_walls)
         if relax:
             p.centroidal_relax(omega=1.5)
         if centroid_dofs:
