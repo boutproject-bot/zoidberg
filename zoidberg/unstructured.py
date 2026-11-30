@@ -1942,17 +1942,32 @@ def _csr(n_rows, row_idx, col_idx, vals):
     Duplicate (row, column) entries are summed: BOUT++ inserts the entries
     into PETSc with INSERT_VALUES, which would keep only one of them.
     """
-    order = np.lexsort((col_idx, row_idx))
+    row_idx, col_idx = np.asarray(row_idx), np.asarray(col_idx)
+    new = None
+    if len(row_idx) and row_idx.min() >= 0 and col_idx.min() >= 0:
+        # One stable sort of the combined key (row, column) gives the
+        # permutation of np.lexsort((col_idx, row_idx)), so duplicates are
+        # summed in the same order
+        n_cols = int(col_idx.max()) + 1
+        if (int(row_idx.max()) + 1) * n_cols < 2**62:
+            key = row_idx.astype(np.int64) * n_cols + col_idx
+            order = np.argsort(key, kind="stable")
+            key = key[order]
+            new = np.ones(len(key), dtype=bool)
+            new[1:] = key[1:] != key[:-1]
+    if new is None:
+        order = np.lexsort((col_idx, row_idx))
     row_idx, col_idx, vals = row_idx[order], col_idx[order], vals[order]
     if len(row_idx):
-        new = np.ones(len(row_idx), dtype=bool)
-        new[1:] = (row_idx[1:] != row_idx[:-1]) | (col_idx[1:] != col_idx[:-1])
+        if new is None:
+            new = np.ones(len(row_idx), dtype=bool)
+            new[1:] = (row_idx[1:] != row_idx[:-1]) | (col_idx[1:] != col_idx[:-1])
         group = np.cumsum(new) - 1
         vals = np.bincount(group, weights=vals)
         row_idx, col_idx = row_idx[new], col_idx[new]
     ptr = np.zeros(n_rows + 1, dtype=int)
-    np.add.at(ptr, row_idx + 1, 1)
-    np.cumsum(ptr, out=ptr)
+    # (a row index >= n_rows gives an error, as before)
+    np.cumsum(np.bincount(row_idx, minlength=n_rows), out=ptr[1:])
     return ptr, col_idx.astype(int), vals
 
 
@@ -2311,40 +2326,61 @@ def _clip_tri_tri(S, D):
     """Intersection polygons of the counter-clockwise triangles ``S[m]`` and
     ``D[m]`` (vectorised Sutherland-Hodgman). Returns ``(P (M, 9, 2), cnt)``:
     the vertices, padded with the first one (so that the padding edges have
-    zero length)."""
+    zero length); empty intersections (``cnt = 0``) are all zeros."""
     M = len(S)
     maxv = 9
-    P = np.zeros((M, maxv, 2))
-    P[:, :3] = S
-    cnt = np.full(M, 3)
     idx = np.arange(maxv)
+    # Rows whose polygon is still non-empty (an empty polygon stays empty).
+    # The work arrays hold only these rows, and only as many vertex slots as
+    # the largest polygon among them; slots >= cnt are never used. The
+    # surviving vertices are moved to the front in order (cumsum scatter)
+    alive = np.arange(M)
+    Pa, ca = np.asarray(S, dtype=float), np.full(M, 3)
     for e in range(3):
-        a = D[:, e]
-        ed = D[:, (e + 1) % 3] - a
-        valid = idx[None, :] < cnt[:, None]
+        nv = int(ca.max(initial=0))
+        if nv == 0:
+            break
+        Da = D[alive]
+        a = Da[:, e]
+        ed = Da[:, (e + 1) % 3] - a
+        Q = Pa[:, :nv]
+        valid = idx[None, :nv] < ca[:, None]
         # Signed distance, >= 0 inside the (counter-clockwise) clip triangle
-        dist = ed[:, None, 0] * (P[..., 1] - a[:, None, 1]) - ed[:, None, 1] * (
-            P[..., 0] - a[:, None, 0]
+        dist = ed[:, None, 0] * (Q[..., 1] - a[:, None, 1]) - ed[:, None, 1] * (
+            Q[..., 0] - a[:, None, 0]
         )
-        nxt = (idx[None, :] + 1) % np.maximum(cnt[:, None], 1)
-        Pn = np.take_along_axis(P, nxt[..., None].repeat(2, axis=2), axis=1)
-        dn = np.take_along_axis(dist, nxt, axis=1)
+        # Next vertex (cyclic within the first cnt slots)
+        Qn = np.empty_like(Q)
+        Qn[:, :-1] = Q[:, 1:]
+        dn = np.empty_like(dist)
+        dn[:, :-1] = dist[:, 1:]
+        rows = np.arange(len(ca))
+        last = np.maximum(ca, 1) - 1
+        Qn[rows, last] = Q[:, 0]
+        dn[rows, last] = dist[:, 0]
         inside = dist >= 0
         cross = valid & (inside != (dn >= 0))
         t = np.where(cross, dist / np.where(cross, dist - dn, 1.0), 0.0)
-        X = P + t[..., None] * (Pn - P)
+        X = Q + t[..., None] * (Qn - Q)
         # Emit the current vertex if inside, then the crossing point
-        out = np.zeros((M, 2 * maxv, 2))
-        keep = np.zeros((M, 2 * maxv), dtype=bool)
-        out[:, 0::2] = P
-        out[:, 1::2] = X
+        keep = np.zeros((len(ca), 2 * nv), dtype=bool)
         keep[:, 0::2] = valid & inside
         keep[:, 1::2] = cross
-        order = np.argsort(~keep, axis=1, kind="stable")
-        P = np.take_along_axis(out, order[..., None].repeat(2, axis=2), axis=1)[
-            :, :maxv
-        ]
-        cnt = np.minimum(keep.sum(axis=1), maxv)
+        pos = np.cumsum(keep, axis=1) - 1
+        new_cnt = np.minimum(keep.sum(axis=1), maxv)
+        take = keep & (pos < maxv)
+        nv2 = int(new_cnt.max(initial=0))
+        Pn = np.zeros((len(ca), max(nv2, 1), 2))
+        r, s = np.nonzero(take[:, 0::2])
+        Pn[r, pos[:, 0::2][r, s]] = Q[r, s]
+        r, s = np.nonzero(take[:, 1::2])
+        Pn[r, pos[:, 1::2][r, s]] = X[r, s]
+        live = new_cnt > 0
+        alive, Pa, ca = alive[live], Pn[live], new_cnt[live]
+    cnt = np.zeros(M, dtype=int)
+    cnt[alive] = ca
+    P = np.zeros((M, maxv, 2))
+    P[alive, : Pa.shape[1]] = Pa
     pad = idx[None, :] >= cnt[:, None]
     P = np.where(pad[..., None], P[:, :1], P)
     return P, cnt
@@ -2433,15 +2469,19 @@ def _k2_pieces(src, td, od, chunk=50000):
         S = ts[i_] - ts[i_, :1] + rel0[:, None]
         D = td[k_] - ts[i_, :1] + rel0[:, None]
         P, cnt = _clip_tri_tri(S, D)
+        # Only polygons with at least three vertices can be pieces
+        poly = np.flatnonzero(cnt >= 3)
+        P = P[poly]
         m = _poly_moments(P)
-        good = (cnt >= 3) & (m[:, 0] > 1e-14 * np.abs(_tri_area_signed(S)))
+        good = m[:, 0] > 1e-14 * np.abs(_tri_area_signed(S[poly]))
         # The pieces are convex: the dof (origin) is inside if it is on the
         # left of every edge
         Pn = np.roll(P, -1, axis=1)
         crs = P[..., 0] * Pn[..., 1] - P[..., 1] * Pn[..., 0]
         contains = np.all(crs >= 0, axis=1)
-        outo.append(o[good])
-        outk.append(od[k_][good])
+        sel = poly[good]
+        outo.append(o[sel])
+        outk.append(od[k_][sel])
         outm.append(m[good])
         outc.append(contains[good])
     if not outo:
