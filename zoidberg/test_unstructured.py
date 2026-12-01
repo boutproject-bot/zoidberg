@@ -1881,3 +1881,31 @@ def test_gmsh_planes_to_make_unstructured_grid_defaults_are_silent():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         us.make_unstructured_grid(None, planes, field, ny=2, Ly=2.0, k2=False)
+
+
+def _write_meshio_square(path):
+    import meshio
+
+    R, Z = np.meshgrid(np.linspace(1.0, 2.0, 3), np.linspace(0.0, 1.0, 3))
+    pts = np.column_stack([R.ravel(), Z.ravel(), np.zeros(9)])
+    tri = []
+    for j in range(2):
+        for i in range(2):
+            a = 3 * j + i
+            tri += [[a, a + 1, a + 4], [a, a + 4, a + 3]]
+    meshio.write(str(path), meshio.Mesh(pts, [("triangle", np.array(tri))]))
+
+
+def test_from_meshio_warns_without_walls(tmp_path):
+    # P-165: no walls= -> warn about the min/max R fallback
+    path = tmp_path / "square.vtk"
+    _write_meshio_square(path)
+    with pytest.warns(UserWarning, match="no walls= given"):
+        mesh = us.UnstructuredPoloidalGrid.from_meshio(path)
+    assert mesh.walls is None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        mesh = us.UnstructuredPoloidalGrid.from_meshio(
+            path, walls=([0, 3, 6], [2, 5, 8])
+        )
+    assert [list(w) for w in mesh.walls] == [[0, 3, 6], [2, 5, 8]]

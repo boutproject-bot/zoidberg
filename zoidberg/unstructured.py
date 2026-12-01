@@ -441,9 +441,20 @@ class UnstructuredPoloidalGrid:
 
     @classmethod
     def from_meshio(cls, path, **kwargs):
-        """Read a (non-periodic) triangle mesh with meshio."""
+        """Read a (non-periodic) triangle mesh with meshio.
+
+        Without ``walls=``, the walls are the lines of minimum and maximum
+        R (as for any unmarked mesh); a UserWarning says so.
+        """
         import meshio
 
+        if kwargs.get("walls") is None:
+            warnings.warn(
+                f"from_meshio({path!r}): no walls= given; the walls are taken "
+                "to be the lines of minimum and maximum R",
+                UserWarning,
+                stacklevel=2,
+            )
         mesh = meshio.read(path)
         tri = mesh.cells_dict["triangle"]
         return cls(mesh.points[:, 0], mesh.points[:, 1], tri, **kwargs)
