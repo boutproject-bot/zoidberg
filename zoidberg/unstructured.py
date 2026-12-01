@@ -3613,8 +3613,27 @@ def k2_divergence(
 def _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, stacklevel):
     """Warn about wall options without effect or with the discouraged
     combination ``map_walls=False`` without ``near_wall_hits=True``.
+    ``map_walls`` and ``perp_walls`` act on the Dirichlet wall nodes
+    (``grid.interior``), ``near_wall_hits`` on planes with marked walls
+    (see :func:`trace_maps`), whatever ``dirichlet_walls``.
     ``stacklevel`` counts from the caller of this function."""
-    if not map_walls and not near_wall_hits:
+    no_dirichlet = bool(np.all(grid.interior))
+    marked = any(
+        p.walls is not None and len(p.walls[1]) for p in grid._planes
+    )
+    no_nodes = "the grid has no Dirichlet wall nodes (dirichlet_walls=False or no walls)"
+    ignored = []
+    if no_dirichlet and not map_walls:
+        ignored.append(("map_walls=False", no_nodes))
+    if no_dirichlet and not perp_walls:
+        ignored.append(("perp_walls=False", no_nodes))
+    if near_wall_hits and not marked:
+        ignored.append(("near_wall_hits=True", "the planes have no marked walls"))
+    for name, reason in ignored:
+        warnings.warn(
+            f"{name} has no effect: {reason}", UserWarning, stacklevel=stacklevel
+        )
+    if not map_walls and not near_wall_hits and not no_dirichlet:
         warnings.warn(
             "map_walls=False without near_wall_hits=True: the stencils of end "
             "points next to a wall extrapolate one-sidedly, because the wall "
@@ -3623,24 +3642,6 @@ def _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, stacklevel):
             "map_walls=False together with near_wall_hits=True (walls crossed "
             "by field lines), or keep the defaults (walls that are flux "
             "surfaces)",
-            UserWarning,
-            stacklevel=stacklevel,
-        )
-    if not np.all(grid.interior):
-        return
-    ignored = [
-        f"{name}={value}"
-        for name, value, default in (
-            ("map_walls", map_walls, True),
-            ("near_wall_hits", near_wall_hits, False),
-            ("perp_walls", perp_walls, True),
-        )
-        if bool(value) != default
-    ]
-    if ignored:
-        warnings.warn(
-            f"{', '.join(ignored)} has no effect: the grid has no Dirichlet "
-            "wall nodes (dirichlet_walls=False or no walls)",
             UserWarning,
             stacklevel=stacklevel,
         )

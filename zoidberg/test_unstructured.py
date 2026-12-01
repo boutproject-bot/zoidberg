@@ -2049,7 +2049,7 @@ def test_in_domain_graded_mesh_and_far_node():
     assert np.array_equal(mesh.in_domain(q), d.find_simplex(q) >= 0)
 
 
-def _wall_option_grid(dirichlet_walls):
+def _wall_option_grid(dirichlet_walls, marked=False):
     pol = us.UnstructuredPoloidalGrid.slab(
         9,
         8,
@@ -2063,65 +2063,116 @@ def _wall_option_grid(dirichlet_walls):
         seed=3,
         r_on_walls=True,
     )
+    if marked:
+        tol = 1e-9
+        pol.walls = (
+            np.flatnonzero(pol.R <= pol.R.min() + tol),
+            np.flatnonzero(pol.R >= pol.R.max() - tol),
+        )
     grid = us.UnstructuredGrid(
         pol, np.array([0.0, 0.5]), 1.0, dirichlet_walls=dirichlet_walls
     )
     return grid, zbfield.Slab(Bz=0.05, Bzprime=0.0)
 
 
-def _wall_warnings(dirichlet_walls, **options):
-    grid, field = _wall_option_grid(dirichlet_walls)
+# (dirichlet_walls, marked walls on the planes)
+_WALL_KINDS = {
+    "dirichlet_unmarked": (True, False),
+    "marked_not_dirichlet": (False, True),
+    "dirichlet_marked": (True, True),
+    "neither": (False, False),
+}
+
+
+def _wall_run(kind, **options):
+    grid, field = _wall_option_grid(*_WALL_KINDS[kind])
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
-        us.build_grid_data(grid, field, k2=False, **options)
-    return [x for x in w if "wall" in str(x.message) and "has no effect" in str(x.message)
-            or "near_wall_hits=True" in str(x.message)], w
+        data, _ = us.build_grid_data(grid, field, k2=False, **options)
+    return data, w
+
+
+def _wall_warnings(kind, **options):
+    _, w = _wall_run(kind, **options)
+    mine = [x for x in w if "has no effect" in str(x.message)
+            or "near_wall_hits=True" in str(x.message)]
+    return mine
+
+
+def _same_data(a, b):
+    assert a.keys() == b.keys()
+    return all(
+        np.array_equal(np.asarray(a[k]), np.asarray(b[k])) for k in a
+    )
+
+
+# option -> kinds in which it changes the output
+_WALL_EFFECT = {
+    "map_walls": ("dirichlet_unmarked", "dirichlet_marked"),
+    "near_wall_hits": ("marked_not_dirichlet", "dirichlet_marked"),
+    "perp_walls": ("dirichlet_unmarked", "dirichlet_marked"),
+}
+_WALL_OFF = {"map_walls": False, "near_wall_hits": True, "perp_walls": False}
+
+
+@pytest.mark.parametrize("kind", list(_WALL_KINDS))
+@pytest.mark.parametrize("option", list(_WALL_OFF))
+def test_wall_option_warns_exactly_when_without_effect(kind, option):
+    # The warning "has no effect" appears if and only if the option leaves
+    # the written data unchanged
+    base, _ = _wall_run(kind)
+    changed, w = _wall_run(kind, **{option: _WALL_OFF[option]})
+    effect = not _same_data(base, changed)
+    assert effect == (kind in _WALL_EFFECT[option])
+    ineffective = [
+        x for x in w if f"{option}={_WALL_OFF[option]} has no effect" in str(x.message)
+    ]
+    assert len(ineffective) == (0 if effect else 1)
+    if ineffective:
+        assert ineffective[0].filename == __file__  # points at the user's call
 
 
 @pytest.mark.parametrize(
     "options",
     [
         {},
-        {"map_walls": False, "near_wall_hits": True},
-        {"map_walls": False, "near_wall_hits": True, "perp_walls": False},
         {"perp_walls": False},
+        {"map_walls": False, "near_wall_hits": True, "perp_walls": False},
     ],
 )
-def test_wall_options_silent_with_walls(options):
-    mine, _ = _wall_warnings(True, **options)
-    assert mine == []
+def test_wall_options_silent_when_effective(options):
+    assert _wall_warnings("dirichlet_marked", **options) == []
 
 
-@pytest.mark.parametrize(
-    "options, name",
-    [
-        ({"map_walls": False, "near_wall_hits": True}, "map_walls=False"),
-        ({"near_wall_hits": True}, "near_wall_hits=True"),
-        ({"perp_walls": False}, "perp_walls=False"),
-    ],
-)
-def test_wall_options_without_walls_warn(options, name):
-    mine, _ = _wall_warnings(False, **options)
-    assert len(mine) == 1
-    assert issubclass(mine[0].category, UserWarning)
-    assert name in str(mine[0].message)
-    assert mine[0].filename == __file__  # points at the user's call
+def test_tcv_x21_wall_options_silent():
+    # Hermes-3 TCV-X21: Dirichlet walls, planes with marked walls,
+    # map_walls=False and near_wall_hits=True
+    assert _wall_warnings("dirichlet_marked", map_walls=False, near_wall_hits=True) == []
 
 
-def test_wall_options_silent_without_walls_with_defaults():
-    mine, _ = _wall_warnings(False)
-    assert mine == []
+@pytest.mark.parametrize("kind", list(_WALL_KINDS))
+def test_wall_options_silent_with_defaults(kind):
+    assert _wall_warnings(kind) == []
 
 
 def test_map_walls_without_near_wall_hits_warns():
-    mine, _ = _wall_warnings(True, map_walls=False)
+    mine = _wall_warnings("dirichlet_marked", map_walls=False)
     assert len(mine) == 1
     assert "near_wall_hits=True" in str(mine[0].message)
     assert mine[0].filename == __file__
 
 
+@pytest.mark.parametrize("kind", ["marked_not_dirichlet", "neither"])
+def test_map_walls_false_without_dirichlet_nodes_warns_once(kind):
+    # no Dirichlet nodes: only "has no effect", not also the advice about
+    # near_wall_hits
+    mine = _wall_warnings(kind, map_walls=False)
+    assert len(mine) == 1
+    assert "map_walls=False has no effect" in str(mine[0].message)
+
+
 def test_make_unstructured_grid_wall_warning_points_at_caller():
-    grid, field = _wall_option_grid(True)
+    grid, field = _wall_option_grid(True, marked=True)
     with pytest.warns(UserWarning, match="near_wall_hits=True") as rec:
         us.make_unstructured_grid(
             None, grid.poloidal if hasattr(grid, "poloidal") else grid.planes[0],
