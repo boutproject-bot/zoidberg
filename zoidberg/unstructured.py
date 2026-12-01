@@ -1674,6 +1674,16 @@ STABILITY_CHECKS = ("full", "fast")
 # does not converge within 500 falls back to the dense eigenvalues after
 # about 7000 matrix-vector products per run (7021 measured, STAB-OPT)
 KRYLOV_MAXITER = 500
+# Arnoldi restarts per ARPACK run for planes with more than dense_limit rows
+# (the only check there, for both stability_check values): one per
+# ARPACK_ROWS_PER_RESTART rows, at least KRYLOV_MAXITER. The real planes
+# above 4096 rows converge in at most 186 restarts with 6112 rows (Dommaschk
+# 3 mm, 16 runs) and about 435 with 18708 rows (TCV-X21 4e-3:1e-3), so the
+# cap leaves a factor of 3.3 or more (P-323)
+ARPACK_ROWS_PER_RESTART = 10
+# Lanczos vectors of the retry after a run that did not converge (default
+# 20); its restart cap is scaled down to the same number of products
+ARPACK_RETRY_NCV = 40
 
 
 def _check_stability_check(stability_check):
@@ -1696,7 +1706,10 @@ def _max_real_eigenvalue(
 ):
     """Largest real part of the eigenvalues of the sparse matrix ``L``,
     relative to its infinity norm. Dense for ``n <= dense_limit`` rows,
-    ARPACK otherwise.
+    ARPACK otherwise (:func:`_arpack_max_re`, for both ``stability_check``
+    values: one fully converged run, retried once). NaN with a warning
+    ("stability not verified") if neither run converges: the caller then
+    stops raising beta.
 
     ``stability_check="full"`` (default): exactly that; ARPACK is never
     called for ``n <= dense_limit``.
@@ -1720,8 +1733,6 @@ def _max_real_eigenvalue(
     The plane operators checked so far
     (nearly real spectra with a gap) were all decided as by the dense
     eigenvalues."""
-    from scipy.sparse.linalg import ArpackNoConvergence, eigs
-
     _check_stability_check(stability_check)
     scale = abs(L).sum(axis=1).max()
     if scale == 0:
@@ -1734,14 +1745,65 @@ def _max_real_eigenvalue(
                 return max_re
         ev = np.linalg.eigvals(L.toarray())
     else:
-        try:
-            ev = eigs(L, k=6, which="LR", return_eigenvectors=False, maxiter=20 * n)
-        except ArpackNoConvergence as err:
-            ev = err.eigenvalues
+        max_re = _arpack_max_re(L, scale)
+        if max_re is None:
+            warnings.warn(
+                f"ARPACK did not converge for {n} rows: stability not verified",
+                stacklevel=2,
+            )
+            return np.nan
+        return max_re
     if ev.size == 0:
         warnings.warn("No eigenvalue converged: stability not verified", stacklevel=2)
         return np.nan
     return float(np.max(ev.real)) / scale
+
+
+def _arpack_maxiter(n):
+    """Restart cap of an ARPACK run (default 20 Lanczos vectors) for ``n`` rows"""
+    return max(KRYLOV_MAXITER, n // ARPACK_ROWS_PER_RESTART)
+
+
+def _arpack_max_re(L, scale, maxiter=None, retry_ncv=None):
+    """Largest real part of the 6 rightmost eigenvalues (ARPACK, "LR") of
+    ``L`` relative to ``scale``, for planes with more than dense_limit rows
+    (dense eigenvalues are too expensive there). One run from a fixed start
+    vector, at most ``maxiter`` restarts (default :func:`_arpack_maxiter`).
+    If it does not converge fully (or gives fewer than 6 finite values) it
+    is retried once, from another fixed start vector with ``retry_ncv``
+    Lanczos vectors (default :data:`ARPACK_RETRY_NCV`) and about as many
+    matrix-vector products. Partly converged values are never used: they
+    can miss the rightmost eigenvalue (P-323). None unless a run converges
+    fully. Not a proof: a converged run can also miss the rightmost
+    eigenvalue (see :func:`_max_real_eigenvalue`)."""
+    from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigs
+
+    n = L.shape[0]
+    if maxiter is None:
+        maxiter = _arpack_maxiter(n)
+    if retry_ncv is None:
+        retry_ncv = ARPACK_RETRY_NCV
+    retry_ncv = min(retry_ncv, n)
+    # products per restart: ncv - k (14 with the default ncv = 20)
+    retry_maxiter = max(1, maxiter * 14 // max(retry_ncv - 6, 14))
+    rng = np.random.default_rng(20261201)
+    for ncv, cap in ((None, maxiter), (retry_ncv, retry_maxiter)):
+        v0 = rng.standard_normal(n)
+        try:
+            ev = eigs(
+                L,
+                k=6,
+                which="LR",
+                v0=v0,
+                ncv=ncv,
+                return_eigenvectors=False,
+                maxiter=cap,
+            )
+        except (ArpackNoConvergence, ArpackError):
+            continue
+        if ev.size == 6 and np.all(np.isfinite(ev)):
+            return float(np.max(ev.real)) / scale
+    return None
 
 
 def _krylov_max_re(L, scale, agree, maxiter=KRYLOV_MAXITER):

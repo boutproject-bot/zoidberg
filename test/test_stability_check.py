@@ -10,6 +10,8 @@ that disagree must not be accepted). It is a heuristic: the documented
 failure class (an unstable eigenvalue right of eigenvalues with large
 imaginary parts near the imaginary axis) is kept as an expected failure."""
 
+import warnings
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -507,3 +509,144 @@ def test_invalid_stability_check(real_operator, bad):
 
     with pytest.raises(ValueError, match="stability_check"):
         us.build_grid_data(grid, zbfield.Slab(), stability_check=bad)
+
+
+# ----------------------------------------------------------------------
+# More than dense_limit rows: ARPACK only (P-323). dense_limit=0 sends the
+# test matrices down that path.
+
+
+def _large(L, stability_check="full", **kwargs):
+    return us._max_real_eigenvalue(
+        L, dense_limit=0, threshold=TOL, stability_check=stability_check, **kwargs
+    )
+
+
+@pytest.fixture
+def eigs_spy(monkeypatch):
+    """Records the keyword arguments of every ARPACK call; ``spy.replies``
+    (if set) replaces the calls in turn: an exception is raised, an array
+    returned, None calls ARPACK"""
+    import scipy.sparse.linalg
+
+    orig = scipy.sparse.linalg.eigs
+
+    class Spy:
+        calls = []
+        replies = None
+
+        def __call__(self, *args, **kwargs):
+            self.calls.append(kwargs)
+            if self.replies is not None:
+                r = self.replies[len(self.calls) - 1]
+                if isinstance(r, Exception):
+                    raise r
+                if r is not None:
+                    return r
+            return orig(*args, **kwargs)
+
+    spy = Spy()
+    spy.calls = []
+    monkeypatch.setattr(scipy.sparse.linalg, "eigs", spy)
+    return spy
+
+
+def _partial(values):
+    from scipy.sparse.linalg import ArpackNoConvergence
+
+    values = np.asarray(values, dtype=complex)
+    return ArpackNoConvergence("partly converged", values, np.zeros((1, values.size)))
+
+
+@pytest.mark.parametrize("check", ["full", "fast"])
+def test_large_converged_value_is_arpacks(real_operator, eigs_spy, check):
+    # One fully converged run from a fixed start vector: the value is
+    # ARPACK's (and the dense one to ARPACK accuracy), with the capped
+    # number of restarts
+    from scipy.sparse.linalg import eigs
+
+    L = real_operator
+    got = _large(L, check)
+    assert len(eigs_spy.calls) == 1
+    c = eigs_spy.calls[0]
+    assert c["maxiter"] == us._arpack_maxiter(L.shape[0]) and c["ncv"] is None
+    ref = eigs(L, k=6, which="LR", v0=c["v0"], return_eigenvectors=False)
+    assert got == ref.real.max() / _scale(L)
+    assert abs(got - _dense(L)) <= 1e-9
+    # fixed start vector: the same value again
+    assert _large(L, check) == got
+
+
+@pytest.mark.parametrize("check", ["full", "fast"])
+def test_large_partial_values_never_used(real_operator, eigs_spy, check):
+    # ARPACK stops with plausible-looking, partly converged (stable) values
+    # twice: they are never used. The failed run is retried once (other
+    # start vector, more Lanczos vectors), then NaN with a warning
+    s = _scale(real_operator)
+    partial = _partial([-2e-3 * s, -3e-3 * s, -4e-3 * s])
+    eigs_spy.replies = [partial, partial]
+    with pytest.warns(UserWarning, match="not verified"):
+        got = _large(real_operator, check)
+    assert np.isnan(got)
+    assert len(eigs_spy.calls) == 2
+    assert eigs_spy.calls[1]["ncv"] == us.ARPACK_RETRY_NCV > 20
+    assert not np.array_equal(eigs_spy.calls[0]["v0"], eigs_spy.calls[1]["v0"])
+
+
+def test_large_partial_run_retried(real_operator, eigs_spy, recwarn):
+    # A run that does not converge is replaced by the retry; its partial
+    # value (here larger than the true one) has no influence
+    s = _scale(real_operator)
+    eigs_spy.replies = [_partial([1e-3 * s]), None]
+    got = _large(real_operator)
+    assert not [w for w in recwarn if "not verified" in str(w.message)]
+    assert len(eigs_spy.calls) == 2
+    assert eigs_spy.calls[1]["ncv"] == us.ARPACK_RETRY_NCV
+    assert abs(got - _dense(real_operator)) <= 1e-9
+
+
+def test_large_too_few_values_not_used(real_operator, eigs_spy):
+    # fewer than 6 or non-finite values count as not converged
+    s = _scale(real_operator)
+    few = np.array([-1e-3 * s] * 5, dtype=complex)
+    bad = np.array([-1e-3 * s] * 5 + [np.nan], dtype=complex)
+    eigs_spy.replies = [few, bad]
+    with pytest.warns(UserWarning, match="not verified"):
+        assert np.isnan(_large(real_operator))
+    eigs_spy.calls.clear()
+    eigs_spy.replies = [bad, None]
+    assert abs(_large(real_operator) - _dense(real_operator)) <= 1e-9
+
+
+def test_large_not_converging_is_bounded(eigs_spy):
+    # The crowded counterexample (n/2 - 1 pairs near the imaginary axis):
+    # ARPACK does not converge within the restart cap. Two capped runs with
+    # about the same number of products, then "not verified" (NaN): never a
+    # stable value
+    n = 600
+    m = n // 2 - 1
+    k = np.arange(1, m + 1)
+    lams = list(-1e-5 - 1e-4 * (k / m) ** 2 + 0.5j * k / m) + [1e-4 + 0.2j]
+    L = _block_diagonal(lams)
+    with pytest.warns(UserWarning, match="not verified"):
+        assert np.isnan(_large(L))
+    assert len(eigs_spy.calls) == 2
+    cap = us._arpack_maxiter(n)
+    assert cap == 500
+    for c in eigs_spy.calls:
+        assert 0 <= cap * 14 - c["maxiter"] * ((c["ncv"] or 20) - 6) < 40
+    # one restart per 10 rows above 5000 rows
+    assert us._arpack_maxiter(18708) == 1870
+
+
+def test_large_not_verified_stops_beta(monkeypatch):
+    # NaN from the check keeps beta (no doubling) and warns once per
+    # plane; the "still has growing modes" warning is not given
+    pol = _wall_slab(3)
+    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
+    monkeypatch.setattr(us, "_max_real_eigenvalue", lambda *a, **k: np.nan)
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        b = us._plane_dagp(pol, order=4, evolving=grid.interior)
+    assert b["beta"] == 1.0 and np.isnan(b["max_re"])
+    assert not [w for w in rec if "growing modes" in str(w.message)]
