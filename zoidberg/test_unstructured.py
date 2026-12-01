@@ -1909,3 +1909,23 @@ def test_from_meshio_warns_without_walls(tmp_path):
             path, walls=([0, 3, 6], [2, 5, 8])
         )
     assert [list(w) for w in mesh.walls] == [[0, 3, 6], [2, 5, 8]]
+
+
+def test_in_domain_skinny_triangles():
+    # P-306: a point in a long skinny triangle whose centroid is not among
+    # the 12 nearest must still be inside. Reference: scipy's Delaunay.
+    from scipy.spatial import Delaunay
+
+    g = np.linspace(0.0, 1.0, 20)
+    R, Z = np.meshgrid(g, g)
+    pts = np.vstack([np.column_stack([R.ravel(), Z.ravel()]), [[5.0, 0.5]]])
+    d = Delaunay(pts)
+    mesh = us.UnstructuredPoloidalGrid(pts[:, 0], pts[:, 1], d.simplices)
+    assert list(mesh.in_domain([[1.1, 0.5], [0.5, 0.5], [6.0, 0.5]])) == [
+        True,
+        True,
+        False,
+    ]
+    q = np.random.default_rng(1).uniform([-0.5, -0.5], [5.5, 1.5], (2000, 2))
+    assert np.array_equal(mesh.in_domain(q), d.find_simplex(q) >= 0)
+
