@@ -1978,3 +1978,39 @@ def test_add_k2_to_file_grid_id_tmp_and_tolerance(tmp_path, monkeypatch):
     assert 10e-10 * h < 1e-10
     with pytest.raises(ValueError, match="forward_R"):
         us.add_k2_to_file(path, grid, field)
+
+
+class _RadialDriftField(zbfield.MagneticField):
+    """Cylindrical field with B_R = 0.01 (field lines move in R) and
+    B_phi = 1 or B_phi = R."""
+
+    def __init__(self, By_is_R):
+        self.By_is_R = By_is_R
+        self.attributes = {}
+
+    def Bxfunc(self, x, z, phi):
+        return np.full(np.shape(x), 0.01)
+
+    def Byfunc(self, x, z, phi):
+        x = np.asarray(x, dtype=float)
+        return x.copy() if self.By_is_R else np.ones(np.shape(x))
+
+    def Bzfunc(self, x, z, phi):
+        return np.full(np.shape(x), 0.1)
+
+    def Rfunc(self, x, z, phi):
+        return np.asarray(x, dtype=float)
+
+
+@pytest.mark.parametrize("By_is_R, expected", [(False, "B"), (True, "dV")])
+def test_k2_auto_tube_volume_uses_By_over_R(By_is_R, expected):
+    # P-312: integral(ds/|B|) = integral(dphi R/B_phi), so "auto" must test
+    # B_phi/R, not B_phi: B_phi = 1 varies as B_phi/R along a field line that
+    # moves in R ("B"); B_phi = R gives a constant B_phi/R ("dV")
+    pol, _, layout = us.family_spec("bout_mms_cyl_sheared", 8)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _, _, stats = us.make_unstructured_grid(
+            None, pol, _RadialDriftField(By_is_R), **layout, k2=True
+        )
+    assert stats["k2"]["tube_volume"] == expected

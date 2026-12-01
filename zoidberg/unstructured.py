@@ -3169,11 +3169,12 @@ def k2_divergence(
     ``"dV"`` (``V_tube = dV`` of the source cell, exact for area-preserving
     maps), ``"B"`` (``A B_n integral(ds/|B|)`` along the leg, Simpson rule
     with the traced half point, for fields whose ``B_y`` changes along the
-    field lines) or ``"auto"`` (``"dV"`` if ``B_y`` is constant along every
-    leg to 1e-10, else ``"B"``). ``pullback(R, Z, j, sign)``: optional
-    exact map of points of plane ``j + sign`` to plane ``j`` (tests),
-    instead of tracing with ``rtol``. ``processes``: worker processes, one
-    plane pair at a time. Identical plane pairs (same meshes, legs and
+    field lines) or ``"auto"`` (``"dV"`` if ``b = B_y/R`` (cylindrical
+    fields; ``B_y`` in slabs), the quantity in ``integral(ds/|B|)``, is
+    constant along every leg to 1e-10, else ``"B"``).
+    ``pullback(R, Z, j, sign)``: optional exact map of points of plane
+    ``j + sign`` to plane ``j`` (tests), instead of tracing with ``rtol``.
+    ``processes``: worker processes, one plane pair at a time. Identical plane pairs (same meshes, legs and
     pulled-back vertices to 1e-12 node spacings) are computed once.
 
     Always-on self-checks (``AssertionError``): the pieces do not overlap
@@ -3225,7 +3226,7 @@ def k2_divergence(
         for name, sign in (("forward", 1), ("backward", -1)):
             for j in range(ny):
                 pol = grid.plane(j)
-                b0, _ = bfield(pol.dof[:, 0], pol.dof[:, 1], grid.ycoords[j])
+                _, b0 = bfield(pol.dof[:, 0], pol.dof[:, 1], grid.ycoords[j])
                 for R, Z, y in (
                     (
                         maps[f"{name}_half_R"][j],
@@ -3238,7 +3239,7 @@ def k2_divergence(
                         grid.ycoords[j] + sign * dyj[j],
                     ),
                 ):
-                    b1, _ = bfield(R, Z, y)
+                    _, b1 = bfield(R, Z, y)
                     if np.max(np.abs(b1 - b0) / np.abs(b0)) > 1e-10:
                         const = False
         tube_volume = "dV" if const else "B"
