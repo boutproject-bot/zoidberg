@@ -1911,6 +1911,19 @@ def test_from_meshio_warns_without_walls(tmp_path):
     assert [list(w) for w in mesh.walls] == [[0, 3, 6], [2, 5, 8]]
 
 
+def test_from_meshio_periodic_in_R_does_not_warn(tmp_path):
+    # P-165: a mesh periodic in R has no walls, so no warning about them;
+    # periodic in Z only, the min/max R walls still apply and it warns
+    path = tmp_path / "square.vtk"
+    _write_meshio_square(path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        mesh = us.UnstructuredPoloidalGrid.from_meshio(path, period_R=1.5)
+    assert mesh.walls is None and mesh.period[0] == 1.5
+    with pytest.warns(UserWarning, match="no walls= given"):
+        us.UnstructuredPoloidalGrid.from_meshio(path, period_Z=1.5)
+
+
 def test_in_domain_skinny_triangles():
     # P-306: a point in a long skinny triangle whose centroid is not among
     # the 12 nearest must still be inside. Reference: scipy's Delaunay.
