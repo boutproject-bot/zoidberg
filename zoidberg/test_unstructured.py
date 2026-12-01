@@ -2014,3 +2014,23 @@ def test_k2_auto_tube_volume_uses_By_over_R(By_is_R, expected):
             None, pol, _RadialDriftField(By_is_R), **layout, k2=True
         )
     assert stats["k2"]["tube_volume"] == expected
+
+
+def test_in_domain_graded_mesh_and_far_node():
+    # P-306: the exact fallback searches each triangle size class within its
+    # own radius; graded meshes and a far node stay exact
+    from scipy.spatial import Delaunay
+
+    f = np.mgrid[0:0.1:1e-2, 0:1:1e-2].reshape(2, -1).T
+    c = np.mgrid[0.1:1.0001:0.1, 0:1.0001:0.1].reshape(2, -1).T
+    pts = np.vstack([f, c, [[3.0, 0.5]]])
+    d = Delaunay(pts)
+    mesh = us.UnstructuredPoloidalGrid(pts[:, 0], pts[:, 1], d.simplices)
+    rng = np.random.default_rng(2)
+    q = np.vstack(
+        [
+            rng.uniform([-0.3, -0.3], [3.3, 1.3], (3000, 2)),
+            np.column_stack([rng.uniform(-0.02, 0.0, 500), rng.uniform(0, 1, 500)]),
+        ]
+    )
+    assert np.array_equal(mesh.in_domain(q), d.find_simplex(q) >= 0)

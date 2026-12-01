@@ -153,6 +153,7 @@ Parallel divergence ("K2", by default only with centroid unknowns, see build_gri
 """
 
 import copy
+import itertools
 import time
 import warnings
 from collections import Counter
@@ -725,7 +726,7 @@ class UnstructuredPoloidalGrid:
         self.centroid_dofs = bool(enable)
         self._dof = None
         self._kdtree = None
-        for attr in ("_centroid_tree", "_centroids", "_centroid_rmax"):
+        for attr in ("_centroid_tree", "_centroids", "_centroid_buckets"):
             if hasattr(self, attr):
                 delattr(self, attr)
         return self
@@ -840,7 +841,7 @@ class UnstructuredPoloidalGrid:
         self._faces = None
         self._kdtree = None
         self._dof = None
-        for attr in ("_centroid_tree", "_centroids", "_centroid_rmax"):
+        for attr in ("_centroid_tree", "_centroids", "_centroid_buckets"):
             if hasattr(self, attr):
                 delattr(self, attr)
 
@@ -1171,10 +1172,13 @@ class UnstructuredPoloidalGrid:
         """True where positions lie inside the meshed domain: a barycentric
         test, with tolerance ``10*tol``, against the (up to) 12 triangles whose
         centroids are nearest to each point (periodic-aware). Points that none
-        of these contains are tested against every triangle whose centroid
-        lies within the largest centroid-to-vertex distance of the mesh, which
-        includes any triangle that can contain them, so the result is exact
-        also for large or skinny triangles."""
+        of these contains are tested against every triangle that can contain
+        them: triangles are grouped by their centroid-to-vertex distance
+        (classes a factor 2 apart, one centroid tree per class), and each
+        class is searched within its own largest distance (after a
+        bounding-box test). The result is thus exact also for large or
+        skinny triangles, while a few large triangles do not widen the
+        search for the many small ones."""
         pos = np.atleast_2d(np.asarray(pos, dtype=float))
         if np.all(np.isfinite(self.period)):
             return np.ones(len(pos), dtype=bool)
@@ -1184,10 +1188,8 @@ class UnstructuredPoloidalGrid:
             cen = self.wrap(tri.mean(axis=1))
             self._centroids = cen
             self._centroid_tree = KDTree(self._scaled(cen), boxsize=self._tree_box)
-        if not hasattr(self, "_centroid_rmax"):
-            # Largest centroid-to-vertex distance, scaled coordinates
-            rel = (tri - tri.mean(axis=1, keepdims=True)) / self.h
-            self._centroid_rmax = float(np.sqrt((rel**2).sum(axis=-1)).max())
+        if not hasattr(self, "_centroid_buckets"):
+            self._centroid_buckets = self._radius_classes(tri)
         k = min(12, len(self.triangles))
         q = self.wrap(pos)
         eps = tol * 10
@@ -1197,23 +1199,96 @@ class UnstructuredPoloidalGrid:
             inside |= self._in_triangles(tri[cand[:, c]], q, eps)
         # Exact fallback for the rest. A point with all barycentric
         # coordinates >= -eps is within (1 + 3 eps) * (centroid-to-vertex
-        # distance) of the centroid.
+        # distance) of the centroid, so each radius class is searched within
+        # its largest such distance. Chunks are bounded by the number of
+        # (point, triangle) candidate pairs.
         miss = np.flatnonzero(~inside)
-        r = self._centroid_rmax * (1.0 + 3.0 * eps) * (1.0 + 1e-9)
-        block = 4096
-        for start in range(0, len(miss), block):
-            idx = miss[start : start + block]
-            near = self._centroid_tree.query_ball_point(
-                self._scaled(q[idx]), r, return_sorted=False
-            )
-            counts = np.fromiter((len(n) for n in near), dtype=int, count=len(idx))
-            if not counts.sum():
+        if not len(miss):
+            return inside
+        qs = self._scaled(q[miss])
+        max_pairs = 1 << 20
+        qm = q[miss]
+        classes, lo_t, hi_t = self._centroid_buckets
+        for tree, tri_ids, rmax, lo, hi in classes:
+            # Only points inside the bounding box of the class's triangles
+            # (non-periodic directions; barycentric coordinates >= -eps
+            # reach at most 3 eps * box size beyond it)
+            size = np.where(np.isfinite(hi - lo), hi - lo, 0.0)
+            pad = (3.0 * eps + 1e-9) * size + 1e-9 * self.h
+            ok = ~inside[miss]
+            ok &= np.all((qm >= lo - pad) & (qm <= hi + pad), axis=1)
+            todo = np.flatnonzero(ok)
+            if not len(todo):
                 continue
-            point = np.repeat(idx, counts)
-            t_ind = np.concatenate([np.asarray(n, dtype=int) for n in near])
-            hit = self._in_triangles(tri[t_ind], q[point], eps)
-            inside[point[hit]] = True
+            r = rmax * (1.0 + 3.0 * eps) * (1.0 + 1e-9)
+            counts = tree.query_ball_point(qs[todo], r, return_length=True)
+            sel = counts > 0
+            todo, counts = todo[sel], counts[sel]
+            ends = np.cumsum(counts)
+            start = 0
+            while start < len(todo):
+                # Chunk with at most max_pairs pairs (at least one point)
+                base = ends[start - 1] if start else 0
+                stop = max(
+                    start + 1,
+                    int(np.searchsorted(ends, base + max_pairs, side="right")),
+                )
+                sub = todo[start:stop]
+                near = tree.query_ball_point(qs[sub], r, return_sorted=False)
+                point = np.repeat(miss[sub], counts[start:stop])
+                n_pairs = int(counts[start:stop].sum())
+                flat = np.fromiter(
+                    itertools.chain.from_iterable(near), dtype=np.intp, count=n_pairs
+                )
+                t_ind = flat if tri_ids is None else tri_ids[flat]
+                # Same bounding-box test per pair, then the barycentric one
+                lo_p, hi_p = lo_t[t_ind], hi_t[t_ind]
+                size = np.where(np.isfinite(hi_p - lo_p), hi_p - lo_p, 0.0)
+                pad = (3.0 * eps + 1e-9) * size + 1e-9 * self.h
+                qp = q[point]
+                box = np.all((qp >= lo_p - pad) & (qp <= hi_p + pad), axis=1)
+                point, t_ind, qp = point[box], t_ind[box], qp[box]
+                hit = self._in_triangles(tri[t_ind], qp, eps)
+                inside[point[hit]] = True
+                start = stop
         return inside
+
+    def _radius_classes(self, tri):
+        """Centroid trees of the triangles ``tri`` grouped by their largest
+        centroid-to-vertex distance (scaled coordinates) in classes a factor
+        2 apart, smallest first: a list of ``(tree, triangle indices of its
+        points (None: all triangles), largest distance, lower and upper
+        corner of the bounding box)``; then the lower and upper corners of
+        the bounding box of every triangle (infinite in periodic
+        directions)."""
+        a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+        cen = (a + b + c) / 3.0
+        rad2 = np.zeros(len(tri))
+        for v in (a, b, c):
+            d = (v - cen) / self.h
+            rad2 = np.maximum(rad2, d[:, 0] ** 2 + d[:, 1] ** 2)
+        rad = np.sqrt(rad2)
+        per = np.isfinite(self.period)
+        # Triangle bounding boxes; none in periodic directions
+        lo_t = np.minimum(np.minimum(a, b), c)
+        hi_t = np.maximum(np.maximum(a, b), c)
+        lo_t[:, per], hi_t[:, per] = -np.inf, np.inf
+        scaled = self._scaled(self._centroids)
+        top = rad.max()
+        cls = np.floor(np.log2(np.maximum(rad, top * 1e-12) / top))
+        classes = []
+        for k in np.unique(cls):
+            ids = np.flatnonzero(cls == k)
+            if not classes:
+                # The smallest triangles: the tree of all centroids returns a
+                # superset (the few larger triangles whose centroids are this
+                # close) and saves a tree; its indices are triangle indices
+                tree, tri_index = self._centroid_tree, None
+            else:
+                tree, tri_index = KDTree(scaled[ids], boxsize=self._tree_box), ids
+            lo, hi = lo_t[ids].min(axis=0), hi_t[ids].max(axis=0)
+            classes.append((tree, tri_index, float(rad[ids].max()), lo, hi))
+        return classes, lo_t, hi_t
 
     def _in_triangles(self, t, q, eps):
         """Barycentric test of points ``q[m, 2]`` against triangles
@@ -1543,7 +1618,11 @@ def trace_maps(
                         on_wall = np.zeros(target.n_nodes, dtype=bool)
                         on_wall[wall_nodes] = True
                         sub = copy.copy(target)
-                        for key in ("_centroid_tree", "_centroids", "_centroid_rmax"):
+                        for key in (
+                            "_centroid_tree",
+                            "_centroids",
+                            "_centroid_buckets",
+                        ):
                             sub.__dict__.pop(key, None)
                         sub.triangles = target.triangles[
                             ~on_wall[target.triangles].any(axis=1)
@@ -1895,7 +1974,7 @@ def _kept_face_points(evolving, fi, fj, perp_walls):
 def _drop_trees(pol):
     """Drop the search trees of ``pol``, which depend on its scaling ``pol.h``."""
     pol._kdtree = None
-    for attr in ("_centroid_tree", "_centroids", "_centroid_rmax"):
+    for attr in ("_centroid_tree", "_centroids", "_centroid_buckets"):
         if hasattr(pol, attr):
             delattr(pol, attr)
 
