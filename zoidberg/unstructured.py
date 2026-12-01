@@ -3610,6 +3610,42 @@ def k2_divergence(
 # Top level
 
 
+def _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, stacklevel):
+    """Warn about wall options without effect or with the discouraged
+    combination ``map_walls=False`` without ``near_wall_hits=True``.
+    ``stacklevel`` counts from the caller of this function."""
+    if not map_walls and not near_wall_hits:
+        warnings.warn(
+            "map_walls=False without near_wall_hits=True: the stencils of end "
+            "points next to a wall extrapolate one-sidedly, because the wall "
+            "nodes are left out of the maps but end points between the last "
+            "plasma nodes and the wall are not treated as wall hits. Use "
+            "map_walls=False together with near_wall_hits=True (walls crossed "
+            "by field lines), or keep the defaults (walls that are flux "
+            "surfaces)",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+    if not np.all(grid.interior):
+        return
+    ignored = [
+        f"{name}={value}"
+        for name, value, default in (
+            ("map_walls", map_walls, True),
+            ("near_wall_hits", near_wall_hits, False),
+            ("perp_walls", perp_walls, True),
+        )
+        if bool(value) != default
+    ]
+    if ignored:
+        warnings.warn(
+            f"{', '.join(ignored)} has no effect: the grid has no Dirichlet "
+            "wall nodes (dirichlet_walls=False or no walls)",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+
+
 def build_grid_data(
     grid,
     field,
@@ -3631,6 +3667,7 @@ def build_grid_data(
     k2_refine="auto",
     k2_tube_volume="auto",
     stability_check="full",
+    _stacklevel=2,
 ):
     """Compute every variable of the grid-file contract. Returns
     ``(data, stats)``.
@@ -3693,6 +3730,7 @@ def build_grid_data(
     checked so far were all decided as with ``"full"``.
     """
     _check_stability_check(stability_check)
+    _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, _stacklevel + 1)
     maps = trace_maps(
         grid,
         field,
@@ -3845,6 +3883,7 @@ def make_unstructured_grid(
         dagp_order=dagp_order,
         strict=strict,
         domain_tol=domain_tol,
+        _stacklevel=3,
         **grid_options,
     )
     if filename is not None:

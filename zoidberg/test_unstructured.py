@@ -2047,3 +2047,84 @@ def test_in_domain_graded_mesh_and_far_node():
         ]
     )
     assert np.array_equal(mesh.in_domain(q), d.find_simplex(q) >= 0)
+
+
+def _wall_option_grid(dirichlet_walls):
+    pol = us.UnstructuredPoloidalGrid.slab(
+        9,
+        8,
+        1.0,
+        1.0,
+        R0=1.5,
+        jitter=0.2,
+        jitter_dirs="z",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=3,
+        r_on_walls=True,
+    )
+    grid = us.UnstructuredGrid(
+        pol, np.array([0.0, 0.5]), 1.0, dirichlet_walls=dirichlet_walls
+    )
+    return grid, zbfield.Slab(Bz=0.05, Bzprime=0.0)
+
+
+def _wall_warnings(dirichlet_walls, **options):
+    grid, field = _wall_option_grid(dirichlet_walls)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        us.build_grid_data(grid, field, k2=False, **options)
+    return [x for x in w if "wall" in str(x.message) and "has no effect" in str(x.message)
+            or "near_wall_hits=True" in str(x.message)], w
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"map_walls": False, "near_wall_hits": True},
+        {"map_walls": False, "near_wall_hits": True, "perp_walls": False},
+        {"perp_walls": False},
+    ],
+)
+def test_wall_options_silent_with_walls(options):
+    mine, _ = _wall_warnings(True, **options)
+    assert mine == []
+
+
+@pytest.mark.parametrize(
+    "options, name",
+    [
+        ({"map_walls": False, "near_wall_hits": True}, "map_walls=False"),
+        ({"near_wall_hits": True}, "near_wall_hits=True"),
+        ({"perp_walls": False}, "perp_walls=False"),
+    ],
+)
+def test_wall_options_without_walls_warn(options, name):
+    mine, _ = _wall_warnings(False, **options)
+    assert len(mine) == 1
+    assert issubclass(mine[0].category, UserWarning)
+    assert name in str(mine[0].message)
+    assert mine[0].filename == __file__  # points at the user's call
+
+
+def test_wall_options_silent_without_walls_with_defaults():
+    mine, _ = _wall_warnings(False)
+    assert mine == []
+
+
+def test_map_walls_without_near_wall_hits_warns():
+    mine, _ = _wall_warnings(True, map_walls=False)
+    assert len(mine) == 1
+    assert "near_wall_hits=True" in str(mine[0].message)
+    assert mine[0].filename == __file__
+
+
+def test_make_unstructured_grid_wall_warning_points_at_caller():
+    grid, field = _wall_option_grid(True)
+    with pytest.warns(UserWarning, match="near_wall_hits=True") as rec:
+        us.make_unstructured_grid(
+            None, grid.poloidal if hasattr(grid, "poloidal") else grid.planes[0],
+            field, 2, 1.0, k2=False, map_walls=False,
+        )
+    assert rec[0].filename == __file__
