@@ -1929,3 +1929,52 @@ def test_in_domain_skinny_triangles():
     q = np.random.default_rng(1).uniform([-0.5, -0.5], [5.5, 1.5], (2000, 2))
     assert np.array_equal(mesh.in_domain(q), d.find_simplex(q) >= 0)
 
+
+def test_add_k2_to_file_grid_id_tmp_and_tolerance(tmp_path, monkeypatch):
+    # P-315: new grid_id, unique temporary file removed on error, end-point
+    # tolerance relative to the node spacing
+    import os
+
+    import netCDF4
+
+    path = str(tmp_path / "g.nc")
+    us.make_test_grid("bout_mms", 8, filename=path, k2=True)
+    grid, field = us.family_grid("bout_mms", 8)
+
+    def ids():
+        with netCDF4.Dataset(path) as f:
+            return {a: f.getncattr(a) for a in f.ncattrs() if a.endswith("id")}
+
+    before = ids()
+    mode = os.stat(path).st_mode
+    # An unrelated file with the old fixed temporary name is not touched
+    (tmp_path / "g.nc.k2tmp").write_text("keep")
+    us.add_k2_to_file(path, grid, field, order=1)
+    after = ids()
+    assert after["grid_id"] != before["grid_id"]
+    assert after["id"] == after["grid_id"]
+    assert after["old_grid_id"] == before["grid_id"]
+    assert after["old_id"] == before["id"]
+    assert os.stat(path).st_mode == mode
+    assert (tmp_path / "g.nc.k2tmp").read_text() == "keep"
+    assert sorted(os.listdir(tmp_path)) == ["g.nc", "g.nc.k2tmp"]
+
+    # Error while replacing: the temporary file is removed, the file kept
+    def fail(*args):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="replace failed"):
+        us.add_k2_to_file(path, grid, field, order=2)
+    monkeypatch.undo()
+    assert sorted(os.listdir(tmp_path)) == ["g.nc", "g.nc.k2tmp"]
+    assert (tmp_path / "g.nc.k2tmp").read_text() == "keep"
+    assert ids()["grid_id"] == after["grid_id"]
+
+    # End points off by much less than 1e-10 m but more than 1e-10 * h
+    h = min(np.min(grid.plane(j).h) for j in range(grid.ny))
+    with netCDF4.Dataset(path, "a") as f:
+        f["forward_R"][...] = f["forward_R"][...] + 10e-10 * h
+    assert 10e-10 * h < 1e-10
+    with pytest.raises(ValueError, match="forward_R"):
+        us.add_k2_to_file(path, grid, field)

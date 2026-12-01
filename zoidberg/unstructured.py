@@ -4078,9 +4078,14 @@ def add_k2_to_file(
     are read from the file, so the matrices match its other variables.
     ``rtol``, ``domain_tol`` and ``near_wall_hits`` as for
     :func:`build_grid_data`; further options go to :func:`k2_divergence`
-    (pass the same ``map_walls`` as for the file). Returns the statistics.
+    (pass the same ``map_walls`` as for the file). The file gets a new
+    ``grid_id`` (and ``id``); the previous ones are kept as ``old_grid_id``
+    (``old_id``), as when MapWriter updates a file. Returns the statistics.
     """
     import os
+    import shutil
+    import tempfile
+    import uuid
 
     import netCDF4
 
@@ -4139,7 +4144,7 @@ def add_k2_to_file(
     for d in ("forward", "backward"):
         for c in ("R", "Z"):
             diff = grid.to3d(maps[f"{d}_{c}"]) - data[f"{d}_{c}"]
-            if np.max(np.abs(diff[grid.node_x[ev]])) > 1e-10 * max(h, 1.0):
+            if np.max(np.abs(diff[grid.node_x[ev]])) > 1e-10 * h:
                 raise ValueError(f"{d}_{c}: traced end points differ from the file")
         legs = data[f"{d}_leg_interior_number"][grid.node_x[ev], :, 0].T
         if not np.array_equal(legs >= 0, maps[f"{d}_hit"][:, ev] == 0):
@@ -4148,32 +4153,58 @@ def add_k2_to_file(
     if existing:
         # netCDF cannot resize dimensions: copy the file without the old
         # k2 variables
-        tmp = str(filename) + ".k2tmp"
-        with (
-            netCDF4.Dataset(filename) as src,
-            netCDF4.Dataset(tmp, "w", format=src.data_model) as dst,
-        ):
-            dst.setncatts({a: src.getncattr(a) for a in src.ncattrs()})
-            used = {
-                d
-                for k, v in src.variables.items()
-                if k not in existing
-                for d in v.dimensions
-            }
-            for name, dim in src.dimensions.items():
-                if name in used:
-                    dst.createDimension(name, None if dim.isunlimited() else len(dim))
-            for name, var in src.variables.items():
-                if name in existing:
-                    continue
-                out = dst.createVariable(name, var.datatype, var.dimensions)
-                out.setncatts({a: var.getncattr(a) for a in var.ncattrs()})
-                out[...] = var[...]
-        os.replace(tmp, filename)
+        # Unique temporary file next to the target (same file system for
+        # os.replace), removed on error
+        fd, tmp = tempfile.mkstemp(
+            suffix=".k2tmp",
+            prefix=os.path.basename(str(filename)) + ".",
+            dir=os.path.dirname(os.path.abspath(str(filename))),
+        )
+        os.close(fd)
+        try:
+            shutil.copymode(filename, tmp)
+            with (
+                netCDF4.Dataset(filename) as src,
+                netCDF4.Dataset(tmp, "w", format=src.data_model) as dst,
+            ):
+                dst.setncatts({a: src.getncattr(a) for a in src.ncattrs()})
+                used = {
+                    d
+                    for k, v in src.variables.items()
+                    if k not in existing
+                    for d in v.dimensions
+                }
+                for name, dim in src.dimensions.items():
+                    if name in used:
+                        dst.createDimension(
+                            name, None if dim.isunlimited() else len(dim)
+                        )
+                for name, var in src.variables.items():
+                    if name in existing:
+                        continue
+                    out = dst.createVariable(name, var.datatype, var.dimensions)
+                    out.setncatts({a: var.getncattr(a) for a in var.ncattrs()})
+                    out[...] = var[...]
+            os.replace(tmp, filename)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
     from .zoidberg import MapWriter
 
     with MapWriter(str(filename), quiet=True, create=False) as mw:
         mw.write_dict(k2_data)
+    # New content: new id, the old ones kept as old_* (as MapWriter._final)
+    with netCDF4.Dataset(filename, "a") as f:
+        grid_id = str(uuid.uuid1())
+        attrs = f.ncattrs()
+        for k in ("id", "grid_id"):
+            if k in attrs:
+                old, j = f"old_{k}", 0
+                while old in attrs:
+                    old, j = f"old{j}_{k}", j + 1
+                f.setncattr(old, f.getncattr(k))
+            f.setncattr(k, grid_id)
     return stats
 
 
