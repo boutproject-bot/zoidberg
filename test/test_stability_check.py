@@ -650,3 +650,49 @@ def test_large_not_verified_stops_beta(monkeypatch):
         b = us._plane_dagp(pol, order=4, evolving=grid.interior)
     assert b["beta"] == 1.0 and np.isnan(b["max_re"])
     assert not [w for w in rec if "growing modes" in str(w.message)]
+
+
+@pytest.mark.parametrize("processes", [1, 2])
+def test_unverified_planes_reported_in_stats(monkeypatch, processes):
+    # Every ARPACK run fails (dense_limit forced to 0): the returned stats
+    # say so (also through worker processes), max_re is NaN, not -inf, and
+    # the calling process warns once; the per-plane warnings name the plane
+    import scipy.sparse.linalg
+    from scipy.sparse.linalg import ArpackNoConvergence
+
+    def fail(*args, **kwargs):
+        raise ArpackNoConvergence("forced", np.array([]), np.zeros((0, 0)))
+
+    monkeypatch.setattr(scipy.sparse.linalg, "eigs", fail)
+    orig = us._max_real_eigenvalue
+    monkeypatch.setattr(
+        us, "_max_real_eigenvalue", lambda L, **kw: orig(L, dense_limit=0, **kw)
+    )
+    pols = [_wall_slab(5), _wall_slab(5)]
+    grid = us.UnstructuredGrid(pols, np.array([0.0, 0.5]), 1.0, dirichlet_walls=True)
+    cn = np.full(grid.shape, -1)
+    for y, pol in enumerate(pols):
+        cn[1:-1, y, 0] = y * pol.n_nodes + np.arange(pol.n_nodes)
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        _, stats = us.dagp_unstructured(
+            grid, cn, 2 * pols[0].n_nodes, order=4, processes=processes
+        )
+    assert stats["not_verified"] == 2
+    assert np.isnan(stats["max_re"])
+    msgs = [str(w.message) for w in rec]
+    assert msgs.count("stability not verified on 2 planes") == 1
+    if processes == 1:
+        assert any("(plane 0)" in m for m in msgs)
+        assert any("(plane 1)" in m for m in msgs)
+
+
+def test_verified_planes_not_flagged():
+    pol = _wall_slab(5)
+    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
+    cn = np.full(grid.shape, -1)
+    cn[1:-1, 0, 0] = np.arange(pol.n_nodes)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _, stats = us.dagp_unstructured(grid, cn, pol.n_nodes, order=4)
+    assert stats["not_verified"] == 0 and np.isfinite(stats["max_re"])

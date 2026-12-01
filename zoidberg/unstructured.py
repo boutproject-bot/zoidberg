@@ -1698,6 +1698,7 @@ def _check_stability_check(stability_check):
 def _max_real_eigenvalue(
     L,
     dense_limit=4096,
+    plane=None,
     threshold=None,
     stability_check="full",
     krylov_min=512,
@@ -1738,6 +1739,7 @@ def _max_real_eigenvalue(
     if scale == 0:
         return 0.0  # zero operator: marginally stable
     n = L.shape[0]
+    where = "" if plane is None else f" (plane {plane})"
     if n <= dense_limit:
         if stability_check == "fast" and threshold is not None and n > krylov_min:
             max_re = _krylov_max_re(L, scale, krylov_margin, krylov_maxiter)
@@ -1748,13 +1750,15 @@ def _max_real_eigenvalue(
         max_re = _arpack_max_re(L, scale)
         if max_re is None:
             warnings.warn(
-                f"ARPACK did not converge for {n} rows: stability not verified",
+                f"ARPACK did not converge for {n} rows{where}: stability not verified",
                 stacklevel=2,
             )
             return np.nan
         return max_re
     if ev.size == 0:
-        warnings.warn("No eigenvalue converged: stability not verified", stacklevel=2)
+        warnings.warn(
+            f"No eigenvalue converged{where}: stability not verified", stacklevel=2
+        )
         return np.nan
     return float(np.max(ev.real)) / scale
 
@@ -1869,8 +1873,13 @@ def _plane_dagp(
     evolving=None,
     perp_walls=True,
     stability_check="full",
+    plane=None,
 ):
     """Per-plane CSR blocks (local node / face-point numbering).
+
+    ``plane`` (index of the plane, for warnings) is only a label. The result
+    has ``not_verified``: True if the final stability check did not converge
+    (``max_re`` is then NaN).
 
     Each face contributes two Gauss points, where the flux is
     ``a (S . grad f)`` with least-squares gradients, plus one stabilisation
@@ -2045,6 +2054,7 @@ def _plane_dagp(
                     div @ grad,
                     threshold=stability_tol,
                     stability_check=stability_check,
+                    plane=plane,
                 )
                 if (
                     not np.isfinite(max_re)  # not verified (warned)
@@ -2153,6 +2163,7 @@ def _plane_dagp(
         "fallback": fallback,
         "beta": beta,
         "max_re": max_re,
+        "not_verified": max_re is not None and not np.isfinite(max_re),
     }
 
 
@@ -2217,6 +2228,14 @@ def dagp_unstructured(
     ``stability_check``: ``"full"`` (default, exact) or ``"fast"``
     (heuristic) stability check of the plane operators, see
     :func:`_plane_dagp` and :func:`_max_real_eigenvalue`.
+
+    Returns ``(matrices, stats)``. ``stats["max_re"]`` and ``stats["beta"]``
+    are the largest final values over the planes. ``stats["not_verified"]``
+    is the number of planes whose final stability check did not converge
+    (0 normally); if it is not 0, ``stats["max_re"]`` is NaN (not "stable")
+    and one warning "stability not verified on N planes" is given in the
+    calling process (the per-plane warnings of worker processes are not
+    seen there).
     """
     _check_stability_check(stability_check)
     interior = grid.interior
@@ -2257,11 +2276,11 @@ def dagp_unstructured(
         while next_submit < len(first_use) and len(pending) < processes:
             y_s = first_use[next_submit]
             pending[id(grid.plane(y_s))] = executor.submit(
-                _plane_dagp, grid.plane(y_s), **plane_kwargs
+                _plane_dagp, grid.plane(y_s), plane=y_s, **plane_kwargs
             )
             next_submit += 1
 
-    stats = {"fallback": 0, "beta": -np.inf, "max_re": -np.inf}
+    stats = {"fallback": 0, "beta": -np.inf, "max_re": -np.inf, "not_verified": 0}
     row_mats = {name: ([], [], []) for name in ("gradp", "value", "left", "right")}
     dr, dc, dv = [], [], []
     fr, fc, fR, fZ = [], [], [], []  # cell-averaged flux vector
@@ -2294,9 +2313,10 @@ def dagp_unstructured(
                     b = pending.pop(key).result()
                     submit_ahead()
                 else:
-                    b = _plane_dagp(pol, **plane_kwargs)
+                    b = _plane_dagp(pol, plane=y, **plane_kwargs)
                 stats["fallback"] += b["fallback"]
                 stats["beta"] = max(stats["beta"], b["beta"])
+                stats["not_verified"] += int(b["not_verified"])
                 stats["max_re"] = max(stats["max_re"], b["max_re"] or 0.0)
             remaining[key] -= 1
             if remaining[key] > 0:
@@ -2342,6 +2362,11 @@ def dagp_unstructured(
         if executor is not None:
             executor.shutdown()
     n_fp_total = offset
+    if stats["not_verified"]:
+        stats["max_re"] = np.nan
+        warnings.warn(
+            f"stability not verified on {stats['not_verified']} planes", stacklevel=2
+        )
 
     def build(r, c, v, n_rows):
         r, c, v = np.concatenate(r), np.concatenate(c), np.concatenate(v)
