@@ -46,6 +46,10 @@ documented in the docstring of `zoidberg/unstructured.py`.
 
 All nodes, Dirichlet wall nodes included, lie inside the x range
 (`wall_layout = 1`, `MXG = 1`, `nx = n_nodes + 2`), so `NXPE` must divide
-`n_nodes`. Migration note: the old layout 0 (wall nodes in the x guard cells)
+`n_nodes`. The wall nodes are spread evenly between the evolving nodes
+along x (`wall_placement = 1` in the file), so every x-processor gets the
+same number of evolving and of wall nodes. Files written before
+`wall_placement` existed have the wall nodes at the two x ends; they stay
+readable, but their restart files do not fit a regenerated grid. Migration note: the old layout 0 (wall nodes in the x guard cells)
 was removed; `wall_layout=0` raises `ValueError`, and grid files written
 without `wall_layout = 1` must be regenerated.
