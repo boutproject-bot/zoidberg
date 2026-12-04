@@ -1662,7 +1662,9 @@ def som_weights(
     """Cell numbering, leg metadata and CSR operators for ``PetscOperators``.
 
     Uses the numbering of :func:`zoidberg.weights.assign_cell_space_numbers`:
-    interior cells first (loop order x, y), then (none) X-boundary cells,
+    interior cells first (loop order x, y), then the Dirichlet wall cells
+    (X-boundary cells; by wall kind and node index, loop order y, wherever
+    they are in x),
     then for each interior cell the backward and forward parallel boundary
     virtual cells. Legs are single-sample. With ``map_walls=False`` the
     interpolation stencils use only evolving nodes, so the values at
@@ -1672,12 +1674,15 @@ def som_weights(
     node_x = grid.node_x
     by_x = np.argsort(node_x)
     evolving = by_x[grid.interior[by_x]]
-    walls = by_x[~grid.interior[by_x]]
+    # By (wall kind, node index): the same numbers for every wall placement
+    walls = np.flatnonzero(~grid.interior)
+    walls = walls[np.argsort(grid.wall_kind[walls], kind="stable")]
     n_ev, n_w = len(evolving), len(walls)
     x_ev = node_x[evolving]
 
     # Interior cells in loop order (evolving nodes by x, then y), then the
-    # Dirichlet wall nodes (x boundary cells), inner then outer
+    # Dirichlet wall nodes (x boundary cells), inner then outer, each by
+    # node index
     cell_number = np.full((nx, ny, 1), -1, dtype=int)
     cell_number[x_ev, :, 0] = np.arange(n_ev * ny).reshape(n_ev, ny)
     n_evolving = n_ev * ny
