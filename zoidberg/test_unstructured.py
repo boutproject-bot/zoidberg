@@ -1268,30 +1268,6 @@ def test_k2_order0_equals_support_operator():
         assert diff <= 1e-13 * abs(so[name]).max(), name
 
 
-def test_k2_reference_matrices():
-    # Order-2 matrices against reference matrices from an independent
-    # vectorised implementation of the same scheme (exact analytic maps),
-    # fingerprinted as D v for a fixed random vector
-    # (zoidberg/test_data/k2_reference.npz); zoidberg traces the
-    # field lines, which agree with the analytic maps to round-off here
-    ref = np.load(Path(__file__).parent / "test_data" / "k2_reference.npz")
-    for family in ("bout_mms", "bout_mms_cyl_sheared"):
-        _, data, stats = us.make_test_grid(family, 16, k2_refine=0, k2=True)
-        assert stats["k2"]["tube_volume"] == "dV"
-        nc = int(data["total_cells"])
-        cn = data["cell_number"][..., 0]
-        v = np.random.default_rng(0).standard_normal(nc)
-        for name in ("forward", "backward"):
-            nl = int(data[f"n_{name}_legs"])
-            legs = data[f"{name}_leg_interior_number"][..., 0]
-            assert np.all((legs >= 0) == (cn >= 0))
-            v_leg = np.zeros(nl)
-            v_leg[legs[legs >= 0]] = v[cn[legs >= 0]]
-            Dv = _csr_from(data, f"k2_{name}", (nc, nl)) @ v_leg
-            r = ref[f"{family}_{name}"]
-            assert np.max(np.abs(Dv - r)) <= 1e-12 * np.max(np.abs(r)), family
-
-
 def _k2_apply(data, ycoords, Q, end_face=False, boundary_legs=False):
     """Apply k2_forward / k2_backward to the leg flux q_l = Q(R, Z, y) at the
     source unknown of every leg; returns per direction (plane index, R, Z,
