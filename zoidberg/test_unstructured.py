@@ -1323,6 +1323,46 @@ def _k2_apply(
     return out
 
 
+def _k2_check_invariant(data, yc, Ly, P, h, factor, Lz=1.0, keep=None, **kw):
+    """Check D_f q = (h_j - h_{j-1}) factor and D_b q = (h_{j+1} - h_j)
+    factor for the end-face density Q = P + h(y) (see _k2_apply), P a
+    field-line invariant that is periodic in neither y nor z. P is
+    evaluated with unwrapped coordinates for two y cuts (k = 0, ny/2:
+    planes j < k get y + Ly) and three z cuts (c = 0, Lz/3, 2 Lz/3: z in
+    [c, c + Lz)); per evaluation the rows fed across the y cut and those
+    with (z - c) mod Lz outside (0.3, 0.7) Lz are skipped. Every row (of
+    ``keep``) is checked at least once, including the rows fed across the
+    periodic y and z seams. Tolerance: 1e-10 of max |D| |q|."""
+    ny = len(yc)
+    checked = {}
+    for k in (0, ny // 2):
+        yu = yc + Ly * (np.arange(ny) < k)
+        for cz in (0.0, Lz / 3, 2 * Lz / 3):
+
+            def Q(x, z, y):
+                return P(x, cz + (z - cz) % Lz, y) + h(y)
+
+            res = _k2_apply(data, yu, Q, end_face=True, **kw)
+            for name in ("forward", "backward"):
+                j, R, Z, dl, y, Dq, scale = res[name]
+                if name == "forward":
+                    expected = (h(y) - h(yc[(j - 1) % ny])) * factor
+                    sel = j != k
+                else:
+                    expected = (h(yc[(j + 1) % ny]) - h(y)) * factor
+                    sel = j != (k - 1) % ny
+                zr = (Z - cz) % Lz
+                sel &= (zr > 0.3 * Lz) & (zr < 0.7 * Lz)
+                if keep is not None:
+                    sel &= keep
+                err = np.abs(Dq - expected)[sel]
+                tol = 1e-10 * scale.max()
+                assert err.max() <= tol, (name, k, cz, err.max(), tol)
+                checked[name] = checked.get(name, 0) | sel
+    for name, sel in checked.items():
+        assert np.all(sel if keep is None else sel[keep]), name
+
+
 def test_k2_exact_for_tube_invariant_fluxes():
     # Analytic K2 answer on the slab of the MMS tests (affine field-line
     # maps z -> z + (Bz + Bz' x) dy, x fixed, so the pulled-back cells are
@@ -1350,10 +1390,9 @@ def test_k2_exact_for_tube_invariant_fluxes():
         return z - (Bz + Bzp * (x - xc)) * y / By
 
     cases = {
-        # quadratic in x only: periodic in z and y, all rows
+        # quadratic in x only
         "x": lambda x, z, y: 1.0 + 6.0 * x - 300.0 * x**2,
-        # quadratic in (x, alpha): rows away from the z seam and not fed
-        # across the y seam
+        # quadratic in (x, alpha)
         "x-alpha": lambda x, z, y: (
             0.7 * (20 * x) ** 2
             - 0.5 * (20 * x) * alpha(x, z, y)
@@ -1363,21 +1402,7 @@ def test_k2_exact_for_tube_invariant_fluxes():
         ),
     }
     for case, P in cases.items():
-        res = _k2_apply(data, yc, lambda x, z, y: P(x, z, y) + h(y), end_face=True)
-        for name in ("forward", "backward"):
-            j, R, Z, dl, y, Dq, scale = res[name]
-            seam_plane = 0 if name == "forward" else ny - 1
-            if name == "forward":
-                expected = (h(y) - h(yc[(j - 1) % ny])) / dy
-            else:
-                expected = (h(yc[(j + 1) % ny]) - h(y)) / dy
-            sel = np.ones(len(Dq), dtype=bool)
-            if case == "x-alpha":
-                sel = (j != seam_plane) & (Z > 0.3) & (Z < 0.7)
-                assert sel.sum() > 300
-            err = np.abs(Dq - expected)[sel]
-            tol = 1e-10 * scale.max()
-            assert err.max() <= tol, (case, name, err.max(), tol)
+        _k2_check_invariant(data, yc, Ly, P, h, 1 / dy)
 
 
 class _DriftShearSlabField(zbfield.MagneticField):
@@ -1407,7 +1432,8 @@ def test_k2_exact_with_drifting_field_lines():
     # through the x walls: Q = P + h(y), P quadratic in the field-line
     # labels x - c y and z - s x y + s c y^2 / 2, end-face density Q.
     # Checked on the rows whose tubes and stencils stay away from the
-    # walls and the z / y seams. Tolerance as there: 1e-10 of |D| |q|.
+    # walls (all z and y, see _k2_check_invariant). Tolerance as there:
+    # 1e-10 of |D| |q|.
     c, s = 0.02, 2.0
     pol = us.UnstructuredPoloidalGrid.slab(
         16, 16, 0.1, 1.0, R0=-0.05, Z0=0.0, jitter=0.2, jitter_dirs="z",
@@ -1436,24 +1462,11 @@ def test_k2_exact_with_drifting_field_lines():
         al = z - s * x * y + 0.5 * s * c * y**2
         return 0.7 * xi**2 - 0.5 * xi * al + 0.9 * al**2 + 0.3 * xi + 0.2 * al
 
-    res = _k2_apply(
-        data, yc, lambda x, z, y: P(x, z, y) + h(y), end_face=True,
-        boundary_legs=True,
-    )
-    for name in ("forward", "backward"):
-        j, R, Z, dl, y, Dq, scale = res[name]
-        if name == "forward":
-            expected = (h(y) - h(yc[(j - 1) % ny])) / dy
-            sel = j != 0
-        else:
-            expected = (h(yc[(j + 1) % ny]) - h(y)) / dy
-            sel = j != ny - 1
-        # walls at |x| = 0.05: drift c dy = 0.005, stencils ~3 cells of 0.00625
-        sel &= (np.abs(R) < 0.026) & (Z > 0.3) & (Z < 0.7)
-        assert sel.sum() > 100
-        err = np.abs(Dq - expected)[sel]
-        tol = 1e-10 * scale.max()
-        assert err.max() <= tol, (name, err.max(), tol)
+    # walls at |x| = 0.05: drift c dy = 0.005, stencils ~3 cells of 0.00625
+    m = data["cell_number"][..., 0] >= 0
+    keep = np.abs(data["R"][..., 0][m]) < 0.026
+    assert keep.sum() > 100
+    _k2_check_invariant(data, yc, Ly, P, h, 1 / dy, keep=keep, boundary_legs=True)
 
 
 class _AffineShearCylinderField(zbfield.MagneticField):
@@ -1526,25 +1539,7 @@ def test_k2_exact_cylinder():
         ),
     }
     for case, P in cases.items():
-        res = _k2_apply(
-            data, yc, lambda R, Z, y: P(R, Z, y) + h(y), end_face=True,
-            planar_area=area,
-        )
-        for name in ("forward", "backward"):
-            j, R, Z, dl, y, Dq, scale = res[name]
-            if name == "forward":
-                expected = (h(y) - h(yc[(j - 1) % ny])) * A / dV
-                seam = j == 0
-            else:
-                expected = (h(yc[(j + 1) % ny]) - h(y)) * A / dV
-                seam = j == ny - 1
-            sel = np.ones(len(Dq), dtype=bool)
-            if case == "R-alpha":
-                sel = ~seam & (Z > 0.3) & (Z < 0.7)
-                assert sel.sum() > 1000
-            err = np.abs(Dq - expected)[sel]
-            tol = 1e-10 * scale.max()
-            assert err.max() <= tol, (case, name, err.max(), tol)
+        _k2_check_invariant(data, yc, Ly, P, h, A / dV, planar_area=area)
 
 
 @pytest.mark.parametrize(
