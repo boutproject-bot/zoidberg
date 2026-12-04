@@ -1292,6 +1292,238 @@ def test_k2_reference_matrices():
             assert np.max(np.abs(Dv - r)) <= 1e-12 * np.max(np.abs(r)), family
 
 
+def _k2_apply(data, ycoords, Q, end_face=False, boundary_legs=False):
+    """Apply k2_forward / k2_backward to the leg flux q_l = Q(R, Z, y) at the
+    source unknown of every leg; returns per direction (plane index, R, Z,
+    dl, y of the plane, D q, |D| |q|) on the cells of the planes.
+    ``end_face=True``: q_l = Q dl+-_l / dy instead, with the leg spacing
+    dl+- = (dl_source + Interp(dl)) / 2 of BOUT++ (from the parallel-map
+    stencils of the file), so that the flux density through the end faces
+    of the tubes, q dy / dl+- (V_tube = dV = dy A), is Q itself.
+    ``boundary_legs=False``: every cell must have an interior leg;
+    otherwise boundary legs carry no flux (their rows are not exact)."""
+    from scipy.sparse import csr_matrix
+
+    nc = int(data["total_cells"])
+    cn = data["cell_number"][..., 0]
+    R, Z = data["R"][..., 0], data["Z"][..., 0]
+    dy = data["dy"][..., 0]
+    dl = (data["dy"] * np.sqrt(data["g_22"]))[..., 0]
+    y = np.broadcast_to(np.asarray(ycoords)[None, :], cn.shape)
+    plane = np.broadcast_to(np.arange(cn.shape[1])[None, :], cn.shape)
+    m = cn >= 0
+    dl_cell = np.zeros(nc)
+    dl_cell[cn[m]] = dl[m]
+    out = {}
+    for name in ("forward", "backward"):
+        nl = int(data[f"n_{name}_legs"])
+        legs = data[f"{name}_leg_interior_number"][..., 0]
+        if not boundary_legs:
+            assert np.all((legs >= 0) == m)
+        mi = m & (legs >= 0)
+        q = Q(R[mi], Z[mi], y[mi])
+        if end_face:
+            F = _csr_from(data, name, (nl, nc))
+            inj = csr_matrix((np.ones(mi.sum()), (legs[mi], cn[mi])), shape=(nl, nc))
+            dl_leg = 0.5 * (F + inj) @ dl_cell
+            q = q * dl_leg[legs[mi]] / dy[mi]
+        q_leg = np.zeros(nl)
+        q_leg[legs[mi]] = q
+        D = _csr_from(data, f"k2_{name}", (nc, nl))
+        Dq = (D @ q_leg)[cn[m]]
+        scale = (abs(D) @ abs(q_leg))[cn[m]]
+        out[name] = (plane[m], R[m], Z[m], dl[m], y[m], Dq, scale)
+    return out
+
+
+def test_k2_exact_for_tube_invariant_fluxes():
+    # Analytic K2 answer on the slab of the MMS tests (affine field-line
+    # maps z -> z + (Bz + Bz' x) dy, x fixed, so the pulled-back cells are
+    # exact and the quadratic reconstruction is exact for quadratic
+    # densities). With the leg flux q = Q(x_o, y_j) dl+-/dy at the source
+    # unknown o (end-face flux density Q, see _k2_apply) and dV = dy A,
+    # (D_f q)_c = [int_c Q(y_j) - int_{pull-back of c} Q(y_{j-1})] / dV_c and
+    # (D_b q)_c = [int_{push-forward of c} Q(y_{j+1}) - int_c Q(y_j)] / dV_c;
+    # with Q = P + h(y), P quadratic and constant along the field lines,
+    # P drops out exactly (area-preserving maps): D_f q = (h_j - h_{j-1}) / dy,
+    # D_b q = (h_{j+1} - h_j) / dy. Tolerance fixed before the first run
+    # (round-off of ~300-term rows, 2 orders of margin): 1e-10 of |D| |q|.
+    By, Bz, Bzp, xc = 1.0, 0.05, 0.1, 0.0  # Slab field of the bout_mms family
+    grid, data, stats = us.make_test_grid("bout_mms", 16, k2_refine=0, k2=True)
+    assert stats["k2"]["order"] == 2 and stats["k2"]["tube_volume"] == "dV"
+    ny, Ly = grid.ny, grid.Ly
+    yc = np.asarray(grid.ycoords)
+    dy = Ly / ny
+    assert Ly == 10.0 and ny == 16
+
+    def h(y):
+        return np.sin(2 * np.pi * y / Ly + 0.4)
+
+    def alpha(x, z, y):  # field-line label (z unwrapped, y not periodic)
+        return z - (Bz + Bzp * (x - xc)) * y / By
+
+    cases = {
+        # quadratic in x only: periodic in z and y, all rows
+        "x": lambda x, z, y: 1.0 + 6.0 * x - 300.0 * x**2,
+        # quadratic in (x, alpha): rows away from the z seam and not fed
+        # across the y seam
+        "x-alpha": lambda x, z, y: (
+            0.7 * (20 * x) ** 2
+            - 0.5 * (20 * x) * alpha(x, z, y)
+            + 0.9 * alpha(x, z, y) ** 2
+            + 0.3 * (20 * x)
+            + 0.2 * alpha(x, z, y)
+        ),
+    }
+    for case, P in cases.items():
+        res = _k2_apply(data, yc, lambda x, z, y: P(x, z, y) + h(y), end_face=True)
+        for name in ("forward", "backward"):
+            j, R, Z, dl, y, Dq, scale = res[name]
+            seam_plane = 0 if name == "forward" else ny - 1
+            if name == "forward":
+                expected = (h(y) - h(yc[(j - 1) % ny])) / dy
+            else:
+                expected = (h(yc[(j + 1) % ny]) - h(y)) / dy
+            sel = np.ones(len(Dq), dtype=bool)
+            if case == "x-alpha":
+                sel = (j != seam_plane) & (Z > 0.3) & (Z < 0.7)
+                assert sel.sum() > 300
+            err = np.abs(Dq - expected)[sel]
+            tol = 1e-10 * scale.max()
+            assert err.max() <= tol, (case, name, err.max(), tol)
+
+
+class _DriftShearSlabField(zbfield.MagneticField):
+    """Slab field B = (c, 1, s x): field lines drift in x and are sheared
+    in z, so the maps by one plane are affine and area preserving
+    (x -> x + c dy, z -> z + s (x dy + c dy^2 / 2)) while |B| / B_y, and so
+    dl = dy sqrt(g_22), changes along the field lines."""
+
+    def __init__(self, c, s):
+        self.c, self.s = c, s
+        self.attributes = {}
+
+    def Bxfunc(self, x, z, phi):
+        return np.full(np.shape(x), self.c)
+
+    def Byfunc(self, x, z, phi):
+        return np.ones(np.shape(x))
+
+    def Bzfunc(self, x, z, phi):
+        return self.s * np.asarray(x, dtype=float)
+
+
+def test_k2_exact_with_drifting_field_lines():
+    # As test_k2_exact_for_tube_invariant_fluxes, on a field whose lines
+    # move in x (dl changes along them, so the leg spacing dl+- of the K2
+    # column scale is the BOUT++ interpolated one) and leave the mesh
+    # through the x walls: Q = P + h(y), P quadratic in the field-line
+    # labels x - c y and z - s x y + s c y^2 / 2, end-face density Q.
+    # Checked on the rows whose tubes and stencils stay away from the
+    # walls and the z / y seams. Tolerance as there: 1e-10 of |D| |q|.
+    c, s = 0.02, 2.0
+    pol = us.UnstructuredPoloidalGrid.slab(
+        16, 16, 0.1, 1.0, R0=-0.05, Z0=0.0, jitter=0.2, jitter_dirs="z",
+        periodic_R=False, periodic_Z=True, seed=7,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        grid, data, stats = us.make_unstructured_grid(
+            None, pol, _DriftShearSlabField(c, s), ny=4, Ly=1.0,
+            dirichlet_walls=False, k2=True,
+        )
+    st = stats["k2"]
+    assert st["order"] == 2 and st["refine"] == 0 and st["tube_volume"] == "dV"
+    assert st["n_deficit_dst"] > 0  # tubes leave the mesh at the walls
+    ny, Ly = grid.ny, grid.Ly
+    yc = np.asarray(grid.ycoords)
+    dy = Ly / ny
+    g22 = data["g_22"][..., 0][data["cell_number"][..., 0] >= 0]
+    assert g22.max() - g22.min() > 5e-3  # dl varies by > 0.25 %
+
+    def h(y):
+        return np.sin(2 * np.pi * y / Ly + 0.4)
+
+    def P(x, z, y):
+        xi = 20 * (x - c * y)
+        al = z - s * x * y + 0.5 * s * c * y**2
+        return 0.7 * xi**2 - 0.5 * xi * al + 0.9 * al**2 + 0.3 * xi + 0.2 * al
+
+    res = _k2_apply(
+        data, yc, lambda x, z, y: P(x, z, y) + h(y), end_face=True,
+        boundary_legs=True,
+    )
+    for name in ("forward", "backward"):
+        j, R, Z, dl, y, Dq, scale = res[name]
+        if name == "forward":
+            expected = (h(y) - h(yc[(j - 1) % ny])) / dy
+            sel = j != 0
+        else:
+            expected = (h(yc[(j + 1) % ny]) - h(y)) / dy
+            sel = j != ny - 1
+        # walls at |x| = 0.05: drift c dy = 0.005, stencils ~3 cells of 0.00625
+        sel &= (np.abs(R) < 0.026) & (Z > 0.3) & (Z < 0.7)
+        assert sel.sum() > 100
+        err = np.abs(Dq - expected)[sel]
+        tol = 1e-10 * scale.max()
+        assert err.max() <= tol, (name, err.max(), tol)
+
+
+@pytest.mark.parametrize(
+    "family, n",
+    [("bout_mms_iso", 32), ("bout_mms_cyl_sheared", 8)],
+)
+def test_k2_convergence_smooth_flux(family, n):
+    # K2 against the exact field-line difference of a smooth periodic leg
+    # flux Q: E_c = [Q(x_c, y_j) - Q(M_-(x_c), y_{j-1})] / dl (forward) and
+    # [Q(M_+(x_c), y_{j+1}) - Q(x_c, y_j)] / dl (backward), M_-/+ the exact
+    # (analytic) field-line maps by one plane, unknowns at the dual-cell
+    # centroids. Exact in y, so the error is the perpendicular one,
+    # expected O(h^2) (second moments O(dy h^2)/dl, reconstruction
+    # O(h^3)/dl, dl ~ h). Fixed before the first run: observed max-norm
+    # order on n and 2n >= 1.5.
+    if family == "bout_mms_iso":
+        Bz, Bzp = 0.05, 0.1  # Slab field (By = 1, xcentre = 0)
+        Lz, Rmid, Rhalf = 1.0, 0.0, 0.05
+
+        def shift(R, dy):
+            return (Bz + Bzp * R) * dy
+
+    else:
+        p = us.BOUT_MMS_CYL_SHEARED
+        Lz, Rmid, Rhalf = p["Lz"], p["R0"] + 0.5 * p["Lx"], 0.5 * p["Lx"]
+
+        def shift(R, dy):  # dZ/dphi = R B_Z / B_phi = R^2 B_Z
+            return R**2 * (p["Bz0"] + p["Bzprime"] * (R - p["Rc"])) * dy
+
+    errors = {"forward": [], "backward": []}
+    for nn in (n, 2 * n):
+        grid, data, _ = us.make_test_grid(family, nn, centroid_dofs=True, k2=True)
+        ny, Ly = grid.ny, grid.Ly
+        yc = np.asarray(grid.ycoords)
+        dy = Ly / ny
+
+        def Q(R, Z, y):
+            xi = (R - Rmid) / Rhalf
+            return (
+                np.sin(2 * np.pi * Z / Lz + 1.1 * xi) * (1 + 0.5 * np.cos(2 * np.pi * y / Ly))
+                + 0.4 * np.cos(2 * np.pi * y / Ly + 0.5) * xi
+                + 0.3 * xi**2
+            )
+
+        res = _k2_apply(data, yc, Q)
+        for name in ("forward", "backward"):
+            j, R, Z, dl, y, Dq, _ = res[name]
+            if name == "forward":
+                E = (Q(R, Z, y) - Q(R, Z - shift(R, dy), yc[(j - 1) % ny])) / dl
+            else:
+                E = (Q(R, Z + shift(R, dy), yc[(j + 1) % ny]) - Q(R, Z, y)) / dl
+            errors[name].append(np.max(np.abs(Dq - E)) / np.max(np.abs(E)))
+    for name, (e1, e2) in errors.items():
+        order = np.log2(e1 / e2)
+        assert order >= 1.5, (family, name, e1, e2, order)
+
+
 def test_k2_gmsh_walls():
     # Independently meshed gmsh planes with curved Dirichlet walls and a
     # sheared field whose lines cross the walls (boundary legs, tubes that
