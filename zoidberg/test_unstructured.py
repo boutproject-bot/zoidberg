@@ -1268,7 +1268,9 @@ def test_k2_order0_equals_support_operator():
         assert diff <= 1e-13 * abs(so[name]).max(), name
 
 
-def _k2_apply(data, ycoords, Q, end_face=False, boundary_legs=False):
+def _k2_apply(
+    data, ycoords, Q, end_face=False, boundary_legs=False, planar_area=None
+):
     """Apply k2_forward / k2_backward to the leg flux q_l = Q(R, Z, y) at the
     source unknown of every leg; returns per direction (plane index, R, Z,
     dl, y of the plane, D q, |D| |q|) on the cells of the planes.
@@ -1276,8 +1278,15 @@ def _k2_apply(data, ycoords, Q, end_face=False, boundary_legs=False):
     dl+- = (dl_source + Interp(dl)) / 2 of BOUT++ (from the parallel-map
     stencils of the file), so that the flux density through the end faces
     of the tubes, q dy / dl+- (V_tube = dV = dy A), is Q itself.
+    With ``planar_area`` (per row of the cell arrays; cylinders, where
+    dV = dy dagp_us_volume is not dy A) q_l = Q dl+-_l A / dV instead.
     ``boundary_legs=False``: every cell must have an interior leg;
-    otherwise boundary legs carry no flux (their rows are not exact)."""
+    otherwise boundary legs carry no flux (their rows are not exact).
+
+    Limitation: dl+- is rebuilt from the file's parallel-map stencils and
+    g_22 (and A, dV from the file / the plane geometry), the same inputs
+    K2 uses, so an error in those inputs cancels here; they are checked by
+    other tests (maps, metric, volumes), not by the K2 tests."""
     from scipy.sparse import csr_matrix
 
     nc = int(data["total_cells"])
@@ -1303,6 +1312,8 @@ def _k2_apply(data, ycoords, Q, end_face=False, boundary_legs=False):
             inj = csr_matrix((np.ones(mi.sum()), (legs[mi], cn[mi])), shape=(nl, nc))
             dl_leg = 0.5 * (F + inj) @ dl_cell
             q = q * dl_leg[legs[mi]] / dy[mi]
+            if planar_area is not None:
+                q = q * planar_area[mi] / data["dagp_us_volume"][..., 0][mi]
         q_leg = np.zeros(nl)
         q_leg[legs[mi]] = q
         D = _csr_from(data, f"k2_{name}", (nc, nl))
@@ -1443,6 +1454,97 @@ def test_k2_exact_with_drifting_field_lines():
         err = np.abs(Dq - expected)[sel]
         tol = 1e-10 * scale.max()
         assert err.max() <= tol, (name, err.max(), tol)
+
+
+class _AffineShearCylinderField(zbfield.MagneticField):
+    """Cylindrical field B_R = 0, B_phi = 1/R, B_Z = (a + b R)/R^2: field
+    lines keep R and move in Z by dZ/dphi = R B_Z/B_phi = a + b R, so the
+    maps by one plane are affine, area-preserving shears, and the tube
+    volume is dV (B_phi/R constant along the legs)."""
+
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+        self.attributes = {}
+
+    def Bxfunc(self, x, z, phi):
+        return np.zeros(np.shape(x))
+
+    def Byfunc(self, x, z, phi):
+        return 1.0 / np.asarray(x, dtype=float)
+
+    def Bzfunc(self, x, z, phi):
+        x = np.asarray(x, dtype=float)
+        return (self.a + self.b * x) / x**2
+
+    def Rfunc(self, x, z, phi):
+        return np.asarray(x, dtype=float)
+
+
+def test_k2_exact_cylinder():
+    # The analytic answer of test_k2_exact_for_tube_invariant_fluxes on a
+    # cylinder: the annulus planes of bout_mms_cyl_sheared (default
+    # unknowns, nodes on the R walls) with a field whose maps are affine
+    # shears in Z. With dV = dy dagp_us_volume (integral of R) and A the
+    # planar dual area, q = Q dl+-/dy A/dV has end-face density Q, and
+    # D_f q = (h_j - h_{j-1}) A_c / dV_c, D_b q = (h_{j+1} - h_j) A_c / dV_c
+    # for Q = P + h(y), P quadratic in the field-line labels R and
+    # Z - (a + b R) y. Tolerance fixed before the first run, the rule of
+    # the slab tests: 1e-10 of |D| |q|.
+    a, b = 0.05, 0.04
+    pol, _, layout = us.family_spec("bout_mms_cyl_sheared", 16)
+    field = _AffineShearCylinderField(a, b)
+    grid, data, stats = us.make_unstructured_grid(None, pol, field, **layout, k2=True)
+    st = stats["k2"]
+    assert st["order"] == 2 and st["refine"] == 0 and st["tube_volume"] == "dV"
+    ny, Ly = grid.ny, grid.Ly
+    assert ny == 16 and grid.yperiodic
+    yc = np.asarray(grid.ycoords)
+    dy = Ly / ny
+    cn = data["cell_number"][..., 0]
+    area = np.zeros(cn.shape)
+    for j in range(ny):
+        area[grid.node_x, j] = grid.plane(j).dual_volumes()
+    m = cn >= 0
+    dV = (data["dy"] * data["dagp_us_volume"])[..., 0][m]
+    A = area[m]
+    assert np.all(A > 0) and np.ptp(dV / (dy * A)) > 0.5  # dV is not dy A
+
+    def h(y):
+        return np.sin(2 * np.pi * y / Ly + 0.4)
+
+    def alpha(R, Z, y):
+        return Z - (a + b * R) * y
+
+    cases = {
+        "R": lambda R, Z, y: 1.0 + 0.6 * (R - 1.5) - 2.0 * (R - 1.5) ** 2,
+        "R-alpha": lambda R, Z, y: (
+            0.7 * (R - 1.5) ** 2
+            - 0.5 * (R - 1.5) * alpha(R, Z, y)
+            + 0.9 * alpha(R, Z, y) ** 2
+            + 0.3 * (R - 1.5)
+            + 0.2 * alpha(R, Z, y)
+        ),
+    }
+    for case, P in cases.items():
+        res = _k2_apply(
+            data, yc, lambda R, Z, y: P(R, Z, y) + h(y), end_face=True,
+            planar_area=area,
+        )
+        for name in ("forward", "backward"):
+            j, R, Z, dl, y, Dq, scale = res[name]
+            if name == "forward":
+                expected = (h(y) - h(yc[(j - 1) % ny])) * A / dV
+                seam = j == 0
+            else:
+                expected = (h(yc[(j + 1) % ny]) - h(y)) * A / dV
+                seam = j == ny - 1
+            sel = np.ones(len(Dq), dtype=bool)
+            if case == "R-alpha":
+                sel = ~seam & (Z > 0.3) & (Z < 0.7)
+                assert sel.sum() > 1000
+            err = np.abs(Dq - expected)[sel]
+            tol = 1e-10 * scale.max()
+            assert err.max() <= tol, (case, name, err.max(), tol)
 
 
 @pytest.mark.parametrize(
