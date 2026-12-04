@@ -39,14 +39,17 @@ Dirichlet walls (optional, ``dirichlet_walls=True``)
     any x, spread evenly between the evolving nodes (see
     :meth:`UnstructuredGrid._layout`), so that every x-processor of every
     valid ``NXPE`` gets the same number of evolving nodes and of wall nodes
-    (to 1). The grid integer ``wall_placement`` records it: 1 for this
-    placement; 0 (or absent, in files written before it existed) for the
-    wall nodes at the two x ends (inner-wall nodes, evolving nodes,
-    outer-wall nodes). Both are the same layout: ``cell_number`` per node
-    and all matrices are identical, only the x positions differ (a restart
-    file of one placement does not fit a grid of the other). The
-    padding cells copy the nearest node, usually an evolving node. The
-    walls are the planes' marked
+    (to 1). The grid integer ``wall_placement`` records it: 1 if the wall
+    nodes were spread; 0 (or absent, in files written before it existed)
+    for the wall nodes at the two x ends (inner-wall nodes, evolving nodes,
+    outer-wall nodes) and for grids without wall nodes (or without
+    evolving nodes), where nothing is spread. Both are the same layout:
+    ``cell_number`` per node and all matrices are identical, only the x
+    positions differ (a restart file of one placement does not fit a grid
+    of the other). The padding cells copy the nearest node, an evolving
+    node unless the walls are at least half the nodes. The anchors use
+    plain distances in (R, Z) (periodicity ignored). The walls are the
+    planes' marked
     ``walls`` (any shape; e.g. the flux surfaces or the boundary loops of a
     gmsh mesh, see :meth:`UnstructuredPoloidalGrid.from_gmsh`), or, for
     unmarked meshes not periodic in R, the lines of minimum and maximum R.
@@ -1346,7 +1349,8 @@ def _wall_anchors(evolving, walls):
     ``evolving[n, 2]`` of the nearest evolving node; among the evolving
     nodes within ``d_min (1 + 1e-9)`` the lowest index (exact ties are
     common on regular meshes, and which one a KD-tree returns first is
-    implementation-dependent)."""
+    implementation-dependent). Plain distances in (R, Z): a periodic
+    direction is ignored (it only affects locality, not the balance)."""
     tree = KDTree(evolving)
     d, _ = tree.query(walls)
     near = tree.query_ball_point(walls, d * (1 + 1e-9))
@@ -1455,7 +1459,14 @@ class UnstructuredGrid:
         slots ``floor((i + 1/2) n_nodes / n_walls)``. The anchor of a wall
         node is the lower median over the planes of the index among the
         evolving nodes of its nearest evolving node (positions of the
-        unknowns, ``dof``; ties: the lowest index, see :func:`_wall_anchors`).
+        unknowns, ``dof``, at construction: call
+        :meth:`UnstructuredPoloidalGrid.use_centroid_dofs` before; plain
+        distances, periodicity ignored; ties: the lowest index, see
+        :func:`_wall_anchors`). The padding cells copy the first and last
+        node, an evolving node unless the walls are at least half the nodes.
+        ``walls_spread`` is True if the walls were spread (grid integer
+        ``wall_placement = 1``); without wall nodes, or without evolving
+        nodes, nothing is spread (``wall_placement = 0``).
         (``wall_placement="ends"``, for old files and tests: inner walls,
         evolving nodes, outer walls.)
         The walls are the planes' marked
@@ -1466,6 +1477,8 @@ class UnstructuredGrid:
         """
         n = self.n_nodes
         self.wall_kind = np.zeros(n, dtype=int)
+        self.walls_spread = False
+        self._anchor_dofs = None
         if not self.dirichlet_walls:
             self.node_x = self.MXG + np.arange(n)
             self.interior = np.ones(n, dtype=bool)
@@ -1509,6 +1522,8 @@ class UnstructuredGrid:
                 ev = np.flatnonzero(self.interior)
                 w = np.flatnonzero(~self.interior)
                 planes = {id(p): p for p in self._planes}  # each plane once
+                # Positions used for the anchors (checked by build_grid_data)
+                self._anchor_dofs = {k: p.dof.copy() for k, p in planes.items()}
                 anchors = {
                     k: _wall_anchors(p.dof[ev], p.dof[w]) for k, p in planes.items()
                 }
@@ -1522,6 +1537,7 @@ class UnstructuredGrid:
                 free[slot] = False
                 self.node_x[w] = self.MXG + slot
                 self.node_x[ev] = self.MXG + np.flatnonzero(free)
+                self.walls_spread = True
             else:
                 self.node_x[inner] = self.MXG + np.arange(len(inner))
                 start = self.MXG + len(inner)
@@ -1541,6 +1557,20 @@ class UnstructuredGrid:
         node_at = np.full(self.nx, -1)
         node_at[self.node_x] = np.arange(n)
         self._fill_node = node_at[nearest]
+
+    def _check_placement(self):
+        """Raise if the planes' unknowns moved since the wall nodes were
+        placed (e.g. ``use_centroid_dofs`` after building the grid)."""
+        if self._anchor_dofs is None:
+            return
+        for p in self._planes:
+            if not np.array_equal(p.dof, self._anchor_dofs[id(p)]):
+                raise ValueError(
+                    "The positions of the unknowns changed after the grid was "
+                    "built (e.g. use_centroid_dofs): the wall placement is "
+                    "stale. Call use_centroid_dofs on the planes before "
+                    "building the UnstructuredGrid"
+                )
 
     @property
     def nx(self):
@@ -3804,6 +3834,7 @@ def build_grid_data(
     checked so far were all decided as with ``"full"``.
     """
     _check_stability_check(stability_check)
+    grid._check_placement()
     _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, _stacklevel + 1)
     maps = trace_maps(
         grid,
@@ -3887,7 +3918,7 @@ def build_grid_data(
     # The layout's version key (BOUT++ refuses unstructured grids without it)
     data["wall_layout"] = 1
     # Where the wall nodes are along x (0 ends, 1 spread; absent = 0)
-    data["wall_placement"] = WALL_PLACEMENTS[grid.wall_placement]
+    data["wall_placement"] = int(grid.walls_spread)
     wall_node = np.full(grid.shape, -1, dtype=int)
     wall_node[grid.node_x, :, 0] = grid.wall_kind[:, None]
     data["wall_node"] = wall_node
@@ -4342,8 +4373,11 @@ def add_k2_to_file(
     placement = {v: k for k, v in WALL_PLACEMENTS.items()}.get(file_placement)
     if placement is None:
         raise ValueError(f"{filename} has an unknown wall_placement {file_placement}")
-    if grid.wall_placement != placement:
-        grid = dc_replace(grid, wall_placement=placement)
+    if int(grid.walls_spread) != file_placement:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # warned when the grid was built
+            grid = dc_replace(grid, wall_placement=placement)
+    grid._check_placement()
     if tuple(data["cell_number"].shape) != grid.shape:
         raise ValueError(
             f"Grid shape {grid.shape} does not match the file {data['cell_number'].shape}"

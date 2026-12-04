@@ -2298,11 +2298,14 @@ def _gmsh_wall_planes(mesh_size=1 / 12):
 
 def _assert_spread(grid):
     ref, _, _ = _spread_reference(grid)
+    assert grid.walls_spread
     assert np.array_equal(grid.node_x, ref)
     wn = np.zeros(grid.nx, dtype=int)
     wn[grid.node_x] = grid.wall_kind
-    # Not at the two ends; the padding copies evolving nodes
-    assert wn[1] == 0 and wn[-2] == 0
+    n_walls = int(np.sum(~grid.interior))
+    if 2 * n_walls < grid.n_nodes:
+        # Not at the two ends; the padding copies evolving nodes
+        assert wn[1] == 0 and wn[-2] == 0
 
 
 def test_wall_placement_slab_same_per_node():
@@ -2348,18 +2351,19 @@ def test_wall_placement_gmsh_same_per_node(options):
 
 
 def test_wall_placement_without_dirichlet_walls():
-    # Without Dirichlet walls the placement changes nothing but the integer
+    # Without Dirichlet walls the placement changes nothing: nothing is
+    # spread, so also the integer is 0
     field = _TiltedSlab()
-    d_e, _ = us.build_grid_data(
-        _layout_grid(dirichlet_walls=False, wall_placement="ends"), field, k2=True
-    )
-    d_s, _ = us.build_grid_data(_layout_grid(dirichlet_walls=False), field, k2=True)
-    assert d_e["wall_placement"] == 0 and d_s["wall_placement"] == 1
+    g_e = _layout_grid(dirichlet_walls=False, wall_placement="ends")
+    g_s = _layout_grid(dirichlet_walls=False)
+    assert not g_e.walls_spread and not g_s.walls_spread
+    d_e, _ = us.build_grid_data(g_e, field, k2=True)
+    d_s, _ = us.build_grid_data(g_s, field, k2=True)
+    assert d_e["wall_placement"] == 0 and d_s["wall_placement"] == 0
     assert set(d_e) == set(d_s)
     for k in d_e:
-        if k != "wall_placement":
-            a, b = np.asarray(d_e[k]), np.asarray(d_s[k])
-            assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), k
+        a, b = np.asarray(d_e[k]), np.asarray(d_s[k])
+        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), k
 
 
 def test_wall_placement_balance():
@@ -2430,6 +2434,66 @@ def test_wall_placement_ties_on_slab():
     assert np.array_equal(grid.node_x, again.node_x)
 
 
+def test_wall_placement_median_of_even_planes():
+    # Four distinct planes: the anchor is the lower of the two middle anchors
+    pytest.importorskip("gmsh")
+    shapes = [_curved_annulus(shift) for shift in (0.0, 0.03, -0.02, 0.015)]
+    planes = us.gmsh_planes(
+        [o for o, _ in shapes], [i for _, i in shapes], mesh_size=1 / 12
+    )
+    grid = us.UnstructuredGrid(planes, np.arange(4.0) * 0.2, 0.8)
+    _, anchors, _ = _spread_reference(grid)
+    lower = np.sort(anchors, axis=0)[1]
+    upper = np.sort(anchors, axis=0)[2]
+    assert np.any(lower != upper)
+    _assert_spread(grid)
+
+
+def test_wall_placement_kind_before_node_index():
+    # Three R columns: every wall node of a Z row has the same anchor (the
+    # evolving node between them). The walls marked as inner (kind 1) are
+    # the R = max line here, so some inner-wall nodes have a higher node
+    # index than the outer-wall node of the same anchor: the sort key
+    # (anchor, kind, node index) puts the inner one first
+    pol = us.UnstructuredPoloidalGrid.slab(
+        3, 8, 1.0, 1.0, R0=1.5, jitter=0.0, relax=False, r_on_walls=True
+    )
+    inner = np.flatnonzero(np.isclose(pol.R, 2.5))
+    outer = np.flatnonzero(np.isclose(pol.R, 1.5))
+    pol.walls = (inner, outer)
+    grid = us.UnstructuredGrid(pol, np.arange(2.0), 2.0, multiple_of=1)
+    _, anchors, _ = _spread_reference(grid)
+    w = np.flatnonzero(~grid.interior)
+    anchor = dict(zip(w, anchors[0]))
+    assert any(
+        anchor[i] == anchor[o] and i > o for i in inner for o in outer
+    )
+    _assert_spread(grid)
+
+
+def test_wall_placement_stale_dofs(tmp_path):
+    # use_centroid_dofs after building the grid moves the unknowns that the
+    # anchors were taken from: refused with a clear message
+    def planes():
+        return us.UnstructuredPoloidalGrid.slab(
+            9, 8, 1.0, 1.0, R0=1.5, jitter=0.2, periodic_R=False, seed=3,
+            r_on_walls=True,
+        )
+
+    field = _TiltedSlab()
+    pol = planes()
+    stale = us.UnstructuredGrid(pol, np.arange(2.0), 2.0)
+    pol.use_centroid_dofs()
+    with pytest.raises(ValueError, match="wall placement is stale"):
+        us.build_grid_data(stale, field, k2=False)
+    good = planes().use_centroid_dofs()
+    grid, data, _ = us.make_unstructured_grid(None, good, field, 2, 2.0, k2=False)
+    path = str(tmp_path / "g.nc")
+    us.write_unstructured(path, grid, data)
+    with pytest.raises(ValueError, match="wall placement is stale"):
+        us.add_k2_to_file(path, stale, field)
+
+
 def test_wall_placement_option(tmp_path):
     from boututils.datafile import DataFile
 
@@ -2439,13 +2503,15 @@ def test_wall_placement_option(tmp_path):
     assert fields["wall_placement"].default == "spread"
     with pytest.raises(ValueError, match="wall_placement"):
         _layout_grid(wall_placement="middle")
-    # Written to every grid file: 1 spread, 0 ends
+    # Written to every grid file: 1 spread, 0 ends (and 0 without walls, see
+    # test_wall_placement_without_dirichlet_walls)
     for placement, value in (("spread", 1), ("ends", 0)):
         path = str(tmp_path / f"{placement}.nc")
         grid, data, _ = us.make_test_grid(
             "bout_mms_cyl", 8, wall_placement=placement, k2=False
         )
         assert grid.wall_placement == placement
+        assert grid.walls_spread == (value == 1)
         us.write_unstructured(path, grid, data)
         with DataFile(path) as f:
             assert int(f["wall_placement"]) == value
