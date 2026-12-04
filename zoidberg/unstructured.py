@@ -171,6 +171,7 @@ import warnings
 from collections import Counter
 from dataclasses import dataclass
 from dataclasses import field as dc_field
+from dataclasses import replace as dc_replace
 
 import numpy as np
 from scipy.spatial import KDTree
@@ -4274,7 +4275,9 @@ def add_k2_to_file(
 
     The file stores neither the triangulations nor the field, so ``grid``
     (:class:`UnstructuredGrid`) and ``field`` must be the ones the file was
-    made with (e.g. from :func:`family_grid`).
+    made with (e.g. from :func:`family_grid`); the grid is rebuilt with the
+    file's ``wall_placement`` (absent: walls at the x ends, as written
+    before it existed), so the placement of ``grid`` does not matter.
     They are checked against the file: it must have ``wall_layout = 1``
     (files of the removed layout 0 must be regenerated), and the unknowns'
     positions, the traced end points and the leg classification must agree
@@ -4328,11 +4331,19 @@ def add_k2_to_file(
         file_layout = 0  # absent: the removed layout 0
         if "wall_layout" in f.variables:
             file_layout = int(np.asarray(f["wall_layout"][...]))
+        file_placement = 0  # absent: walls at the x ends
+        if "wall_placement" in f.variables:
+            file_placement = int(np.asarray(f["wall_placement"][...]))
     if file_layout != 1:
         raise ValueError(
             f"{filename} has wall_layout {file_layout}: only wall_layout 1 is "
             "supported (layout 0 was removed; regenerate the file)"
         )
+    placement = {v: k for k, v in WALL_PLACEMENTS.items()}.get(file_placement)
+    if placement is None:
+        raise ValueError(f"{filename} has an unknown wall_placement {file_placement}")
+    if grid.wall_placement != placement:
+        grid = dc_replace(grid, wall_placement=placement)
     if tuple(data["cell_number"].shape) != grid.shape:
         raise ValueError(
             f"Grid shape {grid.shape} does not match the file {data['cell_number'].shape}"

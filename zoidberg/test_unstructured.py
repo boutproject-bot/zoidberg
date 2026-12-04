@@ -2453,6 +2453,41 @@ def test_wall_placement_option(tmp_path):
     assert grid.wall_placement == "ends"
 
 
+def test_add_k2_to_file_wall_placement(tmp_path):
+    # add_k2_to_file builds the grid with the file's placement (absent: an
+    # old file, walls at the ends), whatever the placement of the given grid
+    import netCDF4
+
+    grid, field = us.family_grid("bout_mms_cyl", 8)  # spread
+    assert grid.wall_placement == "spread"
+    for placement, keep in (("spread", True), ("ends", True), ("ends", False)):
+        g, data, _ = us.make_test_grid(
+            "bout_mms_cyl", 8, wall_placement=placement, k2=True
+        )
+        k2 = {k: v for k, v in data.items() if k.startswith("k2_")}
+        assert k2
+        old = {
+            k: v
+            for k, v in data.items()
+            if not k.startswith("k2_") and (keep or k != "wall_placement")
+        }
+        path = str(tmp_path / f"{placement}{keep}.nc")
+        us.write_unstructured(path, g, old)
+        us.add_k2_to_file(path, grid, field)
+        with netCDF4.Dataset(path) as f:
+            assert ("wall_placement" in f.variables) == keep
+            for k, v in k2.items():
+                assert np.array_equal(np.asarray(f[k][...]), v), k
+    assert grid.wall_placement == "spread"  # the caller's grid is unchanged
+    # An unknown placement in the file is refused
+    g, data, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
+    data["wall_placement"] = 2
+    path = str(tmp_path / "bad.nc")
+    us.write_unstructured(path, g, data)
+    with pytest.raises(ValueError, match="wall_placement 2"):
+        us.add_k2_to_file(path, grid, field)
+
+
 def test_dirichlet_walls_defaults_are_true():
     # Q-IMPL-1b: all three entry points default to dirichlet_walls=True
     import inspect
