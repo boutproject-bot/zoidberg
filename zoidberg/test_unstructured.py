@@ -1354,12 +1354,12 @@ def _k2_check_invariant(data, yc, Ly, P, h, factor, Lz=1.0, keep=None, **kw):
         yu = yc + Ly * (np.arange(ny) < k)
         for cz in (0.0, Lz / 3, 2 * Lz / 3):
 
-            def Q(x, z, y):
+            def Q(x, z, y, cz=cz):
                 return P(x, cz + (z - cz) % Lz, y) + h(y)
 
             res = _k2_apply(data, yu, Q, end_face=True, **kw)
             for name in ("forward", "backward"):
-                j, R, Z, dl, y, Dq, scale = res[name]
+                j, _R, Z, _dl, y, Dq, scale = res[name]
                 if name == "forward":
                     expected = (h(y) - h(yc[(j - 1) % ny])) * factor
                     sel = j != k
@@ -1416,7 +1416,7 @@ def test_k2_exact_for_tube_invariant_fluxes():
             + 0.2 * alpha(x, z, y)
         ),
     }
-    for case, P in cases.items():
+    for P in cases.values():
         _k2_check_invariant(data, yc, Ly, P, h, 1 / dy)
 
 
@@ -1553,7 +1553,7 @@ def test_k2_exact_cylinder():
             + 0.2 * alpha(R, Z, y)
         ),
     }
-    for case, P in cases.items():
+    for P in cases.values():
         _k2_check_invariant(data, yc, Ly, P, h, A / dV, planar_area=area)
 
 
@@ -1591,7 +1591,7 @@ def test_k2_convergence_smooth_flux(family, n):
         yc = np.asarray(grid.ycoords)
         dy = Ly / ny
 
-        def Q(R, Z, y):
+        def Q(R, Z, y, Ly=Ly):
             xi = (R - Rmid) / Rhalf
             return (
                 np.sin(2 * np.pi * Z / Lz + 1.1 * xi) * (1 + 0.5 * np.cos(2 * np.pi * y / Ly))
@@ -1932,12 +1932,14 @@ def test_dirichlet_walls_warning_via_make_unstructured_grid(monkeypatch):
         raise Stop
 
     monkeypatch.setattr(us, "build_grid_data", stop)  # stop after the grid
-    with pytest.warns(UserWarning, match="gmsh_planes\\(dirichlet_walls=True\\)"):
-        with pytest.raises(Stop):
-            us.make_unstructured_grid(
-                None, planes, zbfield.Slab(Bz=0.05, Bzprime=0.1), 2, 2.0,
-                dirichlet_walls=False,
-            )
+    with (
+        pytest.warns(UserWarning, match="gmsh_planes\\(dirichlet_walls=True\\)"),
+        pytest.raises(Stop),
+    ):
+        us.make_unstructured_grid(
+            None, planes, zbfield.Slab(Bz=0.05, Bzprime=0.1), 2, 2.0,
+            dirichlet_walls=False,
+        )
 
 
 def test_planes_not_from_gmsh_planes_are_silent():
@@ -2187,7 +2189,7 @@ def test_add_k2_to_file_wall_layout(tmp_path):
     from boututils.datafile import DataFile
 
     with DataFile(path) as f:
-        assert int(f["wall_layout"]) == 1 and "k2_forward_rows" in f.keys()
+        assert int(f["wall_layout"]) == 1 and "k2_forward_rows" in f.list()
 
 
 # Wall placement (T-103-WALLPOS): "spread" (default) puts the Dirichlet wall

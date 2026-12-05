@@ -3,6 +3,7 @@
 lines (T-099 / P-127)."""
 
 import warnings
+from typing import ClassVar
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -22,7 +23,7 @@ class ModulatedField(MagneticField):
     ``B_x = AX cos(kx x) cos(ky y)``, ``B_y = 1 + a sin(kx x) sin(ky y)``,
     ``B_z = c``, so ``|B|`` and ``B_y`` vary along the field lines."""
 
-    attributes = {}
+    attributes: ClassVar[dict] = {}
 
     def Bxfunc(self, x, z, y):
         return AX * np.cos(KX * x) * np.cos(KY * y) + 0.0 * z
