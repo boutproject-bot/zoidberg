@@ -34,7 +34,7 @@ dependencies = [
     "matplotlib >= 3.8.0",
     "netCDF4 >= 1.7",
     "freeqdsk >= 0.4.0",
-    "shapely",
+    "shapely >= 2.0",
 ]
 dynamic = ["version"]
 
@@ -48,6 +48,11 @@ tests = [
     "pytest >= 3.3.0",
     "xarray",
     "shapely",
+]
+# Meshing for zoidberg.unstructured (imported lazily, only when used)
+unstructured = [
+    "gmsh >= 4.11",
+    "meshio >= 5.0",
 ]
 
 [project.scripts]

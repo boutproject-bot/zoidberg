@@ -603,15 +603,17 @@ class DommaschkPotentials(MagneticField):
         self.Bxf = lambdify((self.R, self.phi, self.Z), Bx, "numpy")
         self.Byf = lambdify((self.R, self.phi, self.Z), By, "numpy")
         self.Bzf = lambdify((self.R, self.phi, self.Z), Bz, "numpy")
+        # Normalisation: B_y on the axis, evaluated once
+        self._By_axis = self.Byf(self.R_0, 0, 0)
 
     def Bxfunc(self, x, z, phi):
-        return self.Bxf(x, phi, z) / self.Byf(self.R_0, 0, 0) * self.B_0
+        return self.Bxf(x, phi, z) / self._By_axis * self.B_0
 
     def Byfunc(self, x, z, phi):
-        return self.Byf(x, phi, z) / self.Byf(self.R_0, 0, 0) * self.B_0
+        return self.Byf(x, phi, z) / self._By_axis * self.B_0
 
     def Bzfunc(self, x, z, phi):
-        return self.Bzf(x, phi, z) / self.Byf(self.R_0, 0, 0) * self.B_0
+        return self.Bzf(x, phi, z) / self._By_axis * self.B_0
 
     def Sfunc(self, x, z, y):
         """
@@ -1260,6 +1262,11 @@ class GEQDSK(MagneticField):
         from scipy import interpolate
 
         self.psi_func = interpolate.RectBivariateSpline(self.r, self.z, self.psi)
+        # The derivative splines of psi, computed once: evaluating them gives
+        # the same bits as psi_func(x, z, dx=.., dy=.., grid=False), which
+        # recomputes the derivative coefficients of the whole spline per call
+        self._dpsi_dR = self.psi_func.partial_derivative(1, 0)
+        self._dpsi_dZ = self.psi_func.partial_derivative(0, 1)
 
         self.attributes = {}
         # Add to the attributes so that it can be written to file
@@ -1302,10 +1309,10 @@ class GEQDSK(MagneticField):
             self.boundary = boundary.PolygonBoundaryXZ(rlim, zlim)
 
     def Bxfunc(self, x, z, phi):
-        return -self.psi_func(x, z, dy=1, grid=False) / x
+        return -self._dpsi_dZ(x, z, grid=False) / x
 
     def Bzfunc(self, x, z, phi):
-        return self.psi_func(x, z, dx=1, grid=False) / x
+        return self._dpsi_dR(x, z, grid=False) / x
 
     def Byfunc(self, x, z, phi):
         # Interpolate to get flux surface normalised psi
