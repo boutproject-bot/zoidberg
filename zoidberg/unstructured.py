@@ -3401,8 +3401,11 @@ def k2_divergence(
     field lines) or ``"auto"`` (``"dV"`` if ``b = B_y/R`` (cylindrical
     fields; ``B_y`` in slabs), the quantity in ``integral(ds/|B|)``, is
     constant along every leg to 1e-10, else ``"B"``; the legs with a wall
-    hit are tested too, and if ``b`` is NaN on some legs and no change is
-    seen on the others, ``ValueError``: choose ``"dV"`` or ``"B"``).
+    hit are tested too. The legs are compared in groups (plane, direction,
+    half-step or end point), and a group with a NaN of ``b`` shows no
+    change whatever its other legs do: if ``b`` is NaN somewhere and no
+    group without NaN shows a change, ``ValueError``: choose ``"dV"`` or
+    ``"B"``).
     ``pullback(R, Z, j, sign)``: optional exact map of points of plane
     ``j + sign`` to plane ``j`` (tests), instead of tracing with ``rtol``.
     ``processes``: worker processes, one plane pair at a time. Identical plane pairs (same meshes, legs and
@@ -3477,8 +3480,10 @@ def k2_divergence(
                         const = False
                     n_nan += int(np.sum(np.isnan(change)))
         if const and n_nan:
-            # A NaN makes the maximum NaN and the comparison above False:
-            # no change was seen, but not every leg was compared
+            # A NaN makes the maximum of its group (plane, direction, half
+            # step or end point) NaN and the comparison above False, also
+            # if other legs of that group vary: no change was seen, but
+            # not every leg was compared
             raise ValueError(
                 "k2_divergence: tube_volume='auto' cannot be decided, because "
                 f"B_y (B_y/R if cylindrical) is not finite at {n_nan} node, "
