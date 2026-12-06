@@ -3621,9 +3621,9 @@ def test_trace_spans_same_bits():
     ys = [0.0, 0.2, 0.4]
     spans = us._trace_spans(tracer, len(points))
     assert len(spans) == 2
-    whole = us._trace_maps_task(points, ys, (tracer, 1e-10))
+    whole = us._trace_task(points, ys, (tracer, 1e-10))
     parts = [
-        us._trace_maps_task(points[lo:hi], ys, (tracer, 1e-10)) for lo, hi in spans
+        us._trace_task(points[lo:hi], ys, (tracer, 1e-10)) for lo, hi in spans
     ]
     assert np.concatenate(parts, axis=1).tobytes() == whole.tobytes()
 
@@ -3808,8 +3808,8 @@ def test_k2_pullback_is_not_traced_in_workers(pool_sizes):
     def pullback(R, Z, j, sign):
         calls.append((j, sign))
         y0 = grid.ycoords[j] + sign * dy[j]
-        end = us._k2_trace_task(
-            np.column_stack([R, Z]), y0, grid.ycoords[j], (tracer, 1e-10)
+        (end,) = us._trace_task(
+            np.column_stack([R, Z]), [y0, grid.ycoords[j]], (tracer, 1e-10)
         )
         return end[:, 0], end[:, 1]
 

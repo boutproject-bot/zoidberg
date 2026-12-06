@@ -1765,7 +1765,19 @@ class UnstructuredGrid:
 # Field-line maps
 
 
-_TRACE_MAPS = None  # (tracer, rtol) inherited by the trace_maps workers
+_TRACE = None  # (tracer, rtol) inherited by the trace workers
+
+
+def _fork_pool(processes):
+    """A pool of ``processes`` forked worker processes. They inherit the
+    data of this process as it is when the first task is submitted, so
+    that e.g. a field-line tracer need not be pickled."""
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    return ProcessPoolExecutor(
+        max_workers=processes, mp_context=multiprocessing.get_context("fork")
+    )
 
 
 def _trace_spans(tracer, n):
@@ -1796,14 +1808,32 @@ def _concatenated_results(futures, axis=0):
     return out
 
 
-def _trace_maps_task(points, ys, trace=None):
-    """Positions in the planes at ``ys`` of the points of the plane at
-    ``ys[0]`` (``trace`` = (tracer, rtol), by default the inherited
-    ``_TRACE_MAPS``)"""
-    tracer, rtol = _TRACE_MAPS if trace is None else trace
+def _trace_task(points, ys, trace=None):
+    """Positions in the planes at ``ys[1:]`` of the points ``(n, 2)`` of the
+    plane at ``ys[0]``, shape ``(len(ys) - 1, n, 2)`` (``trace`` =
+    (tracer, rtol), by default the inherited ``_TRACE``)"""
+    tracer, rtol = _TRACE if trace is None else trace
     return np.array(
         tracer.follow_field_lines(points[:, 0], points[:, 1], ys, rtol=rtol)
-    )
+    )[1:]
+
+
+def _trace_in_pool(tasks, spans, trace, processes):
+    """:func:`_trace_task` for each ``(points, ys)`` of ``tasks`` in
+    ``processes`` worker processes, which inherit ``trace``: one task per
+    range of ``spans`` (for each entry of ``tasks`` the ranges of its
+    points, see :func:`_trace_spans`). Returns the list of the results."""
+    global _TRACE
+    _TRACE = trace  # (before the first task: the workers are forked then)
+    try:
+        with _fork_pool(processes) as ex:
+            futures = [
+                [ex.submit(_trace_task, points[lo:hi], ys) for lo, hi in s]
+                for (points, ys), s in zip(tasks, spans)
+            ]
+            return _concatenated_results(futures, axis=1)
+    finally:
+        _TRACE = None
 
 
 def trace_maps(
@@ -1878,24 +1908,9 @@ def trace_maps(
     ]
     spans = [_trace_spans(tracer, len(points)) for points, _ in tasks]
     if processes > 1 and sum(len(s) for s in spans) > 1:
-        import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
-
-        global _TRACE_MAPS
-        _TRACE_MAPS = (tracer, rtol)
-        try:
-            with ProcessPoolExecutor(
-                max_workers=processes, mp_context=multiprocessing.get_context("fork")
-            ) as ex:
-                futures = [
-                    [ex.submit(_trace_maps_task, points[lo:hi], ys) for lo, hi in s]
-                    for (points, ys), s in zip(tasks, spans)
-                ]
-                traces = _concatenated_results(futures, axis=1)
-        finally:
-            _TRACE_MAPS = None
+        traces = _trace_in_pool(tasks, spans, (tracer, rtol), processes)
     else:
-        traces = [_trace_maps_task(*task, trace=(tracer, rtol)) for task in tasks]
+        traces = [_trace_task(*task, trace=(tracer, rtol)) for task in tasks]
 
     out = {}
     plasma_meshes = {}  # planes without the triangles that touch a wall
@@ -1906,9 +1921,9 @@ def trace_maps(
         Zh = np.zeros((ny, n))
         hit = np.zeros((ny, n), dtype=int)
         for j in range(ny):
-            traced = traces[(0 if sign > 0 else ny) + j]
-            Rh[j], Zh[j] = traced[1, :, 0], traced[1, :, 1]
-            end = traced[-1]
+            # Positions half way and in the next plane
+            half, end = traces[(0 if sign > 0 else ny) + j]
+            Rh[j], Zh[j] = half[:, 0], half[:, 1]
             jn = j + sign
             if not grid.yperiodic and (jn < 0 or jn >= ny):
                 # Past the end of a non-periodic domain
@@ -2773,12 +2788,7 @@ def dagp_unstructured(
     pending = {}
     executor = None
     if processes > 1 and len(first_use) > 1:
-        import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
-
-        executor = ProcessPoolExecutor(
-            max_workers=processes, mp_context=multiprocessing.get_context("fork")
-        )
+        executor = _fork_pool(processes)
     next_submit = 0
 
     def submit_ahead():
@@ -3553,19 +3563,6 @@ def _k2_vertices(pol, tri):
     return w[first], inverse.ravel()
 
 
-_K2_TRACE = None  # (tracer, rtol) inherited by the trace workers of k2_divergence
-
-
-def _k2_trace_task(points, y0, y1, trace=None):
-    """Positions in the plane at y1 of the points of the plane at y0
-    (``trace`` = (tracer, rtol), by default the inherited ``_K2_TRACE``)"""
-    tracer, rtol = _K2_TRACE if trace is None else trace
-    traced = np.array(
-        tracer.follow_field_lines(points[:, 0], points[:, 1], [y0, y1], rtol=rtol)
-    )
-    return traced[-1]
-
-
 class Pair(NamedTuple):
     """The flux tubes of :func:`k2_divergence` from one plane in one
     direction."""
@@ -3719,33 +3716,14 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
             for p in pairs
         ]
     if sum(len(s) for s in spans) > 1:
-        import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
-
-        global _K2_TRACE
-        _K2_TRACE = trace
-        try:
-            with ProcessPoolExecutor(
-                max_workers=processes,
-                mp_context=multiprocessing.get_context("fork"),
-            ) as ex:
-                futures = [
-                    [
-                        ex.submit(
-                            _k2_trace_task,
-                            _k2_dest_triangles(grid.plane(p.jd), levels, cache)[2][
-                                lo:hi
-                            ],
-                            grid.ycoords[p.j] + p.sign * dy[p.j],
-                            grid.ycoords[p.j],
-                        )
-                        for lo, hi in s
-                    ]
-                    for p, s in zip(pairs, spans)
-                ]
-                traced = _concatenated_results(futures)
-        finally:
-            _K2_TRACE = None
+        tasks = [
+            (
+                _k2_dest_triangles(grid.plane(p.jd), levels, cache)[2],
+                [grid.ycoords[p.j] + p.sign * dy[p.j], grid.ycoords[p.j]],
+            )
+            for p in pairs
+        ]
+        traced = [end for (end,) in _trace_in_pool(tasks, spans, trace, processes)]
     for it, p in enumerate(pairs):
         dst = grid.plane(p.jd)
         td, od, verts, inv = _k2_dest_triangles(dst, levels, cache)
@@ -3755,7 +3733,7 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
             end = np.column_stack(pullback(verts[:, 0], verts[:, 1], p.j, p.sign))
         elif end is None:
             y0 = grid.ycoords[p.j] + p.sign * dy[p.j]
-            end = _k2_trace_task(verts, y0, grid.ycoords[p.j], trace)
+            (end,) = _trace_task(verts, [y0, grid.ycoords[p.j]], trace)
         disp = end - verts
         tdp = td + disp[inv].reshape(td.shape)
         if refine == "auto":
@@ -3810,12 +3788,7 @@ def _k2_pair_results(tasks, processes):
     at a time."""
     results = {}
     if processes > 1 and len(tasks) > 1:
-        import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
-
-        with ProcessPoolExecutor(
-            max_workers=processes, mp_context=multiprocessing.get_context("fork")
-        ) as ex:
+        with _fork_pool(processes) as ex:
             futures = {}
             queue = list(tasks)
             while queue or futures:
