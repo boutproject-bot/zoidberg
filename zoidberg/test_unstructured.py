@@ -3629,9 +3629,7 @@ def test_trace_spans_same_bits():
     spans = us._trace_spans(tracer, len(points))
     assert len(spans) == 2
     whole = us._trace_task(points, ys, (tracer, 1e-10))
-    parts = [
-        us._trace_task(points[lo:hi], ys, (tracer, 1e-10)) for lo, hi in spans
-    ]
+    parts = [us._trace_task(points[lo:hi], ys, (tracer, 1e-10)) for lo, hi in spans]
     assert np.concatenate(parts, axis=1).tobytes() == whole.tobytes()
 
 
