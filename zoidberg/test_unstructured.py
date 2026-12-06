@@ -3158,3 +3158,78 @@ def test_leg_weights_are_a_partition_of_unity(dirichlet_walls):
         total[evolving] = w[leg[evolving]]
         assert np.array_equal(total, evolving.astype(float))
 
+
+class _CurvedShearSlabField(zbfield.MagneticField):
+    """Slab field B = (0, 1, s x^2): field lines keep x and move in z by
+    s x^2 per unit y, a shear that is area preserving but not affine, so
+    straight-edged images of the cells are not exact. |B| and B_y are
+    constant along the lines (tube volume dV)."""
+
+    def __init__(self, s):
+        self.s = s
+        self.attributes = {}
+
+    def Bxfunc(self, x, z, phi):
+        return np.zeros(np.shape(x))
+
+    def Byfunc(self, x, z, phi):
+        return np.ones(np.shape(x))
+
+    def Bzfunc(self, x, z, phi):
+        return self.s * np.asarray(x, dtype=float) ** 2
+
+
+@pytest.mark.parametrize("centroid_dofs", [False, True])
+def test_k2_refine_accuracy_on_curved_maps(centroid_dofs):
+    # CODE-REVIEW-1 B3 (K2 refine was only pinned by a statistic). The
+    # analytic answer of test_k2_exact_for_tube_invariant_fluxes, with the
+    # end-face density Q = P(x) + h(y), P quadratic in the field-line label
+    # x: D_f q = (h_j - h_{j-1}) / dy and D_b q = (h_{j+1} - h_j) / dy if
+    # the pulled-back cells are exact. Here the map is a curved shear, so
+    # the only error is the area that the straight-edged images of the
+    # dual triangles misplace: second order in the edge length, a factor 4
+    # per refinement level (measured 4.00). "auto" must refine (level 1)
+    pol = us.UnstructuredPoloidalGrid.slab(
+        8, 8, 1.0, 1.0, R0=-0.5, jitter=0.2, jitter_dirs="rz", periodic_R=False,
+        periodic_Z=True, seed=7,
+    )
+    if centroid_dofs:
+        pol.use_centroid_dofs()
+    ny, Ly = 4, 1.0
+    dy = Ly / ny
+
+    def h(y):
+        return np.sin(2 * np.pi * y / Ly + 0.4)
+
+    def Q(x, z, y):
+        return 1.0 + 0.6 * x - 3.0 * x**2 + h(y)
+
+    errors = {}
+    for refine in (0, 1, 2, "auto"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            grid, data, stats = us.make_unstructured_grid(
+                None, pol, _CurvedShearSlabField(2.0), ny=ny, Ly=Ly,
+                dirichlet_walls=False, k2=True, k2_refine=refine,
+            )
+        st = stats["k2"]
+        assert st["order"] == 2 and st["tube_volume"] == "dV"
+        assert st["refine"] == (1 if refine == "auto" else refine)
+        yc = np.asarray(grid.ycoords)
+        res = _k2_apply(data, yc, Q, end_face=True)
+        err = []
+        for name in ("forward", "backward"):
+            j, _R, _Z, _dl, y, Dq, scale = res[name]
+            if name == "forward":
+                expected = (h(y) - h(yc[(j - 1) % ny])) / dy
+            else:
+                expected = (h(yc[(j + 1) % ny]) - h(y)) / dy
+            err.append(np.max(np.abs(Dq - expected)) / scale.max())
+        errors[refine] = np.array(err)
+    # Far above round-off (1e-10 in the exact tests) without refinement
+    assert np.all(errors[0] > 1e-4), errors
+    for coarse, fine in ((0, 1), (1, 2)):
+        ratio = errors[coarse] / errors[fine]
+        assert np.all((ratio > 3.6) & (ratio < 4.4)), (coarse, fine, errors)
+    # "auto" is as accurate as level 1, not as level 0
+    assert np.allclose(errors["auto"], errors[1], rtol=1e-12, atol=0)
