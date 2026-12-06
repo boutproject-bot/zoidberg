@@ -454,6 +454,15 @@ def test_dagp_unstructured_default_is_full(monkeypatch):
     assert stats["beta"] == 1.0
 
 
+def _two_wall_slabs(seed):
+    """Two planes with the same wall nodes that differ in one bit of one
+    coordinate: planes with identical data are computed only once"""
+    pols = [_wall_slab(seed), _wall_slab(seed)]
+    k = pols[1].n_nodes // 2
+    pols[1].Z[k] = np.nextafter(pols[1].Z[k], np.inf)
+    return pols
+
+
 def test_fast_in_worker_processes(monkeypatch, tmp_path):
     # stability_check="fast" reaches _plane_dagp in the worker processes
     # (plane_kwargs): every plane is screened with ARPACK in a worker (the
@@ -473,8 +482,8 @@ def test_fast_in_worker_processes(monkeypatch, tmp_path):
         return val
 
     monkeypatch.setattr(us, "_krylov_max_re", spy)
-    # two distinct plane objects (identical meshes: the wall nodes must agree)
-    pols = [_wall_slab(39), _wall_slab(39)]
+    # two planes that are computed separately (the wall nodes must agree)
+    pols = _two_wall_slabs(39)
     grid = us.UnstructuredGrid(pols, np.array([0.0, 0.5]), 1.0, dirichlet_walls=True)
     field = zbfield.Slab(Bz=0.0, Bzprime=0.0)
     two, stats2 = us.build_grid_data(
@@ -669,7 +678,7 @@ def test_unverified_planes_reported_in_stats(monkeypatch, processes):
     monkeypatch.setattr(
         us, "_max_real_eigenvalue", lambda L, **kw: orig(L, dense_limit=0, **kw)
     )
-    pols = [_wall_slab(5), _wall_slab(5)]
+    pols = _two_wall_slabs(5)
     grid = us.UnstructuredGrid(pols, np.array([0.0, 0.5]), 1.0, dirichlet_walls=True)
     cn = np.full(grid.shape, -1)
     for y, pol in enumerate(pols):
