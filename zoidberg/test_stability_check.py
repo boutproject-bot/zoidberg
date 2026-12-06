@@ -11,6 +11,7 @@ failure class (an unstable eigenvalue right of eigenvalues with large
 imaginary parts near the imaginary axis) is kept as an expected failure."""
 
 import warnings
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -357,7 +358,7 @@ def test_fast_margin_resolved(real_operator, monkeypatch):
         return orig(A)
 
     for side in (1.0, -1.0):
-        block = lambda a: np.array([[a]])  # noqa: E731
+        block = lambda a: np.array([[a]])
         s = _scale(_append_block(real_operator, block(0.0)))
         L = _append_block(real_operator, block((TOL + side * 1e-7) * s))
         ref = _dense(L)
@@ -532,7 +533,7 @@ def eigs_spy(monkeypatch):
     orig = scipy.sparse.linalg.eigs
 
     class Spy:
-        calls = []
+        calls: ClassVar[list] = []
         replies = None
 
         def __call__(self, *args, **kwargs):
