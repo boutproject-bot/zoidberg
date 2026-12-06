@@ -3052,6 +3052,29 @@ def test_stabilisation_beta_doubles_until_stable():
     assert capped["beta"] == sequence[first - 1]
     assert capped["max_re"] > 1e-3
     assert np.isclose(capped["max_re"], max_re[first - 1], rtol=1e-6)
+    # A cap equal to the first stable beta still allows it (beta may reach
+    # max_stabilisation itself)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        at_cap = us._plane_dagp(
+            pol, stabilisation=start, max_stabilisation=sequence[first], **options
+        )
+    assert at_cap["beta"] == sequence[first]
+
+    # stability_tol is the bound on max Re / norm itself: with a tolerance
+    # between the values of two unstable betas of the sequence the loop
+    # stops at the first beta below it, with no warning
+    loose = 0.1
+    first_loose = int(np.argmax(max_re <= loose))
+    assert 0 < first_loose < first, max_re
+    assert max_re[first_loose - 1] > 1.2 * loose and max_re[first_loose] < 0.5 * loose
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        tolerant = us._plane_dagp(
+            pol, stabilisation=start, stability_tol=loose, **options
+        )
+    assert tolerant["beta"] == sequence[first_loose]
+    assert np.isclose(tolerant["max_re"], max_re[first_loose], rtol=1e-6)
 
 
 @pytest.mark.parametrize("cylindrical", [True, False])
