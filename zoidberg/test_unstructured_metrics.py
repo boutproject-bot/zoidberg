@@ -237,3 +237,161 @@ def test_metric_varying_along_field_lines(kind, centroid_dofs):
         assert np.min(np.abs(g_22_1 / g_22_h - 1.0)) > 100 * RTOL
         assert np.min(np.abs(Bmag_1 / Bmag - 1.0)) > 100 * RTOL
 
+
+def _expected_xt_prime(grid, hit, evolving):
+    """Sentinels of the grid-file contract from the hit side: the node's own
+    x index inside (and always for wall nodes), -1 for an inner and nx for
+    an outer wall hit"""
+    own = np.tile(grid.node_x.astype(float), (grid.ny, 1))
+    xt = np.where(hit == 0, own, np.where(hit > 0, float(grid.nx), -1.0))
+    xt[:, ~evolving] = own[:, ~evolving]
+    return xt
+
+
+@pytest.mark.parametrize("kind", ["cylindrical", "cartesian"])
+@pytest.mark.parametrize("dirichlet_walls", [True, False])
+def test_hit_side_unmarked_slab(kind, dirichlet_walls):
+    # B3: walls at R_MIN and R_MAX (unmarked), Z periodic. In both fields
+    # the lines move to larger R with y, so a line leaves the mesh exactly
+    # if its analytic end point lies beyond a wall: forward through the
+    # outer wall (hit +1, xt_prime = nx), backward through the inner wall
+    # (hit -1, xt_prime = -1)
+    pol, grid, field = _grid_and_field(kind, dirichlet_walls=dirichlet_walls)
+    ny, n = grid.ny, pol.n_nodes
+    dy = grid.Ly / ny
+    R0 = np.tile(pol.dof[:, 0], (ny, 1))
+    Z0 = np.tile(pol.dof[:, 1], (ny, 1))
+    y0 = np.repeat(grid.ycoords[:, None], n, axis=1)
+    on_wall = np.isclose(pol.R, R_MIN) | np.isclose(pol.R, R_MAX)
+    evolving = ~on_wall if dirichlet_walls else np.ones(n, dtype=bool)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        data, stats = us.build_grid_data(grid, field, k2=False)
+    maps = us.trace_maps(grid, field)
+    for name, sign in (("forward", +1), ("backward", -1)):
+        R1, _ = field.line(R0, Z0, y0, y0 + sign * dy)
+        # No end point so close to a wall that round-off decides
+        assert np.min(np.abs(R1 - R_MAX)) > 1e-6
+        assert np.min(np.abs(R1 - R_MIN)) > 1e-6
+        expected = np.where(R1 > R_MAX, 1, np.where(R1 < R_MIN, -1, 0))
+        # Only one side per direction, some hits and some lines inside
+        assert set(np.unique(expected)) == {0, sign}
+        assert np.array_equal(maps[f"{name}_hit"], expected), name
+        xt = _expected_xt_prime(grid, expected, evolving)
+        assert np.array_equal(_per_node(grid, data[f"{name}_xt_prime"]), xt), name
+        # Evolving nodes whose line leaves have a boundary leg and a
+        # parallel-boundary virtual cell, all others do not
+        leaves = (expected != 0) & evolving[None, :]
+        for var in (f"{name}_leg_boundary_number", f"{name}_cell_number"):
+            assert np.array_equal(_per_node(grid, data[var]) >= 0, leaves), var
+        assert np.array_equal(
+            _per_node(grid, data[f"{name}_leg_interior_number"]) >= 0,
+            (expected == 0) & evolving[None, :],
+        )
+        assert stats[f"{name}_hits"] == np.sum(expected != 0)
+
+
+class _RadialSlabField(MagneticField):
+    """Cartesian: ``B_x = a (x - xc)``, ``B_y = 1``, ``B_z = a (z - zc)``.
+    Field lines move radially away from ``(xc, zc)``: the distance rho from
+    the centre grows as ``rho(y) = rho0 exp(a (y - y0))``, the poloidal
+    angle stays."""
+
+    def __init__(self, a, xc, zc):
+        self.a, self.xc, self.zc = a, xc, zc
+        self.attributes = {}
+
+    def Bxfunc(self, x, z, phi):
+        return self.a * (np.asarray(x, dtype=float) - self.xc)
+
+    def Byfunc(self, x, z, phi):
+        return np.ones(np.shape(x))
+
+    def Bzfunc(self, x, z, phi):
+        return self.a * (np.asarray(z, dtype=float) - self.zc)
+
+
+@pytest.mark.parametrize("dirichlet_walls", [True, False])
+@pytest.mark.parametrize("near_wall_hits", [False, True])
+def test_hit_side_marked_annulus(dirichlet_walls, near_wall_hits):
+    # B3: gmsh annulus between the circles rho = RHO_IN (inner wall) and
+    # rho = RHO_OUT (outer wall) around (XC, ZC), radial field lines. A line
+    # ends beyond the outer wall if rho0 exp(+a dy) > RHO_OUT (hit +1) and
+    # in the hole if rho0 exp(-a dy) < RHO_IN (hit -1), at every poloidal
+    # angle: also where R is below the mesh centre (outer wall) or above it
+    # (inner wall), where the rule for unmarked walls would give the other
+    # side
+    pytest.importorskip("gmsh")
+    XC, ZC, RHO_IN, RHO_OUT = 2.0, 0.1, 0.3, 1.0
+    h = 0.1
+    th = np.linspace(0.0, 2.0 * np.pi, 120, endpoint=False)
+    circle = np.column_stack((np.cos(th), np.sin(th)))
+    centre = np.array([XC, ZC])
+    pol = us.UnstructuredPoloidalGrid.from_gmsh(
+        centre + RHO_OUT * circle, centre + RHO_IN * circle, mesh_size=h
+    )
+    ny, Ly = 4, 4.0
+    dy = Ly / ny
+    field = _RadialSlabField(np.log(1.25) / dy, XC, ZC)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        grid = us.UnstructuredGrid(
+            pol,
+            np.linspace(0, Ly, ny, endpoint=False),
+            Ly,
+            dirichlet_walls=dirichlet_walls,
+        )
+        data, _ = us.build_grid_data(
+            grid, field, k2=False, near_wall_hits=near_wall_hits
+        )
+    maps = us.trace_maps(grid, field, near_wall_hits=near_wall_hits)
+    d0 = pol.dof - centre
+    rho0 = np.hypot(d0[:, 0], d0[:, 1])
+    # The wall nodes lie on the circles (marked walls: inner first)
+    assert np.allclose(rho0[pol.walls[0]], RHO_IN, rtol=1e-6)
+    assert np.allclose(rho0[pol.walls[1]], RHO_OUT, rtol=1e-6)
+    evolving = np.ones(pol.n_nodes, dtype=bool)
+    if dirichlet_walls:
+        evolving[np.concatenate(pol.walls)] = False
+    # The mesh edge is the polygon through the wall nodes: it deviates from
+    # the circle by at most the sagitta h^2/(8 rho) of a chord of twice the
+    # node spacing. End points in that band are not decided analytically
+    band = (2 * h) ** 2 / (8 * RHO_IN)
+    # near_wall_hits: lines ending in a triangle with a wall node (at most
+    # one triangle, 2 h, from the wall) are hits as well
+    layer = 2 * h if near_wall_hits else 0.0
+    assert RHO_IN + layer + band < RHO_OUT - layer - band
+    for name, sign in (("forward", +1), ("backward", -1)):
+        rho1 = np.tile(rho0 * 1.25**sign, (ny, 1))
+        # The end points are on the analytic lines
+        np.testing.assert_allclose(
+            np.hypot(maps[f"{name}_R"] - XC, maps[f"{name}_Z"] - ZC), rho1, rtol=RTOL
+        )
+        hit = maps[f"{name}_hit"]
+        beyond_outer = rho1 > RHO_OUT + band
+        in_hole = rho1 < RHO_IN - band
+        inside = (rho1 > RHO_IN + layer + band) & (rho1 < RHO_OUT - layer - band)
+        assert np.all(hit[beyond_outer] == 1), name
+        assert np.all(hit[in_hole] == -1), name
+        assert np.all(hit[inside] == 0), name
+        # Every hit is on the nearer circle (also the hits in the band and
+        # the near-wall hits)
+        nearer_outer = rho1 > 0.5 * (RHO_IN + RHO_OUT)
+        assert np.array_equal(hit[hit != 0], np.where(nearer_outer, 1, -1)[hit != 0])
+        # The analytic classes decide most lines, and each occurs on both
+        # sides of the mesh centre in R
+        decided = beyond_outer | in_hole | inside
+        assert decided.mean() > (0.5 if near_wall_hits else 0.9)
+        left = np.tile(pol.dof[:, 0] < XC, (ny, 1))
+        definite = beyond_outer if sign > 0 else in_hole
+        assert np.sum(definite & left) > 10 and np.sum(definite & ~left) > 10
+        assert inside.sum() > 10
+        xt = _expected_xt_prime(grid, hit, evolving)
+        assert np.array_equal(_per_node(grid, data[f"{name}_xt_prime"]), xt), name
+        # ... and independently of the returned hit, where it is decided
+        got = _per_node(grid, data[f"{name}_xt_prime"])
+        ev = np.tile(evolving, (ny, 1))
+        assert np.all(got[beyond_outer & ev] == grid.nx)
+        assert np.all(got[in_hole & ev] == -1)
+        own = np.tile(grid.node_x, (ny, 1))
+        assert np.array_equal(got[inside | ~ev], own[inside | ~ev])
