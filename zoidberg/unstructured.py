@@ -2269,6 +2269,13 @@ def _plane_dagp(
         if cylindrical:
             nvec = nvec * pol.wrap(fp)[:, :1]  # R at each face point
         w_grad = nvec[:, :1] * w_dR + nvec[:, 1:] * w_dZ
+        # Arrays that are not needed again are released as soon as possible
+        # (here and below): the largest ones of a plane would otherwise all
+        # be alive during the last fits. The value weights of the gradient
+        # fits are only used without a separate value fit
+        del w_dR, w_dZ
+        if value_order is not None:
+            w_val = None
         fi = np.repeat(f["i"], nq)
         fj = np.repeat(f["j"], nq)
         # Face-point positions relative to node i, and x_j - x_i (for flows)
@@ -2318,10 +2325,11 @@ def _plane_dagp(
             s_grad = pad(m_grad, k, 0.0)  # for beta = 1
             s_grad[:, -2] -= c
             s_grad[:, -1] += c
-            s_val = pad(m_val, k, 0.0)
             inds = np.vstack([pad(inds, k, 0), s_inds])
             w_grad_q = pad(w_grad, k, 0.0)
-            w_val = np.vstack([pad(w_val, k, 0.0), s_val])
+            if w_val is not None:
+                w_val = np.vstack([pad(w_val, k, 0.0), pad(m_val, k, 0.0)])
+            del m_inds, m_val, m_eval, m_grad, s_inds
             fi = np.concatenate([fi, f["i"]])
             fj = np.concatenate([fj, f["j"]])
             if shift is None:
@@ -2375,6 +2383,7 @@ def _plane_dagp(
                     f"Perpendicular operator still has growing modes "
                     f"(max Re = {max_re:.2g} * norm) with beta = {beta}"
                 )
+            div = grad = rows = s_grad = w_grad_q = None
 
         # Upwind reconstruction of a at each face point from either side:
         # order-p fit around the side's unknown, evaluated at the face point,
@@ -2450,11 +2459,8 @@ def _plane_dagp(
         _drop_trees(pol)
     owner_node = np.minimum(fi, fj)
     # Smaller block (it is pickled to the calling process and alive during
-    # the assembly): the value weights of the gradient fit are not used with
-    # a separate value fit, and the stencils hold node numbers of this
-    # plane, which fit in int32
-    if v_inds is not None:
-        w_val = None
+    # the assembly): the stencils hold node numbers of this plane, which
+    # fit in int32
     if pol.n_nodes <= np.iinfo(np.int32).max:
         inds, v_inds, left_inds, right_inds = (
             None if a is None else a.astype(np.int32)
