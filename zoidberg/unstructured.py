@@ -30,19 +30,18 @@ Layout ("nodes along x", ``wall_layout = 1``)
     ``wall_node`` marks the nodes: 0 evolving node, 1 inner wall, 2 outer
     wall, -1 padding (all nodes are 0 without Dirichlet walls). Both are
     written for every grid, as is ``wall_placement`` (see Dirichlet walls).
-    (Layout 0, with the wall nodes in the x guard
-    cells and ``MXG`` = the larger wall-node count, was removed in T-103;
-    ``wall_layout=0`` raises ``ValueError``.)
 
 Dirichlet walls (optional, ``dirichlet_walls=True``)
     The wall nodes lie inside ``xstart..xend`` like the evolving nodes, at
-    any x, spread evenly between the evolving nodes (see
-    :meth:`UnstructuredGrid._layout`), so that every x-processor of every
-    valid ``NXPE`` gets the same number of evolving nodes and of wall nodes
-    (to 1). The grid integer ``wall_placement`` records it: 1 if the wall
-    nodes were spread; 0 (or absent, in files written before it existed)
-    for the wall nodes at the two x ends (inner-wall nodes, evolving nodes,
-    outer-wall nodes) and for grids without wall nodes (or without
+    any x. With ``wall_placement="spread"`` (the default of
+    :class:`UnstructuredGrid`) they are spread evenly between the evolving
+    nodes (see :meth:`UnstructuredGrid._layout`), so that every x-processor
+    of every valid ``NXPE`` gets the same number of evolving nodes and of
+    wall nodes (to 1). With ``wall_placement="ends"`` they are at the two x
+    ends (inner-wall nodes, evolving nodes, outer-wall nodes), so that the
+    evolving nodes are contiguous in x. The grid integer ``wall_placement``
+    records it: 1 if the wall nodes were spread; 0 (or absent) for the wall
+    nodes at the two x ends and for grids without wall nodes (or without
     evolving nodes), where nothing is spread. Both are the same layout:
     ``cell_number`` per node and all matrices are identical, only the x
     positions differ (a restart file of one placement does not fit a grid
@@ -180,6 +179,61 @@ Parallel divergence ("K2", by default only with centroid unknowns, see build_gri
     version, checked by BOUT++). See :func:`k2_divergence` for the
     convention; ``build_grid_data(..., k2=False)`` omits them and
     :func:`add_k2_to_file` adds them to an existing file.
+
+Index conventions
+=================
+
+The same names and array layouts are used throughout this module.
+
+Indices
+    ``j``: plane (y index), ``0..ny-1``. ``k``: node of a plane,
+    ``0..n_nodes-1`` (every plane has ``n_nodes`` nodes; the unknown of
+    node ``k`` is at ``pol.dof[k]``). ``node_x[k]``: x index of node ``k``
+    in the file, in ``1..n_nodes``, the same in every plane
+    (``grid.node_x``). ``evolving``: mask ``(n_nodes,)``, False for the
+    Dirichlet wall nodes (``grid.interior``); ``n_ev`` evolving nodes per
+    plane (``grid.n_interior``). Cell: stored cell number,
+    ``0..total_cells-1``, global over the planes. Leg: leg number,
+    ``0..n_legs-1`` for each direction, global over the planes. Face
+    point: ``0..n_fp-1`` in a plane (see :func:`_plane_dagp`) and, in the
+    file, numbered through the planes in the order of y.
+
+Node arrays
+    Per plane: shape ``(ny, n_nodes)``, ``a[j, k]`` (the maps of
+    :func:`trace_maps`, volumes, |B|). In the file (Field3D): shape
+    ``(nx, ny, 1)`` with ``nx = n_nodes + 2``, ``a[node_x[k], j, 0]``; the
+    two guard cells ``x = 0`` and ``x = nx - 1`` are padding.
+    :meth:`UnstructuredGrid.to3d` converts the first into the second.
+    In cell order: shape ``(n_ev, ny)``, the evolving nodes sorted by
+    their x index (the order of the cell and leg numbers, see
+    :func:`som_weights`).
+
+Stencil arrays
+    Least-squares stencils (:meth:`UnstructuredPoloidalGrid.lsq_weights`)
+    are pairs of arrays ``(m, kmax)``, one row per target point: the node
+    indices of its ``kmax`` nearest nodes and their weights. ``kmax`` is
+    ``num_coefs(order) + extra + 14`` (less on meshes with fewer nodes):
+    a fit normally uses the first ``num_coefs(order) + extra`` nodes and
+    the remaining weights of the row are zero; a fit that had to grow
+    uses more of them. The zero weights are dropped when the matrices
+    are assembled.
+
+CSR matrices
+    ``(ptr, cols, vals)``: row pointer ``(n_rows + 1,)`` with
+    ``ptr[0] = 0``, column indices and values, all 0-based. They are
+    written as ``<name>_rows`` (the row pointer), ``<name>_columns`` and
+    ``<name>_weights``, the perpendicular matrices also with
+    ``<name>_ncols``. The columns of a row are sorted and unique
+    (:func:`_csr`), except in the parallel maps ``forward``/``backward``,
+    where they are in stencil order.
+
+Sentinels
+    ``-1``: no cell or leg (``cell_number`` of padding, ``*_cell_number``
+    and ``*_leg_*_number`` where there is none) and padding in
+    ``wall_node``. Wall hits: ``*_hit`` of :func:`trace_maps` is 0 inside,
+    -1 for the inner and +1 for the outer wall; the file has
+    ``*_xt_prime`` = ``-1`` (inner) or ``nx`` (outer) for them, and the
+    node's own x index otherwise.
 """
 
 import copy
@@ -1355,15 +1409,16 @@ def _check_wall_layout(wall_layout):
         raise ValueError(f"Unknown wall_layout {wall_layout} (only 1 is supported)")
 
 
-# Values of the grid integer ``wall_placement`` (absent in files written
-# before it: 0). "ends" is kept for old files and tests only.
+# Values of the grid integer ``wall_placement`` (absent in the file: 0) for
+# the option ``wall_placement`` of UnstructuredGrid: Dirichlet wall nodes at
+# the two x ends, or spread evenly between the evolving nodes along x
 WALL_PLACEMENTS = {"ends": 0, "spread": 1}
 
 
 def _check_wall_placement(wall_placement):
     if wall_placement not in WALL_PLACEMENTS:
         raise ValueError(
-            f"Unknown wall_placement {wall_placement!r} (only 'spread' is supported)"
+            f"Unknown wall_placement {wall_placement!r} (must be 'spread' or 'ends')"
         )
 
 
@@ -1390,9 +1445,14 @@ class UnstructuredGrid:
     differ (e.g. from :func:`gmsh_planes`). The planes ``ycoords`` must be
     uniformly spaced over the period ``Ly``. All nodes, Dirichlet wall nodes
     included, lie inside the x range (``MXG = 1``; see the module
-    docstring). ``wall_layout`` must be 1, the only layout (0 was removed).
+    docstring). ``wall_layout`` must be 1, the only layout.
     ``wall_placement="spread"`` (the default) spreads the Dirichlet wall
-    nodes evenly over the x range (see :meth:`_layout`).
+    nodes evenly over the x range (see :meth:`_layout`), so that every
+    x-processor gets the same share of them; ``wall_placement="ends"`` puts
+    the inner-wall nodes at the low and the outer-wall nodes at the high end
+    of the x range, with the evolving nodes contiguous in between. Only the
+    x positions differ (a restart file of one placement does not fit a grid
+    of the other).
     """
 
     poloidal: object
@@ -1490,8 +1550,8 @@ class UnstructuredGrid:
         ``walls_spread`` is True if the walls were spread (grid integer
         ``wall_placement = 1``); without wall nodes, or without evolving
         nodes, nothing is spread (``wall_placement = 0``).
-        (``wall_placement="ends"``, for old files and tests: inner walls,
-        evolving nodes, outer walls.)
+        With ``wall_placement="ends"`` the order along x is inner walls,
+        evolving nodes, outer walls.
         The walls are the planes' marked
         ``walls`` (any shape, e.g. from :meth:`UnstructuredPoloidalGrid.from_gmsh`)
         or, if unmarked, the lines of minimum and maximum R.
@@ -1979,14 +2039,14 @@ STABILITY_CHECKS = ("full", "fast")
 # Arnoldi restarts per ARPACK run of the "fast" stability check. The plane
 # operators of the test grids converge within 60-200 restarts; a run that
 # does not converge within 500 falls back to the dense eigenvalues after
-# about 7000 matrix-vector products per run (7021 measured, STAB-OPT)
+# about 7000 matrix-vector products per run
 KRYLOV_MAXITER = 500
 # Arnoldi restarts per ARPACK run for planes with more than dense_limit rows
 # (the only check there, for both stability_check values): one per
 # ARPACK_ROWS_PER_RESTART rows, at least KRYLOV_MAXITER. The real planes
 # above 4096 rows converge in at most 186 restarts with 6112 rows (Dommaschk
 # 3 mm, 16 runs) and about 435 with 18708 rows (TCV-X21 4e-3:1e-3), so the
-# cap leaves a factor of 3.3 or more (P-323)
+# cap leaves a factor of 3.3 or more
 ARPACK_ROWS_PER_RESTART = 10
 # Lanczos vectors of the retry after a run that did not converge (default
 # 20); its restart cap is scaled down to the same number of products
@@ -2084,7 +2144,7 @@ def _arpack_max_re(L, scale, maxiter=None, retry_ncv=None):
     is retried once, from another fixed start vector with ``retry_ncv``
     Lanczos vectors (default :data:`ARPACK_RETRY_NCV`) and about as many
     matrix-vector products. Partly converged values are never used: they
-    can miss the rightmost eigenvalue (P-323). None unless a run converges
+    can miss the rightmost eigenvalue. None unless a run converges
     fully. Not a proof: a converged run can also miss the rightmost
     eigenvalue (see :func:`_max_real_eigenvalue`)."""
     from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigs
@@ -2123,7 +2183,7 @@ def _krylov_max_re(L, scale, agree, maxiter=KRYLOV_MAXITER):
     vectors and at most ``maxiter`` restarts each (bounds the cost before
     the dense fallback). None unless both runs converge fully and agree
     within ``1e-3 * agree``: a partly converged run can miss the rightmost
-    eigenvalue (P-323)."""
+    eigenvalue."""
     from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigs
 
     n = L.shape[0]
@@ -2521,7 +2581,7 @@ def _csr(n_rows, row_idx, col_idx, vals):
         vals = np.bincount(group, weights=vals)
         row_idx, col_idx = row_idx[new], col_idx[new]
     ptr = np.zeros(n_rows + 1, dtype=int)
-    # (a row index >= n_rows gives an error, as before)
+    # (a row index >= n_rows gives an error)
     np.cumsum(np.bincount(row_idx, minlength=n_rows), out=ptr[1:])
     return ptr, col_idx.astype(int), vals
 
@@ -2612,8 +2672,8 @@ def dagp_unstructured(
     Dirichlet wall values still enter the fluxes between evolving cells
     next to a wall (e.g. a uniform field with another wall value is not a
     steady state: the wall values redistribute the quantity between those
-    cells, without changing its total). Known limitation (CODE-REVIEW-1
-    D1/A1), to be fixed by fitting those faces over evolving nodes only.
+    cells, without changing its total). This is a known limitation; fitting
+    those faces over evolving nodes only would remove it.
 
     ``processes > 1`` computes the planes in that many worker processes (at
     most ``processes`` planes ahead of the assembly, so that memory stays
@@ -4042,7 +4102,7 @@ def build_grid_data(
     ``near_wall_hits=False``), since ``near_wall_hits`` would create
     artificial wall hits (parallel boundaries) and costs about 3x. With
     ``map_walls=True`` K2 deposits only about half of the side-wall
-    parallel flux into the wall nodes (K2-03).
+    parallel flux into the wall nodes.
     ``dagp_extra`` is the number of extra nodes of
     the face-gradient fits (16 by default, needed
     on coarse anisotropic meshes; 4 is enough on near-isotropic gmsh meshes)
@@ -4566,10 +4626,10 @@ def add_k2_to_file(
     The file stores neither the triangulations nor the field, so ``grid``
     (:class:`UnstructuredGrid`) and ``field`` must be the ones the file was
     made with (e.g. from :func:`family_grid`); the grid is rebuilt with the
-    file's ``wall_placement`` (absent: walls at the x ends, as written
-    before it existed), so the placement of ``grid`` does not matter.
+    file's ``wall_placement`` (absent: walls at the x ends), so the
+    placement of ``grid`` does not matter.
     They are checked against the file: it must have ``wall_layout = 1``
-    (files of the removed layout 0 must be regenerated), and the unknowns'
+    (other files must be regenerated), and the unknowns'
     positions, the traced end points and the leg classification must agree
     to 1e-10 (relative to the node spacing).
     The numbering, the leg stencils, ``dy``, ``g_22`` and ``dagp_us_volume``
@@ -4618,7 +4678,7 @@ def add_k2_to_file(
             v = np.asarray(f[k][...])
             data[k] = v if v.ndim else v.item()
         existing = [k for k in f.variables if k.startswith("k2_")]
-        file_layout = 0  # absent: the removed layout 0
+        file_layout = 0  # absent: not this layout
         if "wall_layout" in f.variables:
             file_layout = int(np.asarray(f["wall_layout"][...]))
         file_placement = 0  # absent: walls at the x ends

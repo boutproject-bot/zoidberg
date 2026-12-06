@@ -1,6 +1,6 @@
 """MMS of the K2 parallel divergence with the B-weighted tube volume
 (``tube_volume="B"``) in a field whose magnitude varies along the field
-lines (T-099 / P-127)."""
+lines."""
 
 import warnings
 from typing import ClassVar

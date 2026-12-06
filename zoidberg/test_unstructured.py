@@ -2162,9 +2162,7 @@ def test_wall_layout_contract(placement):
     # wall_layout = 1, the only layout: all nodes inside the x range
     # (MXG = 1), walls spread over x (or at the two ends), wall_node and the
     # version key written, walls numbered after the evolving cells, never
-    # parallel boundary points. (That the matrices are those of the removed
-    # layout 0 was checked bitwise against 91eef01 when layout 0 was
-    # removed, T-103.)
+    # parallel boundary points.
     field = _TiltedSlab()
     g1 = _layout_grid(wall_placement=placement)
     d1, _ = us.build_grid_data(g1, field, k2=True)
@@ -2330,7 +2328,7 @@ def test_wall_layout_needs_mxg_1():
 
 
 def test_add_k2_to_file_wall_layout(tmp_path):
-    # A file without the version key (the removed layout 0) is refused; a
+    # A file without the version key is refused; a
     # layout-1 file gets its k2 variables
     path = str(tmp_path / "g.nc")
     grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
@@ -2348,9 +2346,9 @@ def test_add_k2_to_file_wall_layout(tmp_path):
         assert int(f["wall_layout"]) == 1 and "k2_forward_rows" in f.list()
 
 
-# Wall placement (T-103-WALLPOS): "spread" (default) puts the Dirichlet wall
+# Wall placement: "spread" (default) puts the Dirichlet wall
 # nodes at evenly spaced x slots, sorted by their anchor (nearest evolving
-# node); "ends" (old files, tests) keeps them at the two x ends. Only the x
+# node); "ends" keeps them at the two x ends. Only the x
 # positions differ: per node everything is identical.
 
 
@@ -2678,8 +2676,8 @@ def test_wall_placement_option(tmp_path):
 
 
 def test_add_k2_to_file_wall_placement(tmp_path):
-    # add_k2_to_file builds the grid with the file's placement (absent: an
-    # old file, walls at the ends), whatever the placement of the given grid
+    # add_k2_to_file builds the grid with the file's placement (absent:
+    # walls at the ends), whatever the placement of the given grid
     import netCDF4
 
     grid, field = us.family_grid("bout_mms_cyl", 8)  # spread
@@ -2748,7 +2746,7 @@ def _write_meshio_square(path):
 
 
 def test_from_meshio_warns_without_walls(tmp_path):
-    # P-165: no walls= -> warn about the min/max R fallback
+    # No walls= -> warn about the min/max R fallback
     path = tmp_path / "square.vtk"
     _write_meshio_square(path)
     with pytest.warns(UserWarning, match="no walls= given"):
@@ -2763,7 +2761,7 @@ def test_from_meshio_warns_without_walls(tmp_path):
 
 
 def test_from_meshio_periodic_in_R_does_not_warn(tmp_path):
-    # P-165: a mesh periodic in R has no walls, so no warning about them;
+    # A mesh periodic in R has no walls, so no warning about them;
     # periodic in Z only, the min/max R walls still apply and it warns
     path = tmp_path / "square.vtk"
     _write_meshio_square(path)
@@ -2776,7 +2774,7 @@ def test_from_meshio_periodic_in_R_does_not_warn(tmp_path):
 
 
 def test_in_domain_skinny_triangles():
-    # P-306: a point in a long skinny triangle whose centroid is not among
+    # A point in a long skinny triangle whose centroid is not among
     # the 12 nearest must still be inside. Reference: scipy's Delaunay.
     from scipy.spatial import Delaunay
 
@@ -2795,7 +2793,7 @@ def test_in_domain_skinny_triangles():
 
 
 def test_add_k2_to_file_grid_id_tmp_and_tolerance(tmp_path, monkeypatch):
-    # P-315: new grid_id, unique temporary file removed on error, end-point
+    # New grid_id, unique temporary file removed on error, end-point
     # tolerance relative to the node spacing
     import os
 
@@ -2868,7 +2866,7 @@ class _RadialDriftField(zbfield.MagneticField):
 
 @pytest.mark.parametrize("By_is_R, expected", [(False, "B"), (True, "dV")])
 def test_k2_auto_tube_volume_uses_By_over_R(By_is_R, expected):
-    # P-312: integral(ds/|B|) = integral(dphi R/B_phi), so "auto" must test
+    # integral(ds/|B|) = integral(dphi R/B_phi), so "auto" must test
     # B_phi/R, not B_phi: B_phi = 1 varies as B_phi/R along a field line that
     # moves in R ("B"); B_phi = R gives a constant B_phi/R ("dV")
     pol, _, layout = us.family_spec("bout_mms_cyl_sheared", 8)
@@ -2881,7 +2879,7 @@ def test_k2_auto_tube_volume_uses_By_over_R(By_is_R, expected):
 
 
 def test_in_domain_graded_mesh_and_far_node():
-    # P-306: the exact fallback searches each triangle size class within its
+    # The exact fallback searches each triangle size class within its
     # own radius; graded meshes and a far node stay exact
     from scipy.spatial import Delaunay
 
@@ -3034,7 +3032,7 @@ def test_make_unstructured_grid_wall_warning_points_at_caller():
 
 @pytest.mark.parametrize("order", [0, -1])
 def test_lsq_weights_order_below_one_refused(order):
-    # CODE-REVIEW-1 D2: order 0 used to return all-zero weights silently
+    # There is no order-0 fit (it would give all-zero weights)
     pol = periodic_slab()
     with pytest.raises(ValueError, match="order must be at least 1"):
         pol.lsq_weights(np.array([[0.31, 0.47]]), order=order)
@@ -3059,9 +3057,9 @@ def test_lsq_weights_order_one_still_works():
 
 
 def test_near_wall_hits_needs_triangles_without_wall_nodes():
-    # CODE-REVIEW-1 D4: three R layers with marked walls, so that every
+    # Three R layers with marked walls, so that every
     # triangle has a wall node and near_wall_hits leaves no plasma triangle
-    # (used to fail with "zero-size array to reduction operation maximum")
+    # (a clear error, not "zero-size array to reduction operation maximum")
     pol = us.UnstructuredPoloidalGrid.slab(
         3,
         8,
@@ -3102,11 +3100,11 @@ class _NaNOutsideField(_RadialDriftField):
 
 
 def test_k2_auto_tube_volume_refuses_nan():
-    # CODE-REVIEW-1 D5: B_phi/R varies along every leg, so "auto" must give
+    # B_phi/R varies along every leg, so "auto" must give
     # "B" (test_k2_auto_tube_volume_uses_By_over_R). A field that is NaN
     # outside the range of the unknowns, where the legs that leave the mesh
-    # have their half-step and end points, used to mask the test (max of an
-    # array with NaN) and gave "dV" silently
+    # have their half-step and end points, would mask the test (max of an
+    # array with NaN) and give "dV" silently
     pol, _, layout = us.family_spec("bout_mms_cyl_sheared", 8)
     good = _RadialDriftField(False)
     with warnings.catch_warnings():
@@ -3167,7 +3165,7 @@ def _fixed_beta(pol, beta, **options):
 
 
 def test_stabilisation_beta_doubles_until_stable():
-    # CODE-REVIEW-1 B3: no test needed beta > its starting value. Unrelaxed
+    # A case that needs beta > its starting value. Unrelaxed
     # jittered mesh with small stencils: the operator with a small beta has
     # growing modes. The reference is the stability of the operator of every
     # beta of the doubling sequence, each built without doubling and judged
@@ -3236,7 +3234,7 @@ def test_stabilisation_beta_doubles_until_stable():
 @pytest.mark.parametrize("cylindrical", [True, False])
 @pytest.mark.parametrize("centroid_dofs", [False, True])
 def test_stabilisation_two_point_weights(cylindrical, centroid_dofs):
-    # CODE-REVIEW-1 B3: the stabilisation point of a face has the compact
+    # The stabilisation point of a face has the compact
     # flux beta c (f_j - f_i) with c = |S|^2 / (d . S), S the face normal
     # (length = face length) and d the vector between the two unknowns;
     # for cylindrical fields the flux is weighted by R at the midpoint of
@@ -3275,7 +3273,7 @@ def test_stabilisation_two_point_weights(cylindrical, centroid_dofs):
     "dirichlet_walls, perp_walls", [(False, True), (True, True), (True, False)]
 )
 def test_facepoint_owner_is_a_cell_of_the_face(dirichlet_walls, perp_walls):
-    # CODE-REVIEW-1 B3: dagp_us_facepoint_owner is the stored cell number of
+    # dagp_us_facepoint_owner is the stored cell number of
     # a cell of the face: of the evolving node at a wall face, of the
     # lower-numbered node between two evolving nodes. The cells of a face
     # point are read from its column of the divergence matrix (one entry
@@ -3312,7 +3310,7 @@ def test_facepoint_owner_is_a_cell_of_the_face(dirichlet_walls, perp_walls):
 
 @pytest.mark.parametrize("dirichlet_walls", [True, False])
 def test_leg_weights_are_a_partition_of_unity(dirichlet_walls):
-    # CODE-REVIEW-1 B3: every evolving node of every plane has exactly one
+    # Every evolving node of every plane has exactly one
     # leg per direction (interior, or boundary where the line leaves), each
     # leg belongs to one node, and the leg weights of a node sum to 1
     # (single-sample legs: every weight is 1); wall nodes have no legs
@@ -3360,7 +3358,7 @@ class _CurvedShearSlabField(zbfield.MagneticField):
 
 @pytest.mark.parametrize("centroid_dofs", [False, True])
 def test_k2_refine_accuracy_on_curved_maps(centroid_dofs):
-    # CODE-REVIEW-1 B3 (K2 refine was only pinned by a statistic). The
+    # The accuracy of K2 refine, not only its statistic. The
     # analytic answer of test_k2_exact_for_tube_invariant_fluxes, with the
     # end-face density Q = P(x) + h(y), P quadratic in the field-line label
     # x: D_f q = (h_j - h_{j-1}) / dy and D_b q = (h_{j+1} - h_j) / dy if

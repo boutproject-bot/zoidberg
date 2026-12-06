@@ -1,5 +1,5 @@
 """Metric and wall-hit side of unstructured grids in fields whose magnitude
-changes along the field lines (CODE-1-ZB; review items N1, B3).
+changes along the field lines.
 
 The references are the analytic field lines of the fields defined here;
 nothing is taken from the output of the code under test. The only

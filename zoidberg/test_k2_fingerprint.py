@@ -1,5 +1,4 @@
-"""Regenerable fingerprint of the K2 matrices (T-124, replaces the binary
-``k2_reference.npz``).
+"""Regenerable fingerprint of the K2 matrices.
 
 The analytic K2 tests in test_unstructured.py cannot see changes that keep
 the scheme exact for quadratic densities (e.g. another least-squares weight

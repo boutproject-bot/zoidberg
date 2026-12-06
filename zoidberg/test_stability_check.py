@@ -523,7 +523,7 @@ def test_invalid_stability_check(real_operator, bad):
 
 
 # ----------------------------------------------------------------------
-# More than dense_limit rows: ARPACK only (P-323). dense_limit=0 sends the
+# More than dense_limit rows: ARPACK only. dense_limit=0 sends the
 # test matrices down that path.
 
 
