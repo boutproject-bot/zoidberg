@@ -683,10 +683,10 @@ class UnstructuredPoloidalGrid:
         on_wall = np.zeros(len(pts), dtype=bool)
         on_wall[outer_nodes] = True
         on_wall[inner_nodes] = True
-        interior = np.flatnonzero(~on_wall)
-        if morton and len(interior):
-            interior = interior[_morton_order(pts[interior, 0], pts[interior, 1])]
-        perm = np.concatenate([inner_nodes, interior, outer_nodes])
+        inside = np.flatnonzero(~on_wall)
+        if morton and len(inside):
+            inside = inside[_morton_order(pts[inside, 0], pts[inside, 1])]
+        perm = np.concatenate([inner_nodes, inside, outer_nodes])
         inverse = np.empty_like(perm)
         inverse[perm] = np.arange(len(perm))
         n_in, n_out = len(inner_nodes), len(outer_nodes)
@@ -1494,16 +1494,16 @@ def _check_wall_placement(wall_placement):
         )
 
 
-def _wall_anchors(evolving, walls):
-    """Anchor of each wall node (positions ``walls[m, 2]``): the index into
-    ``evolving[n, 2]`` of the nearest evolving node; among the evolving
+def _wall_anchors(ev_pos, wall_pos):
+    """Anchor of each wall node (positions ``wall_pos[m, 2]``): the index into
+    ``ev_pos[n, 2]`` of the nearest evolving node; among the evolving
     nodes within ``d_min (1 + 1e-9)`` the lowest index (exact ties are
     common on regular meshes, and which one a KD-tree returns first is
     implementation-dependent). Plain distances in (R, Z): a periodic
     direction is ignored (it only affects locality, not the balance)."""
-    tree = KDTree(evolving)
-    d, _ = tree.query(walls)
-    near = tree.query_ball_point(walls, d * (1 + 1e-9))
+    tree = KDTree(ev_pos)
+    d, _ = tree.query(wall_pos)
+    near = tree.query_ball_point(wall_pos, d * (1 + 1e-9))
     return np.array([min(c) for c in near], dtype=int)
 
 
@@ -1671,33 +1671,36 @@ class UnstructuredGrid:
             self.interior = np.ones(n, dtype=bool)
             self.interior[inner] = False
             self.interior[outer] = False
-            n_int = int(self.interior.sum())
+            n_ev = int(self.interior.sum())
             self.node_x = np.empty(n, dtype=int)
-            if self.wall_placement == "spread" and 0 < n_int < n:
-                ev = np.flatnonzero(self.interior)
-                w = np.flatnonzero(~self.interior)
+            if self.wall_placement == "spread" and 0 < n_ev < n:
+                ev_nodes = np.flatnonzero(self.interior)
+                wall_nodes = np.flatnonzero(~self.interior)
                 planes = {id(p): p for p in self._planes}  # each plane once
                 # Positions used for the anchors (checked by build_grid_data)
                 self._anchor_dofs = {k: p.dof.copy() for k, p in planes.items()}
                 anchors = {
-                    k: _wall_anchors(p.dof[ev], p.dof[w]) for k, p in planes.items()
+                    k: _wall_anchors(p.dof[ev_nodes], p.dof[wall_nodes])
+                    for k, p in planes.items()
                 }
                 anchor = np.sort([anchors[id(p)] for p in self._planes], axis=0)[
                     (len(self._planes) - 1) // 2
                 ]
-                w = w[np.lexsort((w, self.wall_kind[w], anchor))]
-                n_w = len(w)
+                wall_nodes = wall_nodes[
+                    np.lexsort((wall_nodes, self.wall_kind[wall_nodes], anchor))
+                ]
+                n_w = len(wall_nodes)
                 slot = (2 * np.arange(n_w) + 1) * n // (2 * n_w)
                 free = np.ones(n, dtype=bool)
                 free[slot] = False
-                self.node_x[w] = self.MXG + slot
-                self.node_x[ev] = self.MXG + np.flatnonzero(free)
+                self.node_x[wall_nodes] = self.MXG + slot
+                self.node_x[ev_nodes] = self.MXG + np.flatnonzero(free)
                 self.walls_spread = True
             else:
                 self.node_x[inner] = self.MXG + np.arange(len(inner))
                 start = self.MXG + len(inner)
-                self.node_x[self.interior] = start + np.arange(n_int)
-                self.node_x[outer] = start + n_int + np.arange(len(outer))
+                self.node_x[self.interior] = start + np.arange(n_ev)
+                self.node_x[outer] = start + n_ev + np.arange(len(outer))
         self.n_interior = int(self.interior.sum())
         # For guard-cell padding: copy from the nearest occupied x index
         occupied = np.zeros(self.nx, dtype=bool)
@@ -2001,12 +2004,12 @@ def som_weights(
     nx, ny, _ = grid.shape
     node_x = grid.node_x
     by_x = np.argsort(node_x)
-    evolving = by_x[grid.interior[by_x]]
+    ev_nodes = by_x[grid.interior[by_x]]
     # By (wall kind, node index): the same numbers for every wall placement
-    walls = np.flatnonzero(~grid.interior)
-    walls = walls[np.argsort(grid.wall_kind[walls], kind="stable")]
-    n_ev, n_w = len(evolving), len(walls)
-    x_ev = node_x[evolving]
+    wall_nodes = np.flatnonzero(~grid.interior)
+    wall_nodes = wall_nodes[np.argsort(grid.wall_kind[wall_nodes], kind="stable")]
+    n_ev, n_w = len(ev_nodes), len(wall_nodes)
+    x_ev = node_x[ev_nodes]
 
     # Interior cells in loop order (evolving nodes by x, then y), then the
     # Dirichlet wall nodes (x boundary cells), inner then outer, each by
@@ -2014,7 +2017,9 @@ def som_weights(
     cell_number = np.full((nx, ny, 1), -1, dtype=int)
     cell_number[x_ev, :, 0] = np.arange(n_ev * ny).reshape(n_ev, ny)
     n_evolving = n_ev * ny
-    cell_number[node_x[walls], :, 0] = n_evolving + np.arange(n_w * ny).reshape(n_w, ny)
+    cell_number[node_x[wall_nodes], :, 0] = n_evolving + np.arange(n_w * ny).reshape(
+        n_w, ny
+    )
     next_cell = n_evolving + n_w * ny
 
     # Parallel-boundary virtual cells: for each evolving node and y the
@@ -2023,8 +2028,8 @@ def som_weights(
     bwd_bnd = np.full((nx, ny, 1), -1, dtype=int)
     has = np.stack(
         [
-            maps["backward_hit"][:, evolving].T != 0,
-            maps["forward_hit"][:, evolving].T != 0,
+            maps["backward_hit"][:, ev_nodes].T != 0,
+            maps["forward_hit"][:, ev_nodes].T != 0,
         ],
         axis=-1,
     )  # (n_ev, ny, 2)
@@ -2046,7 +2051,7 @@ def som_weights(
         hit = maps[f"{name}_hit"]
         # One leg per evolving node and y, in the order of the cells
         legs = np.arange(n_ev * ny).reshape(n_ev, ny)
-        inside = hit[:, evolving].T == 0
+        inside = hit[:, ev_nodes].T == 0
         interior_leg = np.full((nx, ny, 1), -1, dtype=int)
         boundary_leg = np.full((nx, ny, 1), -1, dtype=int)
         interior_leg[x_ev, :, 0] = np.where(inside, legs, -1)
@@ -2241,8 +2246,8 @@ def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=Non
     n, nfp = div.shape
     rows = np.repeat(np.arange(nfp), inds.shape[1])
     if block is not None:
-        ev, kept = block
-        div = div[ev][:, kept]
+        evolving, kept = block
+        div = div[evolving][:, kept]
     max_re = None
     if not div.shape[0]:
         warnings.warn("No evolving nodes; stability check skipped")
@@ -2251,7 +2256,7 @@ def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=Non
         w_grad = np.vstack([w_gauss, beta * w_stab])
         grad = csr_matrix((w_grad.ravel(), (rows, inds.ravel())), shape=(nfp, n))
         if block is not None:
-            grad = grad[kept][:, ev]
+            grad = grad[kept][:, evolving]
         max_re = _max_real_eigenvalue(div @ grad, plane=plane)
         if (
             not np.isfinite(max_re)  # not verified (warned)
@@ -2533,9 +2538,10 @@ def _plane_dagp(
         )
         # Evolving block: wall rows dropped, wall values fixed (their
         # columns only add a source), dropped face points removed
-        ev = np.ones(n, dtype=bool) if evolving is None else evolving
-        kept = _kept_face_points(ev, fi, fj, perp_walls)
-        block = None if ev.all() and kept.all() else (ev, kept)
+        if evolving is None:
+            evolving = np.ones(n, dtype=bool)
+        kept = _kept_face_points(evolving, fi, fj, perp_walls)
+        block = None if evolving.all() and kept.all() else (evolving, kept)
         w_grad, beta, max_re = _stabilise(
             div,
             block,
@@ -2762,7 +2768,7 @@ def dagp_unstructured(
     calling process (the per-plane warnings of worker processes are not
     seen there).
     """
-    interior = grid.interior
+    evolving = grid.interior
     # Planes are processed one at a time and their blocks released after use
     # (planes that share one UnstructuredPoloidalGrid, or have exactly the
     # same data, see _same_plane, are computed once and kept until their
@@ -2777,7 +2783,7 @@ def dagp_unstructured(
     plane_kwargs = dict(
         order=order,
         strict=strict,
-        evolving=interior,
+        evolving=evolving,
         perp_walls=perp_walls,
         **plane_options,
     )
@@ -2849,7 +2855,7 @@ def dagp_unstructured(
             else:
                 cache.pop(key, None)
 
-            keep = _kept_face_points(interior, b["fi"], b["fj"], perp_walls)
+            keep = _kept_face_points(evolving, b["fi"], b["fj"], perp_walls)
             cells = cell_number[grid.node_x, y, 0]
             nfp = int(np.sum(keep))
             rows = offset + np.arange(nfp)
@@ -2861,7 +2867,7 @@ def dagp_unstructured(
                 add_rows("value", b["v_inds"][keep], b["v_val"][keep], cells)
             add_rows("left", b["left_inds"][keep], b["left_w"][keep], cells)
             add_rows("right", b["right_inds"][keep], b["right_w"][keep], cells)
-            mi, mj = interior[fi], interior[fj]
+            mi, mj = evolving[fi], evolving[fj]
             dr.append(cells[fi][mi])
             dc.append(rows[mi])
             dv.append(1.0 / b["vol"][fi][mi])
@@ -3437,7 +3443,7 @@ def _k2_pair_task(task):
     of each tube's reconstruction over its own source cell; and statistics.
     """
     src, dst = task["src"], task["dst"]
-    interior = task["interior"]  # source nodes with an interior leg
+    has_leg = task["has_leg"]  # source nodes with an interior leg
     order = task["order"]
     t0 = time.time()
     o, k, mom, contains, pulled_area = _k2_pieces(src, task["td"], task["od"])
@@ -3460,26 +3466,24 @@ def _k2_pair_task(task):
         )
     # --- Reconstruction (interior-leg cells only)
     if order >= 1:
-        nb, P, used = _k2_reconstruction(
-            src, interior, order, max_cond=task["max_cond"]
-        )
+        nb, P, used = _k2_reconstruction(src, has_leg, order, max_cond=task["max_cond"])
         check = _k2_check_reconstruction(src, nb, P, used, seed=task["seed"])
         if check > 1e-8:
             raise AssertionError(f"K2 reconstruction not exact: error {check:.2e}")
     else:
         nb = np.repeat(np.arange(n_src)[:, None], 1, axis=1)
         P = np.zeros((n_src, 5, 1))
-        used = np.where(interior, 0, -1)
+        used = np.where(has_leg, 0, -1)
         check = 0.0
     # --- Pieces of interior-leg tubes; the part of a tube outside the
     # destination mesh (the cell moments minus the pieces) goes to the
     # destination cell that contains the landing point of the field line
-    sel = interior[o]
-    walls = task["walls"]
-    if walls is not None:
+    sel = has_leg[o]
+    is_wall = task["is_wall"]
+    if is_wall is not None:
         # Wall nodes take no part in the parallel coupling: their parts of
         # the tubes go to the landing cell, like the parts outside the mesh
-        sel &= ~walls[k]
+        sel &= ~is_wall[k]
     o, k, mom, contains = o[sel], k[sel], mom[sel], contains[sel]
     res = (
         cellmom
@@ -3495,15 +3499,15 @@ def _k2_pair_task(task):
         first = np.ones(len(best), dtype=bool)
         first[1:] = o[best][1:] != o[best][:-1]
         land[o[best][first]] = k[best][first]
-    missing = np.flatnonzero(interior & (land < 0))
+    missing = np.flatnonzero(has_leg & (land < 0))
     if len(missing):
         # The tube misses the destination mesh entirely: nearest node to
         # the landing point
         lp = task["landing"][missing]
-        cand = np.arange(n_dst) if walls is None else np.flatnonzero(~walls)
+        cand = np.arange(n_dst) if is_wall is None else np.flatnonzero(~is_wall)
         d = dst.minimum_image(dst.dof[None, cand, :] - lp[:, None, :])
         land[missing] = cand[np.argmin(np.sum(d**2, axis=-1), axis=1)]
-    rsrc = np.flatnonzero(interior)
+    rsrc = np.flatnonzero(has_leg)
     o = np.concatenate([o, rsrc])
     k = np.concatenate([k, land[rsrc]])
     mom = np.concatenate([mom, res[rsrc]])
@@ -3538,12 +3542,12 @@ def _k2_pair_task(task):
 
     stats = {
         "pieces": int(len(o) - len(rsrc)),
-        "max_deficit_src": float(def_src[interior].max()) if interior.any() else 0.0,
-        "n_deficit_src": int(np.sum(def_src[interior] > tol)),
+        "max_deficit_src": float(def_src[has_leg].max()) if has_leg.any() else 0.0,
+        "n_deficit_src": int(np.sum(def_src[has_leg] > tol)),
         "max_deficit_dst": float(def_dst.max()) if n_dst else 0.0,
         "n_deficit_dst": int(np.sum(def_dst > tol)),
         "order_counts": {
-            int(p): int(np.sum(used == p)) for p in np.unique(used[interior])
+            int(p): int(np.sum(used == p)) for p in np.unique(used[has_leg])
         },
         "reconstruction_error": check,
         "time": time.time() - t0,
@@ -3999,14 +4003,14 @@ def k2_divergence(
             "dst": grid.plane(p.jd),
             "td": pulled[it][0],
             "od": pulled[it][1],
-            "interior": p.has_leg,
+            "has_leg": p.has_leg,
             "order": order,
             "max_cond": max_cond,
             "seed": it,
             "landing": np.column_stack(
                 (maps[f"{p.name}_R"][p.j], maps[f"{p.name}_Z"][p.j])
             ),
-            "walls": None if map_walls else ~grid.interior,
+            "is_wall": None if map_walls else ~grid.interior,
         }
         for it, p in enumerate(pairs)
         if which[it] == it
@@ -4804,14 +4808,14 @@ def add_k2_to_file(
         near_wall_hits=near_wall_hits,
         field_tracer=field_tracer,
     )
-    ev = grid.interior
+    evolving = grid.interior
     for d in ("forward", "backward"):
         for c in ("R", "Z"):
             diff = grid.to3d(maps[f"{d}_{c}"]) - data[f"{d}_{c}"]
-            if np.max(np.abs(diff[grid.node_x[ev]])) > 1e-10 * h:
+            if np.max(np.abs(diff[grid.node_x[evolving]])) > 1e-10 * h:
                 raise ValueError(f"{d}_{c}: traced end points differ from the file")
-        legs = grid.per_plane(data[f"{d}_leg_interior_number"])[:, ev]
-        if not np.array_equal(legs >= 0, maps[f"{d}_hit"][:, ev] == 0):
+        legs = grid.per_plane(data[f"{d}_leg_interior_number"])[:, evolving]
+        if not np.array_equal(legs >= 0, maps[f"{d}_hit"][:, evolving] == 0):
             raise ValueError(f"{d}: leg classification differs from the file")
     k2_data, stats = k2_divergence(
         grid, field, maps, data, rtol=rtol, field_tracer=field_tracer, **k2_options
