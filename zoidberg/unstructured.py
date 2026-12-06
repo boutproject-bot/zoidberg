@@ -3588,14 +3588,20 @@ def _k2_check_reconstruction(pol, nb, P, used, seed=0):
     return worst
 
 
+class PairResult(NamedTuple):
+    """Local matrices of one plane pair (:func:`_k2_pair_task`), as triplets
+    ``(row node, column node, value)``; the columns are source nodes."""
+
+    deposit: tuple  # rows: destination nodes; flux deposited into their cells
+    own: tuple  # rows: source nodes; integral of each tube over its own cell
+    stats: dict
+
+
 def _k2_pair_task(task):
     """Pieces, reconstruction and local deposit/own-face matrices of one
     plane pair and direction (run in a worker process or inline).
 
-    Returns local triplets: ``T`` (destination node, source node, value),
-    the flux deposited into the destination cells from the source
-    densities, and ``Own`` (source node, source node, value), the integral
-    of each tube's reconstruction over its own source cell; and statistics.
+    Returns a :class:`PairResult`.
     """
     src, dst = task["src"], task["dst"]
     has_leg = task["has_leg"]  # source nodes with an interior leg
@@ -3707,7 +3713,7 @@ def _k2_pair_task(task):
         "reconstruction_error": check,
         "time": time.time() - t0,
     }
-    return T, Own, stats
+    return PairResult(deposit=T, own=Own, stats=stats)
 
 
 def _k2_vertices(pol, tri):
@@ -4221,7 +4227,7 @@ def k2_divergence(
         "reconstruction_error": 0.0,
     }
     for u in tasks:
-        st = results[u][2]
+        st = results[u].stats
         for key in ("pieces", "n_deficit_src", "n_deficit_dst"):
             stats[key] += st[key]
         for key in ("max_deficit_src", "max_deficit_dst", "reconstruction_error"):
@@ -4240,7 +4246,8 @@ def k2_divergence(
         for it, pair in enumerate(pairs):
             if pair.name != name:
                 continue
-            (Tr, Tc, Tv), (Orr, Oc, Ov), _ = results[which[it]]
+            dep_dst, dep_src, dep_val = results[which[it]].deposit
+            own_row, own_src, own_val = results[which[it]].own
             cells_j, cells_d = cells[pair.j], cells[pair.jd]
             legs_j = leg_int[pair.j]
             if np.any(legs_j[pair.has_leg] < 0):
@@ -4257,11 +4264,11 @@ def k2_divergence(
                 V = _k2_tube_volumes(grid, field, maps, pair, A)
             scale = V / (dlp * A)
             # D = sign * dV^-1 (Own - T) scale
-            rows_all += [cells_j[Orr], cells_d[Tr]]
-            cols_all += [legs_j[Oc], legs_j[Tc]]
+            rows_all += [cells_j[own_row], cells_d[dep_dst]]
+            cols_all += [legs_j[own_src], legs_j[dep_src]]
             vals_all += [
-                sign * Ov * scale[Oc] / dV_cell[cells_j[Orr]],
-                -sign * Tv * scale[Tc] / dV_cell[cells_d[Tr]],
+                sign * own_val * scale[own_src] / dV_cell[cells_j[own_row]],
+                -sign * dep_val * scale[dep_src] / dV_cell[cells_d[dep_dst]],
             ]
         # Boundary legs: the column of Div_minus / Div_plus
         for j in range(grid.ny):
