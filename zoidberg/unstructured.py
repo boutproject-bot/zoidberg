@@ -721,20 +721,47 @@ class UnstructuredPoloidalGrid:
     ):
         """Jittered lattice on ``[R0, R0+Lx] x [Z0, Z0+Lz)``.
 
-        R positions are cell centred, ``R0 + (i + 1/2) Lx/nR``, as for BOUT++
-        with ``symmetricglobalx``, or with ``r_on_walls`` evenly spaced from
-        ``R0`` to ``R0 + Lx`` so that nodes lie on both walls. Z positions are ``Z0 + k Lz/nZ``, matching
-        BOUT++ ``z = 2 pi k / nz``. Each lattice quadrilateral is split
-        along a randomly chosen diagonal, which gives irregular connectivity.
-        With ``jitter <= 0.25`` every quadrilateral stays convex, so the
-        triangulation stays valid. Nodes on non-periodic R walls are never
-        moved in R, so the walls stay straight.
+        Each lattice quadrilateral is split along a randomly chosen diagonal,
+        which gives irregular connectivity.
 
-        With ``relax=True`` (default), nodes are then moved to the centroids
-        of their dual cells (:meth:`centroidal_relax`). This is needed for a
-        second-order pointwise truncation error of the finite-volume
-        perpendicular operator on irregular meshes. The irregular connectivity
-        from the random diagonals remains.
+        Parameters
+        ----------
+        nR, nZ : int
+            Number of nodes in R and Z
+        Lx, Lz : float
+            Size of the domain in R and Z
+        R0, Z0 : float
+            Lower corner. R positions are cell centred,
+            ``R0 + (i + 1/2) Lx/nR``, as for BOUT++ with ``symmetricglobalx``;
+            Z positions are ``Z0 + k Lz/nZ``, matching BOUT++
+            ``z = 2 pi k / nz``
+        jitter : float
+            Random displacement of the nodes, as a fraction of the lattice
+            spacing. With ``jitter <= 0.25`` every quadrilateral stays convex,
+            so the triangulation stays valid (larger values are refused)
+        jitter_dirs : str
+            Directions of the jitter: ``"r"``, ``"z"`` or ``"rz"``. Nodes on
+            non-periodic R walls are never moved in R, so the walls stay
+            straight
+        periodic_R, periodic_Z : bool
+            Periodic directions
+        seed : int
+            Seed of the random numbers
+        morton : bool
+            Sort the nodes in Morton order
+        relax : bool
+            Move the nodes to the centroids of their dual cells afterwards
+            (:meth:`centroidal_relax`). This is needed for a second-order
+            pointwise truncation error of the finite-volume perpendicular
+            operator on irregular meshes. The irregular connectivity from the
+            random diagonals remains
+        r_on_walls : bool
+            R positions evenly spaced from ``R0`` to ``R0 + Lx``, so that
+            nodes lie on both walls
+
+        Returns
+        -------
+        UnstructuredPoloidalGrid
         """
         if jitter > 0.25:
             raise ValueError("jitter must be <= 0.25 to keep a valid triangulation")
@@ -1510,20 +1537,55 @@ def _wall_anchors(ev_pos, wall_pos):
 class UnstructuredGrid:
     """A stack of poloidal planes along y.
 
-    ``poloidal`` is either one :class:`UnstructuredPoloidalGrid` (used for
-    every plane) or a list of ``ny`` grids with the same ``n_nodes`` (and,
-    with ``dirichlet_walls``, the same wall nodes); their triangulations may
-    differ (e.g. from :func:`gmsh_planes`). The planes ``ycoords`` must be
-    uniformly spaced over the period ``Ly``. All nodes, Dirichlet wall nodes
-    included, lie inside the x range (``MXG = 1``; see the module
-    docstring). ``wall_layout`` must be 1, the only layout.
-    ``wall_placement="spread"`` (the default) spreads the Dirichlet wall
-    nodes evenly over the x range (see :meth:`_layout`), so that every
-    x-processor gets the same share of them; ``wall_placement="ends"`` puts
-    the inner-wall nodes at the low and the outer-wall nodes at the high end
-    of the x range, with the evolving nodes contiguous in between. Only the
-    x positions differ (a restart file of one placement does not fit a grid
-    of the other).
+    All nodes, Dirichlet wall nodes included, lie inside the x range
+    (``MXG = 1``; see the module docstring).
+
+    Parameters
+    ----------
+    poloidal : UnstructuredPoloidalGrid or list of UnstructuredPoloidalGrid
+        One plane, used for every y, or ``ny`` planes with the same
+        ``n_nodes`` (and, with ``dirichlet_walls``, the same wall nodes);
+        their triangulations may differ (e.g. from :func:`gmsh_planes`)
+    ycoords : array_like, shape (ny,)
+        y of the planes, uniformly spaced over the period ``Ly``
+    Ly : float
+        Period (length) of the domain in y
+    yperiodic : bool
+        The last plane maps onto the first
+    walls_y : bool
+        All field lines from the last plane (forward) and from the first
+        (backward) hit the outer wall
+    MXG, MYG : int
+        Guard cells in x and y; must be 1
+    multiple_of : int
+        Warn if the number of nodes is not a multiple of this (``NXPE`` must
+        divide the number of nodes)
+    dirichlet_walls : bool
+        The wall nodes of the planes are Dirichlet nodes (not evolved)
+    wall_layout : int
+        Must be 1, the only layout
+    wall_placement : str
+        ``"spread"`` (default) spreads the Dirichlet wall nodes evenly over
+        the x range (see :meth:`_layout`), so that every x-processor gets
+        the same share of them; ``"ends"`` puts the inner-wall nodes at the
+        low and the outer-wall nodes at the high end of the x range, with
+        the evolving nodes contiguous in between. Only the x positions
+        differ (a restart file of one placement does not fit a grid of the
+        other)
+
+    Attributes
+    ----------
+    n_nodes : int
+        Nodes per plane
+    node_x : ndarray of int, shape (n_nodes,)
+        x index of every node
+    evolving : ndarray of bool, shape (n_nodes,)
+        False for the Dirichlet wall nodes; ``n_interior`` is the number of
+        evolving nodes
+    wall_kind : ndarray of int, shape (n_nodes,)
+        0 evolving node, 1 inner wall, 2 outer wall
+    walls_spread : bool
+        The wall nodes were spread along x
     """
 
     poloidal: object
@@ -1860,11 +1922,6 @@ def trace_maps(
 ):
     """Trace field lines from every node to the neighbouring planes.
 
-    Returns a dict with per-plane arrays of shape ``(ny, n_nodes)``:
-    ``forward_R``, ``forward_Z``, ``forward_hit`` (0 inside, -1 inner wall,
-    +1 outer wall), ``forward_half_R``/``forward_half_Z`` (positions half
-    way to the next plane), and the same for ``backward``.
-
     End points outside the target plane's mesh are wall hits. On planes with
     marked ``walls`` the hit is on the wall with the nearest wall node,
     otherwise on the outer wall if R is above the mesh centre (the mean R
@@ -1873,33 +1930,53 @@ def trace_maps(
     side is the sentinel ``xt_prime`` (-1 inner, ``nx`` outer); BOUT++'s
     ``YBoundary`` has the outer hits by default (``mesh:outer_x``) and the
     inner hits only with ``mesh:inner_x = true``
-    (see the module docstring, "Geometry and maps"). End points
-    within about ``domain_tol`` node spacings outside the mesh count as
-    inside (their stencils extrapolate slightly), so that round-off at the
-    mesh edge does not create wall hits. With ``near_wall_hits`` (planes with
-    marked walls only), end points in a triangle with a wall node (between
-    the last plasma nodes and the wall) are wall hits too, as end points
-    beyond the last cell centre on structured grids, so that the sheath at
-    the parallel boundary takes them instead of an extrapolation next to the
-    wall.
+    (see the module docstring, "Geometry and maps").
 
-    ``processes > 1`` traces in that many worker processes: with the
-    default tracer one task per chunk of points that the tracer integrates
-    together (see :func:`_trace_spans`; the integrator calls are the same as
-    on one process), with a ``field_tracer`` one task per plane and
-    direction (the same call as on one process). The results are identical
-    to those on one process.
+    Parameters
+    ----------
+    grid : UnstructuredGrid
+    field : MagneticField
+        The magnetic field (traced with ``fieldtracer.FieldTracer`` unless
+        ``field_tracer`` is given)
+    rtol : float
+        Relative tolerance of the field-line integration
+    field_tracer : object, optional
+        The field-line tracer: any object with the method
+        ``follow_field_lines(x, z, ycoords, rtol=rtol)`` (e.g. an exact
+        analytic tracer for tests): ``x``, ``z`` are 1D arrays of the start
+        points in the plane at ``ycoords[0]``, ``ycoords`` a list of 3
+        values of y, and it returns an array-like of shape
+        ``(len(ycoords), len(x), 2)`` with the (x, z) positions in the
+        planes at ``ycoords`` (the first entry the start points), as
+        :meth:`FieldTracer.follow_field_lines`. With ``processes > 1`` the
+        workers are forked and inherit the tracer (it is not pickled), so
+        it needs no special support for that
+    domain_tol : float
+        End points within about ``domain_tol`` node spacings outside the
+        mesh count as inside (their stencils extrapolate slightly), so that
+        round-off at the mesh edge does not create wall hits
+    near_wall_hits : bool
+        On planes with marked walls, end points in a triangle with a wall
+        node (between the last plasma nodes and the wall) are wall hits
+        too, as end points beyond the last cell centre on structured grids,
+        so that the sheath at the parallel boundary takes them instead of
+        an extrapolation next to the wall
+    processes : int
+        Worker processes of the tracing: with the default tracer one task
+        per chunk of points that the tracer integrates together (see
+        :func:`_trace_spans`; the integrator calls are the same as on one
+        process), with a ``field_tracer`` one task per plane and direction
+        (the same call as on one process). The results are identical to
+        those on one process
 
-    ``field_tracer``: the field-line tracer; ``None`` (default) uses
-    ``fieldtracer.FieldTracer(field)``. Any object with the method
-    ``follow_field_lines(x, z, ycoords, rtol=rtol)`` can be passed (e.g. an
-    exact analytic tracer for tests): ``x``, ``z`` are 1D arrays of the start
-    points in the plane at ``ycoords[0]``, ``ycoords`` a list of 3 values of
-    y, and it returns an array-like of shape ``(len(ycoords), len(x), 2)``
-    with the (x, z) positions in the planes at ``ycoords`` (the first entry
-    the start points), as :meth:`FieldTracer.follow_field_lines`. With
-    ``processes > 1`` the workers are forked and inherit the tracer (it is
-    not pickled), so it needs no special support for that.
+    Returns
+    -------
+    dict
+        Per-plane arrays of shape ``(ny, n_nodes)``: ``forward_R``,
+        ``forward_Z`` (end points in the next plane), ``forward_hit`` (0
+        inside, -1 inner wall, +1 outer wall),
+        ``forward_half_R``/``forward_half_Z`` (positions half way to the
+        next plane), and the same for ``backward``
     """
     tracer = fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
     ny, n = grid.ny, grid.n_nodes
@@ -2007,9 +2084,38 @@ def som_weights(
     (X-boundary cells; by wall kind and node index, loop order y, wherever
     they are in x),
     then for each evolving cell the backward and forward parallel boundary
-    virtual cells. Legs are single-sample. With ``map_walls=False`` the
-    interpolation stencils use only evolving nodes, so the values at
-    Dirichlet wall nodes do not enter the parallel slices.
+    virtual cells. Legs are single-sample.
+
+    Parameters
+    ----------
+    grid : UnstructuredGrid
+    maps : dict
+        The result of :func:`trace_maps`
+    order : int
+        Polynomial order of the interpolation at the end points
+    strict : bool
+        ``ValueError`` instead of a stencil of lower order
+    snap_tol : float
+        An end point this close to a node (in node spacings) gets the
+        injection from that node
+    extra : int
+        The fits use ``num_coefs(order) + extra`` nodes
+    weight_power : float
+        Distance weighting of the fits (see
+        :meth:`UnstructuredPoloidalGrid.lsq_weights`)
+    map_walls : bool
+        False: the interpolation stencils use only evolving nodes, so the
+        values at Dirichlet wall nodes do not enter the parallel slices
+
+    Returns
+    -------
+    variables : dict
+        ``total_cells``, ``cell_number``, ``forward_cell_number``,
+        ``backward_cell_number`` and for each direction the leg numbers
+        and the parallel map (CSR, rows = legs, columns = cells)
+    stats : dict
+        ``n_evolving`` (number of evolving cells), ``fallback`` (stencils of
+        lower order) and ``snapped`` (injections)
     """
     nx, ny, _ = grid.shape
     node_x = grid.node_x
@@ -2744,21 +2850,6 @@ def dagp_unstructured(
     Only evolving nodes get a divergence row. Face points between two
     Dirichlet wall nodes are dropped; faces between a wall node and an
     evolving node use the wall value, which BOUT++ holds at the wall node.
-    With ``perp_walls=False`` those faces are dropped too, so that no flux
-    crosses them: the fluxes through the remaining faces (between two
-    evolving nodes) sum to zero over the evolving cells. The walls are
-    **not** fully insulating, however: the least-squares stencils of the
-    remaining faces (``gradp``, ``value``, and the upwind ``left``/``right``)
-    are still fitted over all nearby nodes, wall nodes included, so the
-    Dirichlet wall values still enter the fluxes between evolving cells
-    next to a wall (e.g. a uniform field with another wall value is not a
-    steady state: the wall values redistribute the quantity between those
-    cells, without changing its total). This is a known limitation; fitting
-    those faces over evolving nodes only would remove it.
-
-    ``processes > 1`` computes the planes in that many worker processes (at
-    most ``processes`` planes ahead of the assembly, so that memory stays
-    bounded); the result is the same as with one process.
 
     Planes with exactly the same data (the same object, or bitwise equal
     nodes, triangles, walls etc., see :func:`_same_plane`; e.g. the planes
@@ -2767,16 +2858,52 @@ def dagp_unstructured(
     nothing else. The matrices are the same as without this. The planes
     must be valid (caches dropped after a change in place, see
     :func:`_same_plane`).
-    ``stats["planes_computed"]`` is the number of planes computed;
-    ``stats["fallback"]`` and ``stats["not_verified"]`` count those only.
 
-    Returns ``(matrices, stats)``. ``stats["max_re"]`` and ``stats["beta"]``
-    are the largest final values over the planes. ``stats["not_verified"]``
-    is the number of planes whose final stability check did not converge
-    (0 normally); if it is not 0, ``stats["max_re"]`` is NaN (not "stable")
-    and one warning "stability not verified on N planes" is given in the
-    calling process (the per-plane warnings of worker processes are not
-    seen there).
+    Parameters
+    ----------
+    grid : UnstructuredGrid
+    cell_number : ndarray of int, shape (nx, ny, 1)
+        Stored cell number of every node (from :func:`som_weights`)
+    total_cells : int
+        Size of the cell space
+    order : int
+        Order of the least-squares fits of the face gradients
+    strict : bool
+        ``ValueError`` instead of a stencil of lower order
+    processes : int
+        Compute the planes in that many worker processes (at most
+        ``processes`` planes ahead of the assembly, so that memory stays
+        bounded); the result is the same as with one process
+    perp_walls : bool
+        False: the faces between a wall node and an evolving node are
+        dropped too, so that no flux crosses them: the fluxes through the
+        remaining faces (between two evolving nodes) sum to zero over the
+        evolving cells. The walls are **not** fully insulating, however:
+        the least-squares stencils of the remaining faces (``gradp``,
+        ``value``, and the upwind ``left``/``right``) are still fitted over
+        all nearby nodes, wall nodes included, so the Dirichlet wall values
+        still enter the fluxes between evolving cells next to a wall (e.g.
+        a uniform field with another wall value is not a steady state: the
+        wall values redistribute the quantity between those cells, without
+        changing its total). This is a known limitation; fitting those
+        faces over evolving nodes only would remove it
+    **plane_options
+        Further options of :func:`_plane_dagp` (``extra``, ``value_order``,
+        ``cylindrical``, ``stabilisation``, ...)
+
+    Returns
+    -------
+    matrices : dict
+        The ``dagp_us_*`` grid variables
+    stats : dict
+        ``max_re`` and ``beta``: the largest final values over the planes.
+        ``planes_computed``: the number of planes computed; ``fallback``
+        and ``not_verified`` count those only. ``not_verified`` is the
+        number of planes whose final stability check did not converge (0
+        normally); if it is not 0, ``max_re`` is NaN (not "stable") and one
+        warning "stability not verified on N planes" is given in the
+        calling process (the per-plane warnings of worker processes are
+        not seen there)
     """
     evolving = grid.evolving
     # Planes are processed one at a time and their blocks released after use
@@ -2952,6 +3079,18 @@ def slab_metric(grid, field, maps):
     Cartesian fields (Slab type): ``g_22 = (|B|/B_y)^2``. Cylindrical fields
     (``Rfunc`` gives the major radius, y is the toroidal angle):
     ``g_22 = (R |B|/B_y)^2``, as in :func:`zoidberg.zoidberg.get_metric`.
+
+    Parameters
+    ----------
+    grid : UnstructuredGrid
+    field : MagneticField
+    maps : dict
+        The result of :func:`trace_maps`
+
+    Returns
+    -------
+    dict
+        The metric variables of the grid file, each of shape ``(nx, ny, 1)``
     """
     ny, n = grid.ny, grid.n_nodes
     shape = grid.shape
@@ -3897,11 +4036,6 @@ def k2_divergence(
     stored cell numbers, columns in stored forward/backward **leg**
     numbers) and the scalars ``k2_order`` and ``k2_version``.
 
-    ``data`` must hold the variables of :func:`som_weights` (cell and leg
-    numbering, ``forward_rows/columns/weights``), the metric (``dy``,
-    ``g_22``) and ``dagp_us_volume``; ``maps`` is the output of
-    :func:`trace_maps`.
-
     Convention (drop-in replacement of BOUT++'s ``Div_minus``/``Div_plus``
     of ``PetscOperators::getParallel``). With ``dV = dy*dagp_us_volume``,
     ``dl = dy*sqrt(g_22)``, the leg spacing ``dl+ = Interp_plus(dl)`` (as in
@@ -3931,44 +4065,7 @@ def k2_divergence(
     that partly leaves the destination mesh deposits the outside part into
     the destination cell containing its landing point (conservative).
     Dirichlet wall nodes (no legs) carry no tube; deposits into them stay
-    in their rows, as with the support operators. With ``map_walls=False``
-    (as for :func:`som_weights`) the parts of the tubes over wall-node
-    cells go to the landing cell instead, so that the flux stays in the
-    evolving cells.
-
-    ``order``: 2 = quadratic flux reconstruction (default), 1 = linear
-    reconstruction, 0 = constant. ``refine``: the destination dual
-    triangles are split into ``4**refine`` triangles before their vertices
-    are traced back (piecewise-linear image of the curved cells);
-    ``"auto"`` uses 0 if the
-    maps are nearly affine (the traced midpoints of the triangle edges lie
-    within ``refine_tol`` node spacings of the midpoints of the traced
-    vertices, so that the straight-edged image misplaces at most about that
-    fraction of a cell; exactly affine maps give round-off) and 1 otherwise. ``tube_volume``:
-    ``"dV"`` (``V_tube = dV`` of the source cell, exact for area-preserving
-    maps), ``"B"`` (``A B_n integral(ds/|B|)`` along the leg, Simpson rule
-    with the traced half point, for fields whose ``B_y`` changes along the
-    field lines) or ``"auto"`` (``"dV"`` if ``b = B_y/R`` (cylindrical
-    fields; ``B_y`` in slabs), the quantity in ``integral(ds/|B|)``, is
-    constant along every leg to 1e-10, else ``"B"``; the legs with a wall
-    hit are tested too. The legs are compared in groups (plane, direction,
-    half-step or end point), and a group with a NaN of ``b`` shows no
-    change whatever its other legs do: if ``b`` is NaN somewhere and no
-    group without NaN shows a change, ``ValueError``: choose ``"dV"`` or
-    ``"B"``).
-    ``pullback(R, Z, j, sign)``: optional exact map of points of plane
-    ``j + sign`` to plane ``j`` (tests), instead of tracing with ``rtol``.
-    ``field_tracer``: the tracer used without ``pullback`` (``None``:
-    ``fieldtracer.FieldTracer(field)``; the interface as for
-    :func:`trace_maps`, here with ``ycoords = [y0, y1]``).
-    ``processes``: worker processes, one plane pair at a time. Identical plane pairs (same meshes, legs and
-    pulled-back vertices to 1e-12 node spacings) are computed once.
-    ``trace_processes``: worker processes of the field-line tracing
-    (``None``, the default: ``processes``), which need little memory: with
-    the default tracer one task per chunk of points that the tracer
-    integrates together, with a ``field_tracer`` one task per plane and
-    direction (as :func:`trace_maps`). The result does not depend on
-    ``processes`` and ``trace_processes``.
+    in their rows, as with the support operators.
 
     Always-on self-checks (``AssertionError``): the pieces do not overlap
     (area sums at most the source and destination cell areas, 1e-12
@@ -3977,7 +4074,78 @@ def k2_divergence(
     interior-leg column of ``dV D`` sums to zero (1e-12 relative); boundary
     columns as above.
 
-    Returns ``(variables, stats)``.
+    Parameters
+    ----------
+    grid : UnstructuredGrid
+    field : MagneticField
+    maps : dict
+        The result of :func:`trace_maps`
+    data : dict
+        The variables of :func:`som_weights` (cell and leg numbering,
+        ``forward_rows/columns/weights``), the metric (``dy``, ``g_22``)
+        and ``dagp_us_volume``
+    order : int
+        2 = quadratic flux reconstruction (default), 1 = linear
+        reconstruction, 0 = constant
+    refine : int or "auto"
+        The destination dual triangles are split into ``4**refine``
+        triangles before their vertices are traced back (piecewise-linear
+        image of the curved cells). ``"auto"`` uses 0 if the maps are
+        nearly affine (the traced midpoints of the triangle edges lie
+        within ``refine_tol`` node spacings of the midpoints of the traced
+        vertices, so that the straight-edged image misplaces at most about
+        that fraction of a cell; exactly affine maps give round-off) and 1
+        otherwise
+    tube_volume : str
+        ``"dV"`` (``V_tube = dV`` of the source cell, exact for
+        area-preserving maps), ``"B"`` (``A B_n integral(ds/|B|)`` along
+        the leg, Simpson rule with the traced half point, for fields whose
+        ``B_y`` changes along the field lines) or ``"auto"``: ``"dV"`` if
+        ``b = B_y/R`` (cylindrical fields; ``B_y`` in slabs), the quantity
+        in ``integral(ds/|B|)``, is constant along every leg to 1e-10, else
+        ``"B"``; the legs with a wall hit are tested too. The legs are
+        compared in groups (plane, direction, half-step or end point), and
+        a group with a NaN of ``b`` shows no change whatever its other legs
+        do: if ``b`` is NaN somewhere and no group without NaN shows a
+        change, ``ValueError``: choose ``"dV"`` or ``"B"``
+    rtol : float
+        Relative tolerance of the field-line integration
+    max_cond : float
+        Largest condition number of a reconstruction stencil (see
+        :func:`_k2_reconstruction`)
+    refine_tol : float
+        Tolerance of ``refine="auto"``, in node spacings
+    processes : int
+        Worker processes, one plane pair at a time. Identical plane pairs
+        (same meshes, legs and pulled-back vertices to 1e-12 node spacings)
+        are computed once
+    pullback : callable, optional
+        ``pullback(R, Z, j, sign)``: exact map of points of plane
+        ``j + sign`` to plane ``j`` (tests), instead of tracing with
+        ``rtol``
+    map_walls : bool
+        False (as for :func:`som_weights`): the parts of the tubes over
+        wall-node cells go to the landing cell instead, so that the flux
+        stays in the evolving cells
+    field_tracer : object, optional
+        The tracer used without ``pullback`` (``None``:
+        ``fieldtracer.FieldTracer(field)``; the interface as for
+        :func:`trace_maps`, here with ``ycoords = [y0, y1]``)
+    trace_processes : int, optional
+        Worker processes of the field-line tracing (``None``, the default:
+        ``processes``), which need little memory: with the default tracer
+        one task per chunk of points that the tracer integrates together,
+        with a ``field_tracer`` one task per plane and direction (as
+        :func:`trace_maps`). The result does not depend on ``processes``
+        and ``trace_processes``
+
+    Returns
+    -------
+    variables : dict
+        The ``k2_*`` grid variables
+    stats : dict
+        Statistics (refinement level, tube-volume mode, number of pieces,
+        self-check results, times)
     """
     t_start = time.time()
     if order not in (0, 1, 2):
@@ -4184,30 +4352,8 @@ def build_grid_data(
     trace_processes=None,
     _stacklevel=2,
 ):
-    """Compute every variable of the grid-file contract. Returns
-    ``(data, stats)``.
+    """Compute every variable of the grid-file contract.
 
-    ``map_order`` is the polynomial order of the parallel-map interpolation.
-    Cubic exactness (order 3) is the minimum for second-order parallel second
-    derivatives; on irregular meshes its O(h^4) error is still
-    pre-asymptotic at typical resolutions, so order 4 is the default.
-    ``dagp_order`` is the order of the face gradient/value fits of the
-    perpendicular operator (order 4 with the larger stencils of
-    :func:`_plane_dagp` gives robust second order and no growing modes on
-    the test grids). ``domain_tol``: see :func:`trace_maps`. ``map_extra``
-    and ``map_weight_power`` set the stencil size (``num_coefs(map_order) +
-    map_extra`` nodes) and the distance weighting of the parallel-map fits
-    (see :meth:`UnstructuredPoloidalGrid.lsq_weights`); ``map_walls=False``
-    keeps the Dirichlet wall nodes out of the parallel-map stencils (see
-    :func:`som_weights`) and out of the K2 deposits (see
-    :func:`k2_divergence`); ``near_wall_hits``: see :func:`trace_maps`.
-    Without ``near_wall_hits`` the stencils of end points next to a wall
-    extrapolate one-sidedly, so use ``map_walls=False`` only together with
-    ``near_wall_hits=True``. ``perp_walls=False`` drops the faces between
-    wall nodes and evolving nodes from the perpendicular operator, so that
-    no perpendicular flux leaves the evolving cells; the wall values still
-    enter the fluxes between evolving cells next to a wall, through the
-    stencils of the remaining faces (see :func:`dagp_unstructured`).
     Which wall options to use: walls that field lines cross between planes
     (divertor plates, limiters): ``map_walls=False`` with
     ``near_wall_hits=True`` (as the Hermes-3 TCV-X21 example); walls that
@@ -4216,41 +4362,99 @@ def build_grid_data(
     artificial wall hits (parallel boundaries) and costs about 3x. With
     ``map_walls=True`` K2 deposits only about half of the side-wall
     parallel flux into the wall nodes.
-    ``dagp_extra`` is the number of extra nodes of
-    the face-gradient fits (16 by default, needed
-    on coarse anisotropic meshes; 4 is enough on near-isotropic gmsh meshes)
-    and ``value_order`` the order of the separate fit for the face values of
-    the coefficient a (2 by default: second order with about a third of the
-    nonzeros of the gradient fit; ``None`` reuses the gradient fit).
-    ``processes`` is the number of worker processes for the field-line
-    tracing of the maps (see :func:`trace_maps`) and the perpendicular
-    operator of the planes (see :func:`dagp_unstructured`; each worker holds
-    one plane, about 0.3 GB for a 7000-node gmsh plane).
-    ``trace_processes`` is the number of worker processes of the field-line
-    tracing alone (the maps and K2; ``None``, the default: ``processes``).
-    The tracing needs little memory per worker and, with the default
-    tracer, uses any number of workers (see :func:`trace_maps`), so
-    ``trace_processes`` can be the number of cores while ``processes``
-    (planes of the perpendicular operator and K2 plane pairs in memory at a
-    time) stays small. The grid data do not depend on either number.
-    ``k2=True`` also computes the flux-reconstructed conservative
-    parallel half-divergences ``k2_*`` (see :func:`k2_divergence`) with
-    reconstruction order ``k2_order`` (2 = quadratic, 1 = linear),
-    ``k2_refine`` and ``k2_tube_volume``; ``k2=False`` skips them (faster, for tests that
-    do not need them). The default ``"auto"`` computes them only if every
-    plane has its unknowns at the dual-cell centroids
-    (:meth:`UnstructuredPoloidalGrid.use_centroid_dofs`): next to walls
-    K2 is second order only with centroid unknowns, and Hermes-3 uses K2 by
-    default when the grid file has the matrices.
+
     The stability check of the perpendicular operator (see
     :func:`_plane_dagp`) takes the largest real part from the dense
     eigenvalues for planes with up to 4096 evolving nodes (exact) and from
     ARPACK above.
-    ``field_tracer``: the field-line tracer of the maps and of K2 (``None``,
-    the default: ``fieldtracer.FieldTracer(field)``; e.g. an exact
-    analytic tracer for tests); the interface is described in
-    :func:`trace_maps`. ``field`` is still needed for the metric and the
-    magnetic field.
+
+    Parameters
+    ----------
+    grid : UnstructuredGrid
+    field : MagneticField
+        The magnetic field (also needed, with a ``field_tracer``, for the
+        metric)
+    map_order : int
+        Polynomial order of the parallel-map interpolation. Cubic exactness
+        (order 3) is the minimum for second-order parallel second
+        derivatives; on irregular meshes its O(h^4) error is still
+        pre-asymptotic at typical resolutions, so order 4 is the default
+    dagp_order : int
+        Order of the face gradient/value fits of the perpendicular operator
+        (order 4 with the larger stencils of :func:`_plane_dagp` gives
+        robust second order and no growing modes on the test grids)
+    strict : bool
+        ``ValueError`` instead of a least-squares stencil of lower order
+    rtol : float
+        Relative tolerance of the field-line integration
+    domain_tol : float
+        See :func:`trace_maps`
+    map_extra, map_weight_power : int, float
+        Stencil size (``num_coefs(map_order) + map_extra`` nodes) and
+        distance weighting of the parallel-map fits (see
+        :meth:`UnstructuredPoloidalGrid.lsq_weights`)
+    map_walls : bool
+        False keeps the Dirichlet wall nodes out of the parallel-map
+        stencils (see :func:`som_weights`) and out of the K2 deposits (see
+        :func:`k2_divergence`). Without ``near_wall_hits`` the stencils of
+        end points next to a wall extrapolate one-sidedly, so use
+        ``map_walls=False`` only together with ``near_wall_hits=True``
+    near_wall_hits : bool
+        See :func:`trace_maps`
+    perp_walls : bool
+        False drops the faces between wall nodes and evolving nodes from
+        the perpendicular operator, so that no perpendicular flux leaves
+        the evolving cells; the wall values still enter the fluxes between
+        evolving cells next to a wall, through the stencils of the
+        remaining faces (see :func:`dagp_unstructured`)
+    dagp_extra : int
+        Number of extra nodes of the face-gradient fits (16 by default,
+        needed on coarse anisotropic meshes; 4 is enough on near-isotropic
+        gmsh meshes)
+    value_order : int or None
+        Order of the separate fit for the face values of the coefficient a
+        (2 by default: second order with about a third of the nonzeros of
+        the gradient fit; ``None`` reuses the gradient fit)
+    processes : int
+        Number of worker processes for the field-line tracing of the maps
+        (see :func:`trace_maps`) and the perpendicular operator of the
+        planes (see :func:`dagp_unstructured`; each worker holds one plane,
+        about 0.3 GB for a 7000-node gmsh plane)
+    k2 : bool or "auto"
+        True also computes the flux-reconstructed conservative parallel
+        half-divergences ``k2_*`` (see :func:`k2_divergence`); False skips
+        them (faster, for tests that do not need them). The default
+        ``"auto"`` computes them only if every plane has its unknowns at
+        the dual-cell centroids
+        (:meth:`UnstructuredPoloidalGrid.use_centroid_dofs`): next to walls
+        K2 is second order only with centroid unknowns, and Hermes-3 uses
+        K2 by default when the grid file has the matrices
+    k2_order, k2_refine, k2_tube_volume
+        ``order`` (2 = quadratic, 1 = linear), ``refine`` and
+        ``tube_volume`` of :func:`k2_divergence`
+    field_tracer : object, optional
+        The field-line tracer of the maps and of K2 (``None``, the default:
+        ``fieldtracer.FieldTracer(field)``; e.g. an exact analytic tracer
+        for tests); the interface is described in :func:`trace_maps`
+    trace_processes : int, optional
+        Number of worker processes of the field-line tracing alone (the
+        maps and K2; ``None``, the default: ``processes``). The tracing
+        needs little memory per worker and, with the default tracer, uses
+        any number of workers (see :func:`trace_maps`), so
+        ``trace_processes`` can be the number of cores while ``processes``
+        (planes of the perpendicular operator and K2 plane pairs in memory
+        at a time) stays small. The grid data do not depend on either
+        number
+
+    Returns
+    -------
+    data : dict
+        The grid variables
+    stats : dict
+        ``n_nodes``, ``ny``, the statistics ``som``, ``dagp`` and ``k2`` of
+        :func:`som_weights`, :func:`dagp_unstructured` and
+        :func:`k2_divergence` (``None`` without K2), and the numbers of
+        wall hits ``forward_hits`` and ``backward_hits``
     """
     grid._check_placement()
     _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, _stacklevel + 1)
@@ -4358,7 +4562,15 @@ def build_grid_data(
 
 
 def write_unstructured(filename, grid, data):
-    """Write ``data`` (from :func:`build_grid_data`) to a BOUT++ grid file."""
+    """Write the grid variables to a BOUT++ grid file.
+
+    Parameters
+    ----------
+    filename : str
+    grid : UnstructuredGrid
+    data : dict
+        The variables, from :func:`build_grid_data`
+    """
     from .zoidberg import MapWriter
 
     with MapWriter(filename, quiet=True) as mw:
@@ -4387,13 +4599,35 @@ def make_unstructured_grid(
 ):
     """Convenience wrapper: build the 3D grid, compute and write all data.
 
-    ``poloidal`` is one :class:`UnstructuredPoloidalGrid` for every plane or
-    a list of ``ny`` of them (e.g. from :func:`gmsh_planes`). ``wall_layout``:
-    must be 1; ``wall_placement``: see :class:`UnstructuredGrid`. Further keyword
-    arguments (``map_extra``, ``dagp_extra``, ``value_order``,
-    ``field_tracer``, ...) are passed to :func:`build_grid_data`;
-    ``field_tracer`` replaces zoidberg's field-line tracer (see
-    :func:`trace_maps`), e.g. ``field_tracer=MyExactTracer()``.
+    Parameters
+    ----------
+    filename : str or None
+        Grid file to write (``None``: no file)
+    poloidal : UnstructuredPoloidalGrid or list of UnstructuredPoloidalGrid
+        One plane for every y or a list of ``ny`` planes (e.g. from
+        :func:`gmsh_planes`)
+    field : MagneticField
+    ny : int
+        Number of planes, uniformly spaced in y from 0
+    Ly : float
+        Length of the domain in y
+    yperiodic, walls_y, multiple_of, dirichlet_walls, wall_layout, wall_placement
+        See :class:`UnstructuredGrid` (``wall_layout`` must be 1)
+    map_order, dagp_order, strict, domain_tol
+        See :func:`build_grid_data`
+    **grid_options
+        Further options of :func:`build_grid_data` (``map_extra``,
+        ``dagp_extra``, ``value_order``, ``field_tracer``, ...);
+        ``field_tracer`` replaces zoidberg's field-line tracer (see
+        :func:`trace_maps`), e.g. ``field_tracer=MyExactTracer()``
+
+    Returns
+    -------
+    grid : UnstructuredGrid
+    data : dict
+        The grid variables
+    stats : dict
+        Statistics of :func:`build_grid_data`
     """
     ycoords = np.linspace(0.0, Ly, ny, endpoint=False)
     grid = UnstructuredGrid(
@@ -4437,20 +4671,40 @@ def gmsh_planes(
 ):
     """Mesh every poloidal cross-section independently with gmsh.
 
-    ``outers[j]`` (and ``inners[j]``, or ``None`` for discs) are the closed
-    wall curves of plane ``j`` (see :meth:`UnstructuredPoloidalGrid.from_gmsh`).
     The grid format stores nodes along x, so all planes need the same number
     of nodes and of wall nodes. The wall-node counts are fixed from the
     longest curve of all planes; the planes are meshed, and those with fewer
     nodes than the largest are re-meshed with the missing nodes added in
-    their largest triangles. The total is rounded up to a multiple of
-    ``multiple_of``: all nodes, wall nodes included, lie in the x range, and
-    ``NXPE`` must divide their number. ``dirichlet_walls`` does not change the
-    meshing: it is recorded on the planes, and ``UnstructuredGrid`` warns if
-    it is built with another ``dirichlet_walls`` (the wall nodes would turn
-    into evolving nodes, or the reverse). ``wall_layout`` must be 1.
-    ``relax``, ``centroid_dofs``, ``wall_size``, ``wall_distance`` and ``polygon``: see
-    :meth:`UnstructuredPoloidalGrid.from_gmsh`.
+    their largest triangles.
+
+    Parameters
+    ----------
+    outers : list of array_like
+        ``outers[j]``: the closed outer wall curve of plane ``j``, shape
+        ``(n, 2)`` (see :meth:`UnstructuredPoloidalGrid.from_gmsh`)
+    inners : list of array_like, optional
+        The inner wall curves (``None``: discs)
+    mesh_size : float
+        Target triangle edge length
+    multiple_of : int
+        The number of nodes is rounded up to a multiple of this: all nodes,
+        wall nodes included, lie in the x range, and ``NXPE`` must divide
+        their number
+    dirichlet_walls : bool
+        Does not change the meshing: it is recorded on the planes, and
+        ``UnstructuredGrid`` warns if it is built with another
+        ``dirichlet_walls`` (the wall nodes would turn into evolving nodes,
+        or the reverse)
+    relax, centroid_dofs, wall_size, wall_distance, polygon
+        See :meth:`UnstructuredPoloidalGrid.from_gmsh`
+    wall_layout : int
+        Must be 1
+
+    Returns
+    -------
+    list of UnstructuredPoloidalGrid
+        One plane per curve, all with the same number of nodes and of wall
+        nodes
     """
     _check_wall_layout(wall_layout)
     ny = len(outers)
@@ -4498,22 +4752,36 @@ def add_k2_to_file(
     """Add (or overwrite) the ``k2_*`` variables of an existing unstructured
     grid file, without regenerating its other variables.
 
-    The file stores neither the triangulations nor the field, so ``grid``
-    (:class:`UnstructuredGrid`) and ``field`` must be the ones the file was
-    made with (e.g. from :func:`family_grid`); the grid is rebuilt with the
-    file's ``wall_placement`` (absent: walls at the x ends), so the
-    placement of ``grid`` does not matter.
-    They are checked against the file: it must have ``wall_layout = 1``
-    (other files must be regenerated), and the unknowns'
-    positions, the traced end points and the leg classification must agree
-    to 1e-10 (relative to the node spacing).
     The numbering, the leg stencils, ``dy``, ``g_22`` and ``dagp_us_volume``
-    are read from the file, so the matrices match its other variables.
-    ``rtol``, ``domain_tol``, ``near_wall_hits`` and ``field_tracer`` as for
-    :func:`build_grid_data`; further options go to :func:`k2_divergence`
-    (pass the same ``map_walls`` as for the file). The file gets a new
-    ``grid_id`` (and ``id``); the previous ones are kept as ``old_grid_id``
-    (``old_id``), as when MapWriter updates a file. Returns the statistics.
+    are read from the file, so the matrices match its other variables. The
+    file gets a new ``grid_id`` (and ``id``); the previous ones are kept as
+    ``old_grid_id`` (``old_id``), as when MapWriter updates a file.
+
+    Parameters
+    ----------
+    filename : str
+        The grid file. It must have ``wall_layout = 1`` (other files must
+        be regenerated)
+    grid : UnstructuredGrid
+        The grid that the file was made with (e.g. from :func:`family_grid`):
+        the file stores neither the triangulations nor the field. It is
+        rebuilt with the file's ``wall_placement`` (absent: walls at the x
+        ends), so the placement of ``grid`` does not matter. It is checked
+        against the file: the unknowns' positions, the traced end points
+        and the leg classification must agree to 1e-10 (relative to the
+        node spacing)
+    field : MagneticField
+        The field that the file was made with
+    rtol, domain_tol, near_wall_hits, field_tracer
+        As for :func:`build_grid_data`
+    **k2_options
+        Further options of :func:`k2_divergence` (pass the same
+        ``map_walls`` as for the file)
+
+    Returns
+    -------
+    dict
+        The statistics of :func:`k2_divergence`
     """
     import os
     import shutil
