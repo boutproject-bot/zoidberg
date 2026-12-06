@@ -3130,3 +3130,31 @@ def test_facepoint_owner_is_a_cell_of_the_face(dirichlet_walls, perp_walls):
     two = count == 2
     assert two.sum() > 100 and np.all(first[two] != last[two])
 
+
+@pytest.mark.parametrize("dirichlet_walls", [True, False])
+def test_leg_weights_are_a_partition_of_unity(dirichlet_walls):
+    # CODE-REVIEW-1 B3: every evolving node of every plane has exactly one
+    # leg per direction (interior, or boundary where the line leaves), each
+    # leg belongs to one node, and the leg weights of a node sum to 1
+    # (single-sample legs: every weight is 1); wall nodes have no legs
+    grid = _layout_grid(dirichlet_walls=dirichlet_walls)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        data, stats = us.build_grid_data(grid, _TiltedSlab(), k2=False)
+    evolving = np.tile(grid.interior[:, None], (1, grid.ny))
+    n_evolving = int(evolving.sum())
+    for name in ("forward", "backward"):
+        n_legs = int(data[f"n_{name}_legs"])
+        w = data[f"{name}_leg_weights"]
+        assert w.shape == (n_legs,) and n_legs == n_evolving
+        interior = data[f"{name}_leg_interior_number"][grid.node_x, :, 0]
+        boundary = data[f"{name}_leg_boundary_number"][grid.node_x, :, 0]
+        assert stats[f"{name}_hits"] > 0 and np.any(interior >= 0)
+        assert np.array_equal((interior >= 0) ^ (boundary >= 0), evolving)
+        assert not np.any((interior >= 0) & (boundary >= 0))
+        leg = np.where(interior >= 0, interior, boundary)
+        assert np.array_equal(np.sort(leg[evolving]), np.arange(n_legs))
+        total = np.zeros(evolving.shape)
+        total[evolving] = w[leg[evolving]]
+        assert np.array_equal(total, evolving.astype(float))
+
