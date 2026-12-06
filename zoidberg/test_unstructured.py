@@ -410,7 +410,7 @@ def test_stability_check_uses_written_block(perp_walls):
             shape=shape,
         )
 
-    ev = data["cell_number"][grid.node_x[grid.interior], 0, 0]
+    ev = data["cell_number"][grid.node_x[grid.evolving], 0, 0]
     L = (mat("div", (nc, nfp)) @ mat("gradp", (nfp, nc)))[ev][:, ev].toarray()
     ref = np.linalg.eigvals(L).real.max() / np.abs(L).sum(axis=1).max()
     assert ref <= 1e-10  # no growing mode in what BOUT++ evolves
@@ -514,8 +514,8 @@ def test_dirichlet_walls_layout_and_order():
         f[node_cells] = np.sin(k * pol.R) * np.cos(k * pol.Z)
         res = (D @ (V @ np.ones(nc) * (G @ f)))[node_cells]
         ex = -2 * k * k * np.sin(k * pol.R) * np.cos(k * pol.Z)
-        assert np.all(res[~grid.interior] == 0.0)  # walls are not evolved
-        e = (res - ex)[grid.interior]
+        assert np.all(res[~grid.evolving] == 0.0)  # walls are not evolved
+        e = (res - ex)[grid.evolving]
         errs.append(np.sqrt(np.mean(e**2)))
     assert np.log2(errs[0] / errs[1]) > 1.8, errs
 
@@ -639,7 +639,7 @@ def test_cylindrical_operator_and_metric():
         fRR = -k * k * fv
         aR = -0.3 * k * np.sin(k * R)
         ex = (a[cells] * fR) / R + aR * fR + av * fRR - av * k * k * fv
-        e = (res - ex)[grid.interior]
+        e = (res - ex)[grid.evolving]
         errs.append(np.sqrt(np.mean(e**2)))
     assert np.log2(errs[0] / errs[1]) > 1.8, errs
 
@@ -701,7 +701,7 @@ def test_gmsh_curved_walls_order():
         )
         assert grid.MXG == 1 and grid.nx == pol.n_nodes + 2
         assert not np.array_equal(grid.node_x[walls], ends.node_x[walls])
-        assert not np.any(grid.interior[walls])
+        assert not np.any(grid.evolving[walls])
         data, stats = us.build_grid_data(grid, zbfield.Slab(Bz=0.0, Bzprime=0.0))
         assert stats["dagp"]["max_re"] <= 1e-10
         assert stats["dagp"]["fallback"] == 0
@@ -731,8 +731,8 @@ def test_gmsh_curved_walls_order():
         f[node_cells] = np.sin(k * R) * np.cos(k * Z)
         res = (D @ (V @ np.ones(nc) * (G @ f)))[node_cells]
         ex = -2 * k * k * np.sin(k * R) * np.cos(k * Z)
-        assert np.all(res[~grid.interior] == 0.0)
-        e = (res - ex)[grid.interior]
+        assert np.all(res[~grid.evolving] == 0.0)
+        e = (res - ex)[grid.evolving]
         errs.append(np.sqrt(np.mean(e**2)))
     assert np.log(errs[0] / errs[1]) / np.log(hs[0] / hs[1]) > 1.8, errs
 
@@ -787,7 +787,7 @@ def test_gmsh_graded_mesh_order():
         f[node_cells] = np.sin(k * R) * np.cos(k * Z)
         res = (D @ (V @ np.ones(nc) * (G @ f)))[node_cells]
         ex = -2 * k * k * np.sin(k * R) * np.cos(k * Z)
-        e = (res - ex)[grid.interior]
+        e = (res - ex)[grid.evolving]
         errs.append(np.sqrt(np.mean(e**2)))
     assert np.log(errs[0] / errs[1]) / np.log(hs[0] / hs[1]) > 1.8, errs
 
@@ -1024,7 +1024,7 @@ def test_value_fit_order_and_size():
         aZ = -0.5 * k * np.sin(k * R + 0.3) * np.sin(k * Z - 0.7)
         ex = a[node] * (-2 * k * k * f[node]) + aR * fR + aZ * fZ
         res = (D @ ((V @ a) * (G @ f)))[node]
-        errs.append(np.sqrt(np.mean((res - ex)[grid.interior] ** 2)))
+        errs.append(np.sqrt(np.mean((res - ex)[grid.evolving] ** 2)))
     assert np.log2(errs[0] / errs[1]) > 1.8, errs
 
 
@@ -1982,8 +1982,8 @@ def test_wall_options_keep_wall_nodes_out_of_the_maps():
         in_plasma = ((l1 >= -tol) & (l2 >= -tol) & (l1 + l2 <= 1 + tol)).any(axis=1)
         assert np.array_equal(~hit_near.ravel(), in_plasma)
     # Wall cells are numbered after the evolving cells
-    n_evolving = int(np.sum(grid.interior)) * ny
-    n_wall = (pol.n_nodes - int(np.sum(grid.interior))) * ny
+    n_evolving = int(np.sum(grid.evolving)) * ny
+    n_wall = (pol.n_nodes - int(np.sum(grid.evolving))) * ny
     for map_walls in (True, False):
         som, _ = us.som_weights(grid, near, map_walls=map_walls)
         cols = np.concatenate([som["forward_columns"], som["backward_columns"]])
@@ -2160,6 +2160,13 @@ def _layout_grid(multiple_of=4, dirichlet_walls=True, **kwargs):
     )
 
 
+def test_grid_interior_is_deprecated_alias_of_evolving():
+    grid = _layout_grid()
+    assert not grid.evolving.all() and grid.n_interior == grid.evolving.sum()
+    with pytest.warns(DeprecationWarning, match="use UnstructuredGrid.evolving"):
+        assert grid.interior is grid.evolving
+
+
 @pytest.mark.parametrize("placement", ["spread", "ends"])
 def test_wall_layout_contract(placement):
     # wall_layout = 1, the only layout: all nodes inside the x range
@@ -2185,7 +2192,7 @@ def test_wall_layout_contract(placement):
     assert np.all(wn[1:-1] >= 0) and np.all(cn[1:-1] >= 0)
     assert np.all(wn[g1.node_x[pol.walls[0]]] == 1)
     assert np.all(wn[g1.node_x[pol.walls[1]]] == 2)
-    assert np.all(wn[g1.node_x[g1.interior]] == 0)
+    assert np.all(wn[g1.node_x[g1.evolving]] == 0)
     n_evolving = g1.n_interior * ny
     assert np.array_equal(wn[1:-1] > 0, cn[1:-1] >= n_evolving)
     # Every cell exactly once
@@ -2204,7 +2211,7 @@ def test_wall_layout_contract(placement):
     # their own index although their field lines hit the walls too (never
     # parallel-boundary points)
     maps = us.trace_maps(g1, field)
-    walls = ~g1.interior
+    walls = ~g1.evolving
     for name in ("forward", "backward"):
         hit = maps[f"{name}_hit"]
         x1 = d1[f"{name}_xt_prime"][g1.node_x, :, 0]
@@ -2361,8 +2368,8 @@ def _spread_reference(grid):
     plane, and the number of wall nodes whose nearest evolving node is tied
     (within the relative tolerance 1e-9)"""
     n = grid.n_nodes
-    ev = np.flatnonzero(grid.interior)
-    w = np.flatnonzero(~grid.interior)
+    ev = np.flatnonzero(grid.evolving)
+    w = np.flatnonzero(~grid.evolving)
     anchors, ties = [], 0
     for j in range(grid.ny):
         p = grid.plane(j).dof
@@ -2461,7 +2468,7 @@ def _assert_spread(grid):
     assert np.array_equal(grid.node_x, ref)
     wn = np.zeros(grid.nx, dtype=int)
     wn[grid.node_x] = grid.wall_kind
-    n_walls = int(np.sum(~grid.interior))
+    n_walls = int(np.sum(~grid.evolving))
     if 2 * n_walls < grid.n_nodes:
         # Not at the two ends; the padding copies evolving nodes
         assert wn[1] == 0 and wn[-2] == 0
@@ -2586,7 +2593,7 @@ def test_wall_placement_ties_on_slab():
     grid = us.UnstructuredGrid(pol, np.arange(2.0), 2.0)
     _, anchors, ties = _spread_reference(grid)
     assert ties > 0
-    ev, w = pol.dof[grid.interior], pol.dof[~grid.interior]
+    ev, w = pol.dof[grid.evolving], pol.dof[~grid.evolving]
     assert np.array_equal(us._wall_anchors(ev, w), anchors[0])
     _assert_spread(grid)
     again = us.UnstructuredGrid(pol, np.arange(2.0), 2.0)
@@ -2622,7 +2629,7 @@ def test_wall_placement_kind_before_node_index():
     pol.walls = (inner, outer)
     grid = us.UnstructuredGrid(pol, np.arange(2.0), 2.0, multiple_of=1)
     _, anchors, _ = _spread_reference(grid)
-    w = np.flatnonzero(~grid.interior)
+    w = np.flatnonzero(~grid.evolving)
     anchor = dict(zip(w, anchors[0]))
     assert any(
         anchor[i] == anchor[o] and i > o for i in inner for o in outer
@@ -3303,7 +3310,7 @@ def test_facepoint_owner_is_a_cell_of_the_face(dirichlet_walls, perp_walls):
     assert set(np.unique(count)) == ({1, 2} if perp_walls and dirichlet_walls else {2})
     first = div.indices[div.indptr[:-1]]
     last = div.indices[div.indptr[1:] - 1]
-    assert np.all(grid.interior[node_of[first]] & grid.interior[node_of[last]])
+    assert np.all(grid.evolving[node_of[first]] & grid.evolving[node_of[last]])
     assert np.array_equal(plane_of[first], plane_of[last])
     expected = np.where(node_of[first] <= node_of[last], first, last)
     assert np.array_equal(owner, expected)
@@ -3322,7 +3329,7 @@ def test_leg_weights_are_a_partition_of_unity(dirichlet_walls):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         data, stats = us.build_grid_data(grid, _TiltedSlab(), k2=False)
-    evolving = np.tile(grid.interior[:, None], (1, grid.ny))
+    evolving = np.tile(grid.evolving[:, None], (1, grid.ny))
     n_evolving = int(evolving.sum())
     for name in ("forward", "backward"):
         n_legs = int(data[f"n_{name}_legs"])

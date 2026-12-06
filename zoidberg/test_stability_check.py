@@ -43,7 +43,7 @@ def real_operator():
 
     us._max_real_eigenvalue = capture
     try:
-        b = us._plane_dagp(pol, order=4, evolving=grid.interior)
+        b = us._plane_dagp(pol, order=4, evolving=grid.evolving)
     finally:
         us._max_real_eigenvalue = orig
     assert b["beta"] == 1.0 and len(seen) == 1
@@ -201,7 +201,7 @@ def test_dagp_unstructured_never_calls_arpack_on_small_planes(no_arpack):
     # <= dense_limit evolving rows with the dense eigenvalues only
     pol = _wall_slab(39)
     grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
-    assert grid.interior.sum() > 512
+    assert grid.evolving.sum() > 512
     cn = np.full(grid.shape, -1)
     cn[1:-1, 0, 0] = np.arange(pol.n_nodes)
     _, stats = us.dagp_unstructured(grid, cn, pol.n_nodes, order=4)
@@ -350,7 +350,7 @@ def test_large_not_verified_stops_beta(monkeypatch):
     monkeypatch.setattr(us, "_max_real_eigenvalue", lambda *a, **k: np.nan)
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
-        b = us._plane_dagp(pol, order=4, evolving=grid.interior)
+        b = us._plane_dagp(pol, order=4, evolving=grid.evolving)
     assert b["beta"] == 1.0 and np.isnan(b["max_re"])
     assert not [w for w in rec if "growing modes" in str(w.message)]
 

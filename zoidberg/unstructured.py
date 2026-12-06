@@ -191,7 +191,7 @@ Indices
     node ``k`` is at ``pol.dof[k]``). ``node_x[k]``: x index of node ``k``
     in the file, in ``1..n_nodes``, the same in every plane
     (``grid.node_x``). ``evolving``: mask ``(n_nodes,)``, False for the
-    Dirichlet wall nodes (``grid.interior``); ``n_ev`` evolving nodes per
+    Dirichlet wall nodes (``grid.evolving``); ``n_ev`` evolving nodes per
     plane (``grid.n_interior``). Cell: stored cell number,
     ``0..total_cells-1``, global over the planes. Leg: leg number,
     ``0..n_legs-1`` for each direction, global over the planes. Face
@@ -1601,8 +1601,19 @@ class UnstructuredGrid:
     def ny(self):
         return len(self.ycoords)
 
+    @property
+    def interior(self):
+        """Deprecated name of ``evolving``."""
+        warnings.warn(
+            "UnstructuredGrid.interior is deprecated, use UnstructuredGrid.evolving",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.evolving
+
     def _layout(self):
-        """x index of every node (``node_x``), which nodes evolve, and
+        """x index of every node (``node_x``), which nodes evolve (the mask
+        ``evolving``; ``n_interior`` is their number), and
         ``wall_kind`` (0 evolving, 1 inner wall, 2 outer wall).
 
         Without Dirichlet walls node k is at ``MXG + k``. With
@@ -1636,7 +1647,7 @@ class UnstructuredGrid:
         self._anchor_dofs = None
         if not self.dirichlet_walls:
             self.node_x = self.MXG + np.arange(n)
-            self.interior = np.ones(n, dtype=bool)
+            self.evolving = np.ones(n, dtype=bool)
         else:
             pol = self._planes[0]
             if pol.walls is not None:
@@ -1668,14 +1679,14 @@ class UnstructuredGrid:
                         raise ValueError("All planes must have the same wall nodes")
             self.wall_kind[inner] = 1
             self.wall_kind[outer] = 2
-            self.interior = np.ones(n, dtype=bool)
-            self.interior[inner] = False
-            self.interior[outer] = False
-            n_ev = int(self.interior.sum())
+            self.evolving = np.ones(n, dtype=bool)
+            self.evolving[inner] = False
+            self.evolving[outer] = False
+            n_ev = int(self.evolving.sum())
             self.node_x = np.empty(n, dtype=int)
             if self.wall_placement == "spread" and 0 < n_ev < n:
-                ev_nodes = np.flatnonzero(self.interior)
-                wall_nodes = np.flatnonzero(~self.interior)
+                ev_nodes = np.flatnonzero(self.evolving)
+                wall_nodes = np.flatnonzero(~self.evolving)
                 planes = {id(p): p for p in self._planes}  # each plane once
                 # Positions used for the anchors (checked by build_grid_data)
                 self._anchor_dofs = {k: p.dof.copy() for k, p in planes.items()}
@@ -1699,9 +1710,9 @@ class UnstructuredGrid:
             else:
                 self.node_x[inner] = self.MXG + np.arange(len(inner))
                 start = self.MXG + len(inner)
-                self.node_x[self.interior] = start + np.arange(n_ev)
+                self.node_x[self.evolving] = start + np.arange(n_ev)
                 self.node_x[outer] = start + n_ev + np.arange(len(outer))
-        self.n_interior = int(self.interior.sum())
+        self.n_interior = int(self.evolving.sum())
         # For guard-cell padding: copy from the nearest occupied x index
         occupied = np.zeros(self.nx, dtype=bool)
         occupied[self.node_x] = True
@@ -1993,10 +2004,10 @@ def som_weights(
     """Cell numbering, leg metadata and CSR operators for ``PetscOperators``.
 
     Uses the numbering of :func:`zoidberg.weights.assign_cell_space_numbers`:
-    interior cells first (loop order x, y), then the Dirichlet wall cells
+    evolving cells first (loop order x, y), then the Dirichlet wall cells
     (X-boundary cells; by wall kind and node index, loop order y, wherever
     they are in x),
-    then for each interior cell the backward and forward parallel boundary
+    then for each evolving cell the backward and forward parallel boundary
     virtual cells. Legs are single-sample. With ``map_walls=False`` the
     interpolation stencils use only evolving nodes, so the values at
     Dirichlet wall nodes do not enter the parallel slices.
@@ -2004,9 +2015,9 @@ def som_weights(
     nx, ny, _ = grid.shape
     node_x = grid.node_x
     by_x = np.argsort(node_x)
-    ev_nodes = by_x[grid.interior[by_x]]
+    ev_nodes = by_x[grid.evolving[by_x]]
     # By (wall kind, node index): the same numbers for every wall placement
-    wall_nodes = np.flatnonzero(~grid.interior)
+    wall_nodes = np.flatnonzero(~grid.evolving)
     wall_nodes = wall_nodes[np.argsort(grid.wall_kind[wall_nodes], kind="stable")]
     n_ev, n_w = len(ev_nodes), len(wall_nodes)
     x_ev = node_x[ev_nodes]
@@ -2073,7 +2084,7 @@ def som_weights(
         for y in range(ny):
             yt = (y + sign) % ny
             target = grid.plane(yt)
-            src = np.flatnonzero((hit[y] == 0) & grid.interior)
+            src = np.flatnonzero((hit[y] == 0) & grid.evolving)
             if len(src):
                 pos = np.column_stack(
                     (maps[f"{name}_R"][y, src], maps[f"{name}_Z"][y, src])
@@ -2085,7 +2096,7 @@ def som_weights(
                     weight_power=weight_power,
                     strict=strict,
                     snap_tol=snap_tol,
-                    nodes=None if map_walls else np.flatnonzero(grid.interior),
+                    nodes=None if map_walls else np.flatnonzero(grid.evolving),
                 )
                 stats["fallback"] += fit.fallback
                 stats["snapped"] += fit.snapped
@@ -2094,7 +2105,7 @@ def som_weights(
                 e_leg.append(np.broadcast_to(leg[:, None], keep.shape)[keep])
                 e_col.append(cell_number[node_x[fit.inds], yt, 0][keep])
                 e_val.append(fit.value[keep])
-            bsrc = np.flatnonzero((hit[y] != 0) & grid.interior)
+            bsrc = np.flatnonzero((hit[y] != 0) & grid.evolving)
             e_leg.append(boundary_leg[node_x[bsrc], y, 0])
             e_col.append(bnd[node_x[bsrc], y, 0])
             e_val.append(np.ones(len(bsrc)))
@@ -2768,7 +2779,7 @@ def dagp_unstructured(
     calling process (the per-plane warnings of worker processes are not
     seen there).
     """
-    evolving = grid.interior
+    evolving = grid.evolving
     # Planes are processed one at a time and their blocks released after use
     # (planes that share one UnstructuredPoloidalGrid, or have exactly the
     # same data, see _same_plane, are computed once and kept until their
@@ -3660,7 +3671,7 @@ def _k2_pairs(grid, maps):
             jd = j + sign
             if not grid.yperiodic and (jd < 0 or jd >= grid.ny):
                 continue
-            has_leg = (maps[f"{name}_hit"][j] == 0) & grid.interior
+            has_leg = (maps[f"{name}_hit"][j] == 0) & grid.evolving
             if has_leg.any():
                 pairs.append(Pair(name, sign, j, jd % grid.ny, has_leg))
     return pairs
@@ -4010,7 +4021,7 @@ def k2_divergence(
             "landing": np.column_stack(
                 (maps[f"{p.name}_R"][p.j], maps[f"{p.name}_Z"][p.j])
             ),
-            "is_wall": None if map_walls else ~grid.interior,
+            "is_wall": None if map_walls else ~grid.evolving,
         }
         for it, p in enumerate(pairs)
         if which[it] == it
@@ -4081,7 +4092,7 @@ def k2_divergence(
             ]
         # Boundary legs: the column of Div_minus / Div_plus
         for j in range(grid.ny):
-            sel = grid.interior & (leg_bnd[j] >= 0)
+            sel = grid.evolving & (leg_bnd[j] >= 0)
             if not sel.any():
                 continue
             c = cells[j][sel]
@@ -4117,10 +4128,10 @@ def _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, stacklevel):
     """Warn about wall options without effect or with the discouraged
     combination ``map_walls=False`` without ``near_wall_hits=True``.
     ``map_walls`` and ``perp_walls`` act on the Dirichlet wall nodes
-    (``grid.interior``), ``near_wall_hits`` on planes with marked walls
+    (``grid.evolving``), ``near_wall_hits`` on planes with marked walls
     (see :func:`trace_maps`), whatever ``dirichlet_walls``.
     ``stacklevel`` counts from the caller of this function."""
-    no_dirichlet = bool(np.all(grid.interior))
+    no_dirichlet = bool(np.all(grid.evolving))
     marked = any(p.walls is not None and len(p.walls[1]) for p in grid._planes)
     no_nodes = (
         "the grid has no Dirichlet wall nodes (dirichlet_walls=False or no walls)"
@@ -4297,11 +4308,11 @@ def build_grid_data(
         node_index = grid.node_x[None, :] + 0.0 * hit
         xt = np.where(hit == 0, node_index, np.where(hit > 0, grid.nx, -1.0))
         # Wall nodes are not evolved: never parallel-boundary points
-        xt[:, ~grid.interior] = node_index[:, ~grid.interior]
+        xt[:, ~grid.evolving] = node_index[:, ~grid.evolving]
         data[f"{name}_xt_prime"] = grid.to3d(xt)
         data[f"{name}_zt_prime"] = np.zeros(grid.shape)
         # The leg classification must agree with the sentinels
-        evolving = grid.interior
+        evolving = grid.evolving
         legs = grid.per_plane(data[f"{name}_leg_interior_number"])[:, evolving]
         if not np.array_equal(legs >= 0, hit[:, evolving] == 0):
             raise AssertionError(f"{name}: leg classification disagrees with xt_prime")
@@ -4808,7 +4819,7 @@ def add_k2_to_file(
         near_wall_hits=near_wall_hits,
         field_tracer=field_tracer,
     )
-    evolving = grid.interior
+    evolving = grid.evolving
     for d in ("forward", "backward"):
         for c in ("R", "Z"):
             diff = grid.to3d(maps[f"{d}_{c}"]) - data[f"{d}_{c}"]
