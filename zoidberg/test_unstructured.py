@@ -1184,6 +1184,117 @@ def test_dagp_row_blocks_identical(monkeypatch):
             assert a.dtype == b.dtype and np.array_equal(a, b), key
 
 
+def test_same_plane_only_for_identical_data():
+    import copy
+
+    def slab(**kwargs):
+        return us.UnstructuredPoloidalGrid.slab(
+            6, 5, 1.0, 1.0, jitter=0.2, seed=3, periodic_R=False, **kwargs
+        )
+
+    a = slab()
+    assert us._same_plane(a, a)
+    b = copy.deepcopy(a)
+    b._faces = None  # (caches do not matter)
+    assert a._faces is not None
+    assert us._same_plane(a, b) and us._same_plane(b, a)
+    # One bit in one coordinate, the sign of a zero, the order of the nodes
+    # of a triangle, the scaling, the walls, the kind of unknowns, the class
+    changes = {
+        "R": lambda p: p.R.__setitem__(7, np.nextafter(p.R[7], 2.0)),
+        "Z": lambda p: p.Z.__setitem__(0, np.nextafter(p.Z[0], -1.0)),
+        "triangles": lambda p: p.triangles.__setitem__(0, p.triangles[0][[1, 2, 0]]),
+        "h": lambda p: setattr(p, "h", p.h * (1 + 1e-15)),
+        "period": lambda p: p.period.__setitem__(1, 2.0),
+        "origin": lambda p: p.origin.__setitem__(0, -0.0),
+        "walls": lambda p: setattr(p, "walls", (np.array([0]), np.array([5]))),
+        "centroid_dofs": lambda p: p.use_centroid_dofs(),
+        "extra": lambda p: setattr(p, "label", "other"),
+    }
+    for name, change in changes.items():
+        c = copy.deepcopy(a)
+        change(c)
+        assert not us._same_plane(a, c) and not us._same_plane(c, a), name
+    assert a.origin[0] == 0.0  # (only the sign of the zero was changed)
+    walls = copy.deepcopy(a)
+    walls.walls = (np.array([0]), np.array([5]))
+    assert us._same_plane(walls, copy.deepcopy(walls))
+    other = copy.deepcopy(walls)
+    other.walls = (np.array([0]), np.array([6]))
+    assert not us._same_plane(walls, other)
+    other.walls = (np.array([0], dtype=np.int32), np.array([5], dtype=np.int32))
+    assert not us._same_plane(walls, other)
+
+    class Sub(us.UnstructuredPoloidalGrid):
+        pass
+
+    sub = copy.deepcopy(a)
+    sub.__class__ = Sub
+    assert not us._same_plane(a, sub)
+    # Data of unknown kind never count as the same
+    assert us._same_data([1, (2.0, "a", None)], [1, (2.0, "a", None)])
+    assert not us._same_data(1, 1.0) and not us._same_data(True, 1)
+    assert not us._same_data({"a": 1}, {"a": 1})
+    nan = np.array([np.nan, 1.0])
+    assert us._same_data(nan, nan.copy())
+
+
+@pytest.mark.parametrize("processes", [1, 2])
+def test_dagp_once_for_identical_planes(monkeypatch, processes):
+    # Planes with identical data are computed once (also separate objects,
+    # as from gmsh_planes), other planes separately, also if they differ by
+    # one bit; the matrices are those of computing every object
+    import copy
+
+    def slab(seed):
+        return us.UnstructuredPoloidalGrid.slab(
+            8, 8, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=seed
+        )
+
+    a, c = slab(20), slab(21)
+    b, d = copy.deepcopy(a), copy.deepcopy(a)
+    d.Z[5] = np.nextafter(d.Z[5], 1.0)
+    planes = [a, b, c, d, a, copy.deepcopy(c)]
+    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
+    options = {"ny": 6, "Ly": 1.0, "k2": False, "dirichlet_walls": False}
+    computed = []
+    plane_dagp = us._plane_dagp
+
+    def recording(pol, **kwargs):
+        computed.append(pol)
+        return plane_dagp(pol, **kwargs)
+
+    if processes == 1:  # (the calls of worker processes are not seen here)
+        monkeypatch.setattr(us, "_plane_dagp", recording)
+    _, data, stats = us.make_unstructured_grid(
+        None, planes, field, processes=processes, **options
+    )
+    assert stats["dagp"]["planes_computed"] == 3
+    if processes == 1:
+        assert [id(p) for p in computed] == [id(a), id(c), id(d)]
+    # Every object on its own (as before planes with the same data were found)
+    computed.clear()
+    monkeypatch.setattr(us, "_same_plane", lambda p, q: p is q)
+    _, ref, ref_stats = us.make_unstructured_grid(
+        None, planes, field, processes=processes, **options
+    )
+    assert ref_stats["dagp"]["planes_computed"] == 5
+    if processes == 1:
+        assert len(computed) == 5
+    assert data.keys() == ref.keys()
+    for key in ref:
+        x, y = np.asarray(ref[key]), np.asarray(data[key])
+        assert x.dtype == y.dtype and x.tobytes() == y.tobytes(), key
+    # The matrices of the plane that differs by one bit differ
+    n = data["dagp_us_n_facepoints"] // 6
+    w = data["dagp_us_gradp_weights"]
+    rows = data["dagp_us_gradp_rows"]
+    blocks = [w[rows[y * n] : rows[(y + 1) * n]] for y in range(6)]
+    assert blocks[0].tobytes() == blocks[1].tobytes() == blocks[4].tobytes()
+    assert blocks[2].tobytes() == blocks[5].tobytes()
+    assert blocks[3].tobytes() != blocks[0].tobytes()
+
+
 @pytest.mark.parametrize("value_order", [2, None])
 def test_plane_dagp_block_is_compact(value_order):
     # The block of a plane (pickled to the calling process with

@@ -2520,6 +2520,55 @@ def _csr(n_rows, row_idx, col_idx, vals):
     return ptr, col_idx.astype(int), vals
 
 
+def _same_data(x, y):
+    """True if ``x`` and ``y`` are the same object or hold the same data bit
+    for bit: arrays of equal dtype, shape and bytes, numbers, strings and
+    None of equal type and value, tuples and lists of such. False for
+    anything else (so an unknown kind of data never counts as the same)."""
+    if x is y:
+        return True
+    if type(x) is not type(y):
+        return False
+    if isinstance(x, tuple | list):
+        return len(x) == len(y) and all(_same_data(a, b) for a, b in zip(x, y))
+    if isinstance(x, np.ndarray):
+        return x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes()
+    if isinstance(x, bool | int | float | str):
+        return np.asarray(x).tobytes() == np.asarray(y).tobytes()
+    return False
+
+
+def _same_plane(a, b):
+    """True if two poloidal grids are the same object or have exactly the
+    same data: the same class and bitwise equal public attributes (nodes,
+    triangles, periods, origin, scalings, walls, kind of unknowns; the
+    private attributes are caches derived from these and the record of
+    ``gmsh_planes``). Whatever is computed from one plane alone, as its
+    perpendicular operator, is then the same for both."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    va = {k: v for k, v in vars(a).items() if not k.startswith("_")}
+    vb = {k: v for k, v in vars(b).items() if not k.startswith("_")}
+    return va.keys() == vb.keys() and all(_same_data(va[k], vb[k]) for k in va)
+
+
+def _distinct_planes(grid):
+    """``{id(plane): id of the first plane of the grid with the same data}``
+    (see :func:`_same_plane`) for the planes of ``grid``"""
+    first, key = [], {}
+    for y in range(grid.ny):
+        pol = grid.plane(y)
+        if id(pol) not in key:
+            same = next((p for p in first if _same_plane(p, pol)), None)
+            if same is None:
+                first.append(pol)
+                same = pol
+            key[id(pol)] = id(same)
+    return key
+
+
 # Rows (face points) per block in the assembly of the per-plane matrices of
 # dagp_unstructured
 DAGP_ROW_BLOCK = 16384
@@ -2557,6 +2606,14 @@ def dagp_unstructured(
     most ``processes`` planes ahead of the assembly, so that memory stays
     bounded); the result is the same as with one process.
 
+    Planes with exactly the same data (the same object, or bitwise equal
+    nodes, triangles, walls etc., see :func:`_same_plane`; e.g. the planes
+    that :func:`gmsh_planes` makes from equal curves) are computed, and
+    their stability checked, once: the operator of a plane depends on
+    nothing else. The matrices are the same as without this.
+    ``stats["planes_computed"]`` is the number of planes computed;
+    ``stats["fallback"]`` and ``stats["not_verified"]`` count those only.
+
     ``stability_check``: ``"full"`` (default, exact) or ``"fast"``
     (heuristic) stability check of the plane operators, see
     :func:`_plane_dagp` and :func:`_max_real_eigenvalue`.
@@ -2572,13 +2629,15 @@ def dagp_unstructured(
     _check_stability_check(stability_check)
     interior = grid.interior
     # Planes are processed one at a time and their blocks released after use
-    # (planes that share one UnstructuredPoloidalGrid are computed once and
-    # kept until their last use). The face-point rows of the gradient, value
+    # (planes that share one UnstructuredPoloidalGrid, or have exactly the
+    # same data, see _same_plane, are computed once and kept until their
+    # last use; plane_key: the id of the first such plane). The face-point rows of the gradient, value
     # and reconstruction matrices are contiguous per plane, so their CSR
     # arrays are built per plane and concatenated; this gives the same arrays
     # as one global assembly, without holding the padded triplets of all
     # planes at once.
-    remaining = Counter(id(grid.plane(y)) for y in range(grid.ny))
+    plane_key = _distinct_planes(grid)
+    remaining = Counter(plane_key[id(grid.plane(y))] for y in range(grid.ny))
     cache = {}
     plane_kwargs = dict(
         order=order,
@@ -2590,7 +2649,7 @@ def dagp_unstructured(
     )
     # First plane index of each distinct poloidal grid, in order of use
     first_use = sorted(
-        {id(grid.plane(y)): y for y in reversed(range(grid.ny))}.values()
+        {plane_key[id(grid.plane(y))]: y for y in reversed(range(grid.ny))}.values()
     )
     pending = {}
     executor = None
@@ -2607,12 +2666,13 @@ def dagp_unstructured(
         nonlocal next_submit
         while next_submit < len(first_use) and len(pending) < processes:
             y_s = first_use[next_submit]
-            pending[id(grid.plane(y_s))] = executor.submit(
+            pending[plane_key[id(grid.plane(y_s))]] = executor.submit(
                 _plane_dagp, grid.plane(y_s), plane=y_s, **plane_kwargs
             )
             next_submit += 1
 
     stats = {"fallback": 0, "beta": -np.inf, "max_re": -np.inf, "not_verified": 0}
+    stats["planes_computed"] = len(first_use)
     row_mats = {name: ([], [], []) for name in ("gradp", "value", "left", "right")}
     dr, dc, dv = [], [], []
     fr, fc, fR, fZ = [], [], [], []  # cell-averaged flux vector
@@ -2640,7 +2700,7 @@ def dagp_unstructured(
     try:
         for y in range(grid.ny):
             pol = grid.plane(y)
-            key = id(pol)
+            key = plane_key[id(pol)]
             if key in cache:
                 b = cache[key]
             else:
