@@ -3053,3 +3053,41 @@ def test_stabilisation_beta_doubles_until_stable():
     assert capped["max_re"] > 1e-3
     assert np.isclose(capped["max_re"], max_re[first - 1], rtol=1e-6)
 
+
+@pytest.mark.parametrize("cylindrical", [True, False])
+@pytest.mark.parametrize("centroid_dofs", [False, True])
+def test_stabilisation_two_point_weights(cylindrical, centroid_dofs):
+    # CODE-REVIEW-1 B3: the stabilisation point of a face has the compact
+    # flux beta c (f_j - f_i) with c = |S|^2 / (d . S), S the face normal
+    # (length = face length) and d the vector between the two unknowns;
+    # for cylindrical fields the flux is weighted by R at the midpoint of
+    # the unknowns, like the Gauss points by R there. c and R come from the
+    # face geometry here; the two-point weights are the last two columns of
+    # the stabilisation rows (the last n_faces rows of a plane)
+    pol = us.UnstructuredPoloidalGrid.slab(
+        8, 8, 1.0, 1.0, R0=1.0, jitter=0.2, jitter_dirs="rz", periodic_R=False,
+        periodic_Z=True, seed=4, r_on_walls=True,
+    )
+    if centroid_dofs:
+        pol.use_centroid_dofs()
+    block = us._plane_dagp(pol, order=4, cylindrical=cylindrical)
+    faces = pol.faces()
+    i, j = faces["i"], faces["j"]
+    n_faces = len(i)
+    d_face = faces["end"] - faces["start"]
+    S = np.column_stack((d_face[:, 1], -d_face[:, 0]))
+    d = pol.minimum_image(pol.dof[j] - pol.dof[i])
+    c = np.sum(S**2, axis=1) / np.sum(d * S, axis=1)
+    assert np.all(c > 0)
+    R_mid = pol.wrap(pol.dof[i] + 0.5 * d)[:, 0]
+    # R varies by a factor 2 over the plane: the weighting is visible
+    assert R_mid.max() > 1.8 * R_mid.min()
+    expected = block["beta"] * c * (R_mid if cylindrical else 1.0)
+    assert block["beta"] >= 1.0
+    inds, w = block["inds"][-n_faces:], block["w_grad"][-n_faces:]
+    assert np.array_equal(inds[:, -2], i) and np.array_equal(inds[:, -1], j)
+    np.testing.assert_allclose(w[:, -1], expected, rtol=1e-12)
+    np.testing.assert_allclose(w[:, -2], -expected, rtol=1e-12)
+    assert np.array_equal(block["fi"][-n_faces:], i)
+    assert np.array_equal(block["fj"][-n_faces:], j)
+
