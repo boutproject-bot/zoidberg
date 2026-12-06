@@ -203,7 +203,8 @@ Node arrays
     :func:`trace_maps`, volumes, |B|). In the file (Field3D): shape
     ``(nx, ny, 1)`` with ``nx = n_nodes + 2``, ``a[node_x[k], j, 0]``; the
     two guard cells ``x = 0`` and ``x = nx - 1`` are padding.
-    :meth:`UnstructuredGrid.to3d` converts the first into the second.
+    :meth:`UnstructuredGrid.to3d` converts the first into the second,
+    :meth:`UnstructuredGrid.per_plane` the second into the first.
     In cell order: shape ``(n_ev, ny)``, the evolving nodes sorted by
     their x index (the order of the cell and leg numbers, see
     :func:`som_weights`).
@@ -1745,6 +1746,11 @@ class UnstructuredGrid:
             (self.ycoords - self.Ly, self.ycoords, self.ycoords + self.Ly)
         )
         return np.gradient(y)[self.ny : 2 * self.ny]
+
+    def per_plane(self, a3d):
+        """The per-plane node array ``(ny, n_nodes)`` of an array in the
+        file layout ``(nx, ny, 1)`` (the inverse of :meth:`to3d`)."""
+        return np.asarray(a3d)[self.node_x, :, 0].T
 
     def to3d(self, per_plane):
         """Place per-plane node arrays ``(ny, n_nodes)`` into ``(nx, ny, 1)``
@@ -3560,6 +3566,326 @@ def _k2_trace_task(points, y0, y1, trace=None):
     return traced[-1]
 
 
+class Pair(NamedTuple):
+    """The flux tubes of :func:`k2_divergence` from one plane in one
+    direction."""
+
+    name: str  # "forward" or "backward"
+    sign: int  # +1 or -1
+    j: int  # source plane
+    jd: int  # destination plane, (j + sign) % ny
+    has_leg: np.ndarray  # (n_nodes,) bool: evolving, field line stays inside
+
+
+def _k2_cell_metric(data):
+    """Parallel length ``dl = dy sqrt(g_22)`` and volume
+    ``dV = dy dagp_us_volume`` of every cell, shape ``(total_cells,)``, from
+    the grid variables ``data``. The parallel-boundary virtual cells have
+    the values of their parent cell (as BOUT++'s parallel_neumann_o1)."""
+    total_cells = int(data["total_cells"])
+    dl_cell = np.zeros(total_cells)
+    dV_cell = np.zeros(total_cells)
+    dlf = (data["dy"] * np.sqrt(data["g_22"]))[:, :, 0]
+    dVf = (data["dy"] * data["dagp_us_volume"])[:, :, 0]
+    cn = data["cell_number"][:, :, 0]
+    m = cn >= 0
+    dl_cell[cn[m]] = dlf[m]
+    dV_cell[cn[m]] = dVf[m]
+    for name in ("forward", "backward"):
+        b = data[f"{name}_cell_number"][:, :, 0]
+        mb = b >= 0
+        dl_cell[b[mb]] = dlf[mb]
+        dV_cell[b[mb]] = dVf[mb]
+    return dl_cell, dV_cell
+
+
+def _k2_bfield(field, R, Z, y):
+    """``(B_y, b)`` with ``b = B_y / R`` for cylindrical fields and ``B_y``
+    otherwise: the quantity in ``integral(ds/|B|)`` along a leg."""
+    By = field.Byfunc(R, Z, y)
+    return By, (By / field.Rfunc(R, Z, y) if is_cylindrical(field) else By)
+
+
+def _k2_tube_volume_auto(grid, field, maps):
+    """``tube_volume="auto"`` of :func:`k2_divergence`: ``"dV"`` if b
+    (:func:`_k2_bfield`) is constant along every leg to 1e-10, else
+    ``"B"``."""
+    dy = grid.dy()
+    const = True
+    n_nan = 0
+    for name, sign in (("forward", 1), ("backward", -1)):
+        for j in range(grid.ny):
+            pol = grid.plane(j)
+            _, b0 = _k2_bfield(field, pol.dof[:, 0], pol.dof[:, 1], grid.ycoords[j])
+            for R, Z, y in (
+                (
+                    maps[f"{name}_half_R"][j],
+                    maps[f"{name}_half_Z"][j],
+                    grid.ycoords[j] + 0.5 * sign * dy[j],
+                ),
+                (
+                    maps[f"{name}_R"][j],
+                    maps[f"{name}_Z"][j],
+                    grid.ycoords[j] + sign * dy[j],
+                ),
+            ):
+                _, b1 = _k2_bfield(field, R, Z, y)
+                change = np.abs(b1 - b0) / np.abs(b0)
+                if np.max(change) > 1e-10:
+                    const = False
+                n_nan += int(np.sum(np.isnan(change)))
+    if const and n_nan:
+        # A NaN makes the maximum of its group (plane, direction, half
+        # step or end point) NaN and the comparison above False, also
+        # if other legs of that group vary: no change was seen, but
+        # not every leg was compared
+        raise ValueError(
+            "k2_divergence: tube_volume='auto' cannot be decided, because "
+            f"B_y (B_y/R if cylindrical) is not finite at {n_nan} node, "
+            "half-step or end points of the legs (e.g. a field that is not "
+            "defined outside the mesh, where the legs with a wall hit "
+            "end). Pass tube_volume='dV' (B_y, or B_y/R, constant along "
+            "the field lines) or 'B' (k2_tube_volume of build_grid_data)"
+        )
+    return "dV" if const else "B"
+
+
+def _k2_pairs(grid, maps):
+    """The plane pairs with at least one interior leg: all forward pairs in
+    the order of y, then the backward ones."""
+    pairs = []
+    for name, sign in (("forward", 1), ("backward", -1)):
+        for j in range(grid.ny):
+            jd = j + sign
+            if not grid.yperiodic and (jd < 0 or jd >= grid.ny):
+                continue
+            has_leg = (maps[f"{name}_hit"][j] == 0) & grid.interior
+            if has_leg.any():
+                pairs.append(Pair(name, sign, j, jd % grid.ny, has_leg))
+    return pairs
+
+
+def _k2_dest_triangles(pol, levels, cache):
+    """``(td, od, verts, inv)``: the dual triangles of the plane ``pol``
+    refined ``levels`` times and their owners (:func:`_refine_triangles`),
+    and their distinct vertices (:func:`_k2_vertices`); kept in ``cache``."""
+    key = (id(pol), levels)
+    if key not in cache:
+        td, od = _refine_triangles(*_dual_triangles(pol), levels)
+        verts, inv = _k2_vertices(pol, td)
+        cache[key] = (td, od, verts, inv)
+    return cache[key]
+
+
+def _parent_triangles(tri):
+    """The triangles ``(N, 3, 2)`` whose first refinement
+    (:func:`_refine_triangles`) is ``tri (4 N, 3, 2)``: the parent t has the
+    children t (a, ab, ca), N + t (ab, b, bc), 2N + t (ca, bc, c) and
+    3N + t (ab, bc, ca)."""
+    N = len(tri) // 4
+    return np.stack([tri[:N, 0], tri[N : 2 * N, 1], tri[2 * N : 3 * N, 2]], 1)
+
+
+def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
+    """Pull the destination dual triangles of every pair back to its source
+    plane.
+
+    ``trace`` = (tracer, rtol) traces the vertices, in ``processes`` worker
+    processes, unless ``pullback`` maps them. ``refine``, ``refine_tol``:
+    see :func:`k2_divergence`.
+
+    Returns ``(pulled, levels, max_dev)``: for each pair the triangles
+    ``(N, 3, 2)`` in the source plane and their owners ``(N,)``
+    (destination nodes), the refinement level used, and with
+    ``refine="auto"`` the largest deviation from an affine map (in node
+    spacings).
+    """
+    dy = grid.dy()
+    cache = {}
+    levels = 1 if refine == "auto" else int(refine)
+    pulled = []
+    max_dev = 0.0
+    # The traces of the pairs, and of the chunks of points that the default
+    # tracer integrates together, are independent: in parallel if
+    # processes > 1 (fork, so that the tracer is inherited rather than
+    # pickled)
+    traced = [None] * len(pairs)
+    spans = []
+    if processes > 1 and pullback is None:
+        spans = [
+            _trace_spans(
+                trace[0], len(_k2_dest_triangles(grid.plane(p.jd), levels, cache)[2])
+            )
+            for p in pairs
+        ]
+    if sum(len(s) for s in spans) > 1:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+
+        global _K2_TRACE
+        _K2_TRACE = trace
+        try:
+            with ProcessPoolExecutor(
+                max_workers=processes,
+                mp_context=multiprocessing.get_context("fork"),
+            ) as ex:
+                futures = [
+                    [
+                        ex.submit(
+                            _k2_trace_task,
+                            _k2_dest_triangles(grid.plane(p.jd), levels, cache)[2][
+                                lo:hi
+                            ],
+                            grid.ycoords[p.j] + p.sign * dy[p.j],
+                            grid.ycoords[p.j],
+                        )
+                        for lo, hi in s
+                    ]
+                    for p, s in zip(pairs, spans)
+                ]
+                traced = _concatenated_results(futures)
+        finally:
+            _K2_TRACE = None
+    for it, p in enumerate(pairs):
+        dst = grid.plane(p.jd)
+        td, od, verts, inv = _k2_dest_triangles(dst, levels, cache)
+        end = traced[it]
+        traced[it] = None  # (not needed again: not kept for the pair stage)
+        if end is None and pullback is not None:
+            end = np.column_stack(pullback(verts[:, 0], verts[:, 1], p.j, p.sign))
+        elif end is None:
+            y0 = grid.ycoords[p.j] + p.sign * dy[p.j]
+            end = _k2_trace_task(verts, y0, grid.ycoords[p.j], trace)
+        disp = end - verts
+        tdp = td + disp[inv].reshape(td.shape)
+        if refine == "auto":
+            # Affine test: traced midpoints of the first refinement against
+            # the midpoints of the traced vertices
+            a, b, c = np.moveaxis(_parent_triangles(tdp), 1, 0)
+            mid = tdp[3 * (len(td) // 4) :]
+            lin = np.stack([0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)], 1)
+            dev = np.max(np.abs(mid - lin) / dst.h)
+            max_dev = max(max_dev, float(dev))
+        pulled.append((tdp, od))
+    if refine == "auto":
+        levels = 0 if max_dev < refine_tol else 1
+        if levels == 0:
+            pulled = [
+                (_parent_triangles(tdp), od[: len(tdp) // 4]) for tdp, od in pulled
+            ]
+    return pulled, levels, max_dev
+
+
+def _k2_identical_pairs(grid, pairs, pulled):
+    """For each pair the index of the first pair with the same planes,
+    direction, legs and pulled-back triangles (to 1e-12 node spacings):
+    its matrices are the same."""
+    unique = []
+    which = []
+    for it, p in enumerate(pairs):
+        found = -1
+        for u in unique:
+            q = pairs[u]
+            if (
+                q.sign == p.sign
+                and grid.plane(q.j) is grid.plane(p.j)
+                and grid.plane(q.jd) is grid.plane(p.jd)
+                and np.array_equal(q.has_leg, p.has_leg)
+                and pulled[u][0].shape == pulled[it][0].shape
+                and np.max(np.abs(pulled[u][0] - pulled[it][0]))
+                <= 1e-12 * np.min(grid.plane(p.j).h)
+            ):
+                found = u
+                break
+        if found < 0:
+            unique.append(it)
+            found = it
+        which.append(found)
+    return which
+
+
+def _k2_pair_results(tasks, processes):
+    """``{key: _k2_pair_task(task)}`` for the dict ``tasks``, in
+    ``processes`` worker processes with at most that many tasks submitted
+    at a time."""
+    results = {}
+    if processes > 1 and len(tasks) > 1:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+
+        with ProcessPoolExecutor(
+            max_workers=processes, mp_context=multiprocessing.get_context("fork")
+        ) as ex:
+            futures = {}
+            queue = list(tasks)
+            while queue or futures:
+                while queue and len(futures) < processes:
+                    u = queue.pop(0)
+                    futures[u] = ex.submit(_k2_pair_task, tasks[u])
+                u0 = next(iter(futures))
+                results[u0] = futures.pop(u0).result()
+    else:
+        for u, task in tasks.items():
+            results[u] = _k2_pair_task(task)
+    return results
+
+
+def _k2_leg_spacing(data, name, dl_cell):
+    """``sum_c F_lc dl_c`` for every leg of the direction ``name``, with F
+    the parallel map of the grid variables ``data`` (0 for a leg without
+    entries): the far part of BOUT++'s ``Interp_plus(dl)``."""
+    F = (data[f"{name}_weights"], data[f"{name}_columns"], data[f"{name}_rows"])
+    Fdl = (
+        np.add.reduceat(np.concatenate([F[0] * dl_cell[F[1]], [0.0]]), F[2][:-1])
+        if len(F[0])
+        else np.zeros(int(data[f"n_{name}_legs"]))
+    )
+    return np.where(np.diff(F[2]) > 0, Fdl, 0.0)
+
+
+def _k2_tube_volumes(grid, field, maps, pair, A):
+    """``A B_n integral(ds/|B|)`` along the legs of ``pair`` (Simpson rule
+    with the traced half point), shape ``(n_nodes,)``; ``A``: the planar
+    dual-cell areas of the source plane."""
+    j, sign, name = pair.j, pair.sign, pair.name
+    src = grid.plane(j)
+    dy = grid.dy()
+    y0 = grid.ycoords[j]
+    Bn, b0 = _k2_bfield(field, src.dof[:, 0], src.dof[:, 1], y0)
+    _, bh = _k2_bfield(
+        field,
+        maps[f"{name}_half_R"][j],
+        maps[f"{name}_half_Z"][j],
+        y0 + 0.5 * sign * dy[j],
+    )
+    _, b1 = _k2_bfield(
+        field, maps[f"{name}_R"][j], maps[f"{name}_Z"][j], y0 + sign * dy[j]
+    )
+    return A * Bn * dy[j] * (1 / b0 + 4 / bh + 1 / b1) / 6.0
+
+
+def _k2_check_conservation(name, csr, triplets, dV_cell, n_legs):
+    """Self-check of a half-divergence ``csr = (ptr, cols, vals)``: every
+    column sums to zero with the weights ``dV_cell`` (1e-12 relative to the
+    sum of the absolute values of the entries ``triplets = (r, c, v)``
+    before duplicates were merged: own-face and deposit entries in the same
+    cell cancel when a plane maps onto itself). Returns the largest
+    relative column sum; ``AssertionError`` if a column is not
+    conservative."""
+    ptr, cols, vals = csr
+    r, c, v = triplets
+    rows = np.repeat(np.arange(len(ptr) - 1), np.diff(ptr))
+    colsum = np.bincount(cols, weights=dV_cell[rows] * vals, minlength=n_legs)
+    colabs = np.bincount(c, weights=np.abs(dV_cell[r] * v), minlength=n_legs)
+    bad = np.abs(colsum) > 1e-12 * np.maximum(colabs, 1e-300)
+    if np.any(bad):
+        raise AssertionError(
+            f"K2 {name}: {int(bad.sum())} columns not conservative "
+            f"(max relative {np.max(np.abs(colsum) / np.maximum(colabs, 1e-300)):.2e})"
+        )
+    return float(np.max(np.abs(colsum) / np.maximum(colabs, 1e-300), initial=0.0))
+
+
 def k2_divergence(
     grid,
     field,
@@ -3666,250 +3992,54 @@ def k2_divergence(
 
     Returns ``(variables, stats)``.
     """
-
     t_start = time.time()
     if order not in (0, 1, 2):
         raise ValueError("k2 order must be 0, 1 or 2")
-    ny = grid.ny
-    node_x = grid.node_x
-    cell_number = data["cell_number"]
     total_cells = int(data["total_cells"])
-    dyj = grid.dy()
-    tracer = None
+    trace = None
     if pullback is None:
         tracer = (
             fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
         )
-    cyl = is_cylindrical(field)
-
-    # Cell-space metric (boundary virtual cells: as their parent cell, as
-    # BOUT++'s parallel_neumann_o1)
-    dl_cell = np.zeros(total_cells)
-    dV_cell = np.zeros(total_cells)
-    dlf = (data["dy"] * np.sqrt(data["g_22"]))[:, :, 0]
-    dVf = (data["dy"] * data["dagp_us_volume"])[:, :, 0]
-    cn = cell_number[:, :, 0]
-    m = cn >= 0
-    dl_cell[cn[m]] = dlf[m]
-    dV_cell[cn[m]] = dVf[m]
-    for name in ("forward", "backward"):
-        b = data[f"{name}_cell_number"][:, :, 0]
-        mb = b >= 0
-        dl_cell[b[mb]] = dlf[mb]
-        dV_cell[b[mb]] = dVf[mb]
-
-    def bfield(R, Z, y):
-        By = field.Byfunc(R, Z, y)
-        return By, (By / field.Rfunc(R, Z, y) if cyl else By)
-
-    # Tube volumes per source node and direction
+        trace = (tracer, rtol)
+    if trace_processes is None:
+        trace_processes = processes
+    dl_cell, dV_cell = _k2_cell_metric(data)
     if tube_volume == "auto":
-        const = True
-        n_nan = 0
-        for name, sign in (("forward", 1), ("backward", -1)):
-            for j in range(ny):
-                pol = grid.plane(j)
-                _, b0 = bfield(pol.dof[:, 0], pol.dof[:, 1], grid.ycoords[j])
-                for R, Z, y in (
-                    (
-                        maps[f"{name}_half_R"][j],
-                        maps[f"{name}_half_Z"][j],
-                        grid.ycoords[j] + 0.5 * sign * dyj[j],
-                    ),
-                    (
-                        maps[f"{name}_R"][j],
-                        maps[f"{name}_Z"][j],
-                        grid.ycoords[j] + sign * dyj[j],
-                    ),
-                ):
-                    _, b1 = bfield(R, Z, y)
-                    change = np.abs(b1 - b0) / np.abs(b0)
-                    if np.max(change) > 1e-10:
-                        const = False
-                    n_nan += int(np.sum(np.isnan(change)))
-        if const and n_nan:
-            # A NaN makes the maximum of its group (plane, direction, half
-            # step or end point) NaN and the comparison above False, also
-            # if other legs of that group vary: no change was seen, but
-            # not every leg was compared
-            raise ValueError(
-                "k2_divergence: tube_volume='auto' cannot be decided, because "
-                f"B_y (B_y/R if cylindrical) is not finite at {n_nan} node, "
-                "half-step or end points of the legs (e.g. a field that is not "
-                "defined outside the mesh, where the legs with a wall hit "
-                "end). Pass tube_volume='dV' (B_y, or B_y/R, constant along "
-                "the field lines) or 'B' (k2_tube_volume of build_grid_data)"
-            )
-        tube_volume = "dV" if const else "B"
+        tube_volume = _k2_tube_volume_auto(grid, field, maps)
     if tube_volume not in ("dV", "B"):
         raise ValueError("tube_volume must be 'auto', 'dV' or 'B'")
 
     # --- Pull back the destination dual triangles of every plane pair
-    items = []  # (j, sign)
-    for name, sign in (("forward", 1), ("backward", -1)):
-        for j in range(ny):
-            jd = j + sign
-            if not grid.yperiodic and (jd < 0 or jd >= ny):
-                continue
-            hit = maps[f"{name}_hit"][j]
-            interior = (hit == 0) & grid.interior
-            if not interior.any():
-                continue
-            items.append((name, sign, j, jd % ny, interior))
+    pairs = _k2_pairs(grid, maps)
     t_trace = time.time()
-    tri_cache = {}
-
-    def dest_triangles(pol, levels):
-        key = (id(pol), levels)
-        if key not in tri_cache:
-            td, od = _refine_triangles(*_dual_triangles(pol), levels)
-            verts, inv = _k2_vertices(pol, td)
-            tri_cache[key] = (td, od, verts, inv)
-        return tri_cache[key]
-
-    def pull(points, j, sign):
-        """Positions in plane j of points of plane j + sign."""
-        if pullback is not None:
-            R, Z = pullback(points[:, 0], points[:, 1], j, sign)
-            return np.column_stack([R, Z])
-        y0 = grid.ycoords[j] + sign * dyj[j]
-        return _k2_trace_task(points, y0, grid.ycoords[j], (tracer, rtol))
-
-    levels_traced = 1 if refine == "auto" else int(refine)
-    pulled = []
-    max_dev = 0.0
-    # The traces of the items, and of the chunks of points that the default
-    # tracer integrates together, are independent: in parallel if
-    # trace_processes > 1 (fork, so that the tracer is inherited rather than
-    # pickled)
-    traced_items = [None] * len(items)
-    if trace_processes is None:
-        trace_processes = processes
-    spans = []
-    if trace_processes > 1 and pullback is None:
-        spans = [
-            _trace_spans(tracer, len(dest_triangles(grid.plane(jd), levels_traced)[2]))
-            for _, _, _, jd, _ in items
-        ]
-    if sum(len(s) for s in spans) > 1:
-        import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
-
-        global _K2_TRACE
-        _K2_TRACE = (tracer, rtol)
-        try:
-            with ProcessPoolExecutor(
-                max_workers=trace_processes,
-                mp_context=multiprocessing.get_context("fork"),
-            ) as ex:
-                futures = [
-                    [
-                        ex.submit(
-                            _k2_trace_task,
-                            dest_triangles(grid.plane(jd), levels_traced)[2][lo:hi],
-                            grid.ycoords[j] + sign * dyj[j],
-                            grid.ycoords[j],
-                        )
-                        for lo, hi in s
-                    ]
-                    for (_, sign, j, jd, _), s in zip(items, spans)
-                ]
-                traced_items = _concatenated_results(futures)
-        finally:
-            _K2_TRACE = None
-    for it, (name, sign, j, jd, interior) in enumerate(items):
-        dst = grid.plane(jd)
-        td, od, verts, inv = dest_triangles(dst, levels_traced)
-        end = traced_items[it] if traced_items[it] is not None else pull(verts, j, sign)
-        traced_items[it] = None  # (not needed again: not kept for the pair stage)
-        disp = end - verts
-        tdp = td + disp[inv].reshape(td.shape)
-        if refine == "auto":
-            # Affine test: traced midpoints of the first refinement against
-            # the midpoints of the traced vertices. In the refined list the
-            # parent triangle t has children t (a, ab, ca), N + t (ab, b,
-            # bc), 2N + t (ca, bc, c), 3N + t (ab, bc, ca)
-            N = len(td) // 4
-            a, b, c = tdp[:N, 0], tdp[N : 2 * N, 1], tdp[2 * N : 3 * N, 2]
-            mid = tdp[3 * N :]
-            lin = np.stack([0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)], 1)
-            dev = np.max(np.abs(mid - lin) / dst.h)
-            max_dev = max(max_dev, float(dev))
-        pulled.append((tdp, od))
+    pulled, levels, max_dev = _k2_pull_back(
+        grid, pairs, trace, pullback, refine, refine_tol, trace_processes
+    )
     t_trace = time.time() - t_trace
-    if refine == "auto":
-        levels = 0 if max_dev < refine_tol else 1
-        if levels == 0:
-            # Parent triangles: vertices a, b, c of the children
-            new = []
-            for tdp, od in pulled:
-                N = len(tdp) // 4
-                parent = np.stack(
-                    [tdp[:N, 0], tdp[N : 2 * N, 1], tdp[2 * N : 3 * N, 2]], 1
-                )
-                new.append((parent, od[:N]))
-            pulled = new
-    else:
-        levels = int(refine)
 
-    # --- Group identical plane pairs
-    unique = []  # indices into items of the computed pairs
-    which = []
-    for it, (name, sign, j, jd, interior) in enumerate(items):
-        found = -1
-        for u in unique:
-            _, s2, j2, jd2, int2 = items[u]
-            if (
-                s2 == sign
-                and grid.plane(j2) is grid.plane(j)
-                and grid.plane(jd2) is grid.plane(jd)
-                and np.array_equal(int2, interior)
-                and pulled[u][0].shape == pulled[it][0].shape
-                and np.max(np.abs(pulled[u][0] - pulled[it][0]))
-                <= 1e-12 * np.min(grid.plane(j).h)
-            ):
-                found = u
-                break
-        if found < 0:
-            unique.append(it)
-            found = it
-        which.append(found)
-
-    def task_of(it):
-        name, _, j, jd, interior = items[it]
-        return {
-            "src": grid.plane(j),
-            "dst": grid.plane(jd),
+    # --- Pieces and local matrices of the pairs, identical pairs once
+    which = _k2_identical_pairs(grid, pairs, pulled)
+    tasks = {
+        it: {
+            "src": grid.plane(p.j),
+            "dst": grid.plane(p.jd),
             "td": pulled[it][0],
             "od": pulled[it][1],
-            "interior": interior,
+            "interior": p.has_leg,
             "order": order,
             "max_cond": max_cond,
             "seed": it,
-            "landing": np.column_stack((maps[f"{name}_R"][j], maps[f"{name}_Z"][j])),
+            "landing": np.column_stack(
+                (maps[f"{p.name}_R"][p.j], maps[f"{p.name}_Z"][p.j])
+            ),
             "walls": None if map_walls else ~grid.interior,
         }
-
-    results = {}
+        for it, p in enumerate(pairs)
+        if which[it] == it
+    }
     t_pairs = time.time()
-    if processes > 1 and len(unique) > 1:
-        import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
-
-        with ProcessPoolExecutor(
-            max_workers=processes, mp_context=multiprocessing.get_context("fork")
-        ) as ex:
-            futures = {}
-            queue = list(unique)
-            while queue or futures:
-                while queue and len(futures) < processes:
-                    u = queue.pop(0)
-                    futures[u] = ex.submit(_k2_pair_task, task_of(u))
-                u0 = next(iter(futures))
-                results[u0] = futures.pop(u0).result()
-    else:
-        for u in unique:
-            results[u] = _k2_pair_task(task_of(u))
+    results = _k2_pair_results(tasks, processes)
     t_pairs = time.time() - t_pairs
 
     # --- Assemble in stored indices
@@ -3919,8 +4049,8 @@ def k2_divergence(
         "refine": levels,
         "max_affine_deviation": max_dev,
         "tube_volume": tube_volume,
-        "pairs": len(items),
-        "unique_pairs": len(unique),
+        "pairs": len(pairs),
+        "unique_pairs": len(tasks),
         "pieces": 0,
         "order_counts": {},
         "max_deficit_src": 0.0,
@@ -3929,7 +4059,7 @@ def k2_divergence(
         "n_deficit_dst": 0,
         "reconstruction_error": 0.0,
     }
-    for u in unique:
+    for u in tasks:
         st = results[u][2]
         for key in ("pieces", "n_deficit_src", "n_deficit_dst"):
             stats[key] += st[key]
@@ -3937,53 +4067,33 @@ def k2_divergence(
             stats[key] = max(stats[key], st[key])
         for p, c in st["order_counts"].items():
             stats["order_counts"][p] = stats["order_counts"].get(p, 0) + c
+    cells = grid.per_plane(data["cell_number"])  # (ny, n_nodes)
     for name, sign in (("forward", 1), ("backward", -1)):
-        leg_int = data[f"{name}_leg_interior_number"][:, :, 0]
-        leg_bnd = data[f"{name}_leg_boundary_number"][:, :, 0]
-        bnd_cell = data[f"{name}_cell_number"][:, :, 0]
+        leg_int = grid.per_plane(data[f"{name}_leg_interior_number"])
+        leg_bnd = grid.per_plane(data[f"{name}_leg_boundary_number"])
+        bnd_cell = grid.per_plane(data[f"{name}_cell_number"])
         n_legs = int(data[f"n_{name}_legs"])
         # Leg spacing as BOUT++: Interp_plus(dl)
-        F = (
-            data[f"{name}_weights"],
-            data[f"{name}_columns"],
-            data[f"{name}_rows"],
-        )
-        Fdl = (
-            np.add.reduceat(np.concatenate([F[0] * dl_cell[F[1]], [0.0]]), F[2][:-1])
-            if len(F[0])
-            else np.zeros(n_legs)
-        )
-        Fdl = np.where(np.diff(F[2]) > 0, Fdl, 0.0)
+        Fdl = _k2_leg_spacing(data, name, dl_cell)
         rows_all, cols_all, vals_all = [], [], []
-        for it, (nm, sg, j, jd, interior) in enumerate(items):
-            if nm != name:
+        for it, pair in enumerate(pairs):
+            if pair.name != name:
                 continue
             (Tr, Tc, Tv), (Orr, Oc, Ov), _ = results[which[it]]
-            src, dst = grid.plane(j), grid.plane(jd)
-            cells_j = cn[node_x, j]
-            cells_d = cn[node_x, jd]
-            legs_j = leg_int[node_x, j]
-            if np.any(legs_j[interior] < 0):
+            cells_j, cells_d = cells[pair.j], cells[pair.jd]
+            legs_j = leg_int[pair.j]
+            if np.any(legs_j[pair.has_leg] < 0):
                 raise AssertionError("K2: leg numbering disagrees with the hits")
             # Column scale V_tube / (dl A) per source node (interior legs)
-            A = src.dual_volumes()
+            A = grid.plane(pair.j).dual_volumes()
             dlp = 0.5 * (
-                dl_cell[cells_j] + np.where(interior, Fdl[np.maximum(legs_j, 0)], 0.0)
+                dl_cell[cells_j]
+                + np.where(pair.has_leg, Fdl[np.maximum(legs_j, 0)], 0.0)
             )
             if tube_volume == "dV":
                 V = dV_cell[cells_j]
             else:
-                y0 = grid.ycoords[j]
-                Bn, b0 = bfield(src.dof[:, 0], src.dof[:, 1], y0)
-                _, bh = bfield(
-                    maps[f"{name}_half_R"][j],
-                    maps[f"{name}_half_Z"][j],
-                    y0 + 0.5 * sign * dyj[j],
-                )
-                _, b1 = bfield(
-                    maps[f"{name}_R"][j], maps[f"{name}_Z"][j], y0 + sign * dyj[j]
-                )
-                V = A * Bn * dyj[j] * (1 / b0 + 4 / bh + 1 / b1) / 6.0
+                V = _k2_tube_volumes(grid, field, maps, pair, A)
             scale = V / (dlp * A)
             # D = sign * dV^-1 (Own - T) scale
             rows_all += [cells_j[Orr], cells_d[Tr]]
@@ -3993,17 +4103,14 @@ def k2_divergence(
                 -sign * Tv * scale[Tc] / dV_cell[cells_d[Tr]],
             ]
         # Boundary legs: the column of Div_minus / Div_plus
-        ev = grid.interior
-        for j in range(ny):
-            lb = leg_bnd[node_x, j]
-            sel = ev & (lb >= 0)
+        for j in range(grid.ny):
+            sel = grid.interior & (leg_bnd[j] >= 0)
             if not sel.any():
                 continue
-            c = cn[node_x[sel], j]
-            bc = bnd_cell[node_x[sel], j]
+            c = cells[j][sel]
             dlb = dl_cell[c]
-            rows_all += [c, bc]
-            cols_all += [lb[sel], lb[sel]]
+            rows_all += [c, bnd_cell[j][sel]]
+            cols_all += [leg_bnd[j][sel], leg_bnd[j][sel]]
             vals_all += [sign / dlb, -sign / dlb]
         r = np.concatenate(rows_all) if rows_all else np.zeros(0, int)
         c = np.concatenate(cols_all) if cols_all else np.zeros(0, int)
@@ -4012,20 +4119,8 @@ def k2_divergence(
             raise AssertionError(f"K2 {name}: invalid row or column index")
         ptr, cols, vals = _csr(total_cells, r, c, v)
         # Self-check: column conservation sum_rows dV D = 0 for every leg
-        rows = np.repeat(np.arange(total_cells), np.diff(ptr))
-        colsum = np.bincount(cols, weights=dV_cell[rows] * vals, minlength=n_legs)
-        # (scale from the entries before duplicates were merged: own-face
-        # and deposit entries in the same cell cancel when a plane maps
-        # onto itself)
-        colabs = np.bincount(c, weights=np.abs(dV_cell[r] * v), minlength=n_legs)
-        bad = np.abs(colsum) > 1e-12 * np.maximum(colabs, 1e-300)
-        if np.any(bad):
-            raise AssertionError(
-                f"K2 {name}: {int(bad.sum())} columns not conservative "
-                f"(max relative {np.max(np.abs(colsum) / np.maximum(colabs, 1e-300)):.2e})"
-            )
-        stats[f"max_column_sum_{name}"] = float(
-            np.max(np.abs(colsum) / np.maximum(colabs, 1e-300), initial=0.0)
+        stats[f"max_column_sum_{name}"] = _k2_check_conservation(
+            name, (ptr, cols, vals), (r, c, v), dV_cell, n_legs
         )
         out.update(_csr_vars(f"k2_{name}", ptr, cols, vals))
         stats[f"nnz_{name}"] = len(vals)
@@ -4230,7 +4325,7 @@ def build_grid_data(
         data[f"{name}_zt_prime"] = np.zeros(grid.shape)
         # The leg classification must agree with the sentinels
         evolving = grid.interior
-        legs = data[f"{name}_leg_interior_number"][grid.node_x[evolving], :, 0].T
+        legs = grid.per_plane(data[f"{name}_leg_interior_number"])[:, evolving]
         if not np.array_equal(legs >= 0, hit[:, evolving] == 0):
             raise AssertionError(f"{name}: leg classification disagrees with xt_prime")
     k2_stats = None
@@ -4742,7 +4837,7 @@ def add_k2_to_file(
             diff = grid.to3d(maps[f"{d}_{c}"]) - data[f"{d}_{c}"]
             if np.max(np.abs(diff[grid.node_x[ev]])) > 1e-10 * h:
                 raise ValueError(f"{d}_{c}: traced end points differ from the file")
-        legs = data[f"{d}_leg_interior_number"][grid.node_x[ev], :, 0].T
+        legs = grid.per_plane(data[f"{d}_leg_interior_number"])[:, ev]
         if not np.array_equal(legs >= 0, maps[f"{d}_hit"][:, ev] == 0):
             raise ValueError(f"{d}: leg classification differs from the file")
     k2_data, stats = k2_divergence(
