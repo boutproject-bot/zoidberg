@@ -1201,14 +1201,14 @@ class UnstructuredPoloidalGrid:
             sl = slice(start, start + block)
             part = self._lsq_block(
                 targets[sl],
-                None if eval_offsets is None else eval_offsets[sl],
-                order,
-                extra,
-                snap_tol,
-                max_cond,
-                strict,
-                weight_power,
-                nodes,
+                eval_offsets=None if eval_offsets is None else eval_offsets[sl],
+                order=order,
+                extra=extra,
+                snap_tol=snap_tol,
+                max_cond=max_cond,
+                strict=strict,
+                weight_power=weight_power,
+                nodes=nodes,
             )
             if not gradient:
                 part = part._replace(dR=None, dZ=None)
@@ -1216,11 +1216,15 @@ class UnstructuredPoloidalGrid:
         if len(parts) == 1:
             out = parts[0]
         else:
+            arrays = {
+                name: [getattr(part, name) for part in parts]
+                for name in ("inds", "value", "dR", "dZ", "at_offsets")
+            }
             out = Stencil(
-                *(
-                    None if a[0] is None else np.concatenate(a)
-                    for a in list(zip(*parts))[:5]
-                ),
+                **{
+                    name: None if a[0] is None else np.concatenate(a)
+                    for name, a in arrays.items()
+                },
                 fallback=sum(part.fallback for part in parts),
                 snapped=sum(part.snapped for part in parts),
             )
