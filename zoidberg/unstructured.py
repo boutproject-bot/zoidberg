@@ -2035,83 +2035,31 @@ def som_weights(
 # Perpendicular diffusion operator (poloidal-plane form)
 
 
-STABILITY_CHECKS = ("full", "fast")
-# Arnoldi restarts per ARPACK run of the "fast" stability check. The plane
-# operators of the test grids converge within 60-200 restarts; a run that
-# does not converge within 500 falls back to the dense eigenvalues after
-# about 7000 matrix-vector products per run
+# Arnoldi restarts per ARPACK run for planes with more than dense_limit rows:
+# one per ARPACK_ROWS_PER_RESTART rows, at least KRYLOV_MAXITER. The real
+# planes above 4096 rows converge in at most 186 restarts with 6112 rows
+# (Dommaschk 3 mm, 16 runs) and about 435 with 18708 rows (TCV-X21
+# 4e-3:1e-3), so the cap leaves a factor of 3.3 or more
 KRYLOV_MAXITER = 500
-# Arnoldi restarts per ARPACK run for planes with more than dense_limit rows
-# (the only check there, for both stability_check values): one per
-# ARPACK_ROWS_PER_RESTART rows, at least KRYLOV_MAXITER. The real planes
-# above 4096 rows converge in at most 186 restarts with 6112 rows (Dommaschk
-# 3 mm, 16 runs) and about 435 with 18708 rows (TCV-X21 4e-3:1e-3), so the
-# cap leaves a factor of 3.3 or more
 ARPACK_ROWS_PER_RESTART = 10
 # Lanczos vectors of the retry after a run that did not converge (default
 # 20); its restart cap is scaled down to the same number of products
 ARPACK_RETRY_NCV = 40
 
 
-def _check_stability_check(stability_check):
-    """ValueError unless ``stability_check`` is one of :data:`STABILITY_CHECKS`"""
-    if not (isinstance(stability_check, str) and stability_check in STABILITY_CHECKS):
-        raise ValueError(
-            f"stability_check must be one of {STABILITY_CHECKS}, "
-            f"not {stability_check!r}"
-        )
-
-
-def _max_real_eigenvalue(
-    L,
-    dense_limit=4096,
-    plane=None,
-    threshold=None,
-    stability_check="full",
-    krylov_min=512,
-    krylov_margin=1e-6,
-    krylov_maxiter=KRYLOV_MAXITER,
-):
+def _max_real_eigenvalue(L, dense_limit=4096, plane=None):
     """Largest real part of the eigenvalues of the sparse matrix ``L``,
-    relative to its infinity norm. Dense for ``n <= dense_limit`` rows,
-    ARPACK otherwise (:func:`_arpack_max_re`, for both ``stability_check``
-    values: one fully converged run, retried once). NaN with a warning
-    ("stability not verified") if neither run converges: the caller then
-    stops raising beta.
-
-    ``stability_check="full"`` (default): exactly that; ARPACK is never
-    called for ``n <= dense_limit``.
-
-    ``stability_check="fast"`` is a heuristic: with ``threshold`` (the
-    stability tolerance the caller compares with), matrices with
-    ``krylov_min < n <= dense_limit`` are screened with ARPACK first
-    (:func:`_krylov_max_re`, at most ``krylov_maxiter`` restarts per run);
-    its value is used only when it is decisive: two fully converged runs
-    from different start vectors agree, and it is at least ``krylov_margin``
-    away from ``threshold``. Otherwise the dense eigenvalues decide. It is
-    not a proof: both ARPACK runs can converge without the rightmost
-    eigenvalue when it lies to the right of eigenvalues with large
-    imaginary parts close to the imaginary axis, and the miss need not be
-    small (e.g. 600 rows, 8 pairs ``-s - 1e-4 (k/8)^2 +- 0.5i k/8`` and
-    one pair ``1e-5 + 0.2i`` with ``s = 1e-5``, or one real eigenvalue
-    ``+1e-3`` with ``s = 1e-3``, times the norm, the rest real in
-    [-1, -0.1]: both reported stable, the latter 1e-3 times the norm, i.e.
-    1e7 times the default stability tolerance, above zero; misses were
-    also seen with 16 and 32 such pairs; see test/test_stability_check.py).
-    The plane operators checked so far
-    (nearly real spectra with a gap) were all decided as by the dense
-    eigenvalues."""
-    _check_stability_check(stability_check)
+    relative to its infinity norm. Dense eigenvalues (exact) for
+    ``n <= dense_limit`` rows, ARPACK otherwise (:func:`_arpack_max_re`: one
+    fully converged run, retried once). NaN with a warning ("stability not
+    verified") if neither run converges: the caller then stops raising beta.
+    ``plane`` (index of the plane) is only a label for the warnings."""
     scale = abs(L).sum(axis=1).max()
     if scale == 0:
         return 0.0  # zero operator: marginally stable
     n = L.shape[0]
     where = "" if plane is None else f" (plane {plane})"
     if n <= dense_limit:
-        if stability_check == "fast" and threshold is not None and n > krylov_min:
-            max_re = _krylov_max_re(L, scale, krylov_margin, krylov_maxiter)
-            if max_re is not None and abs(max_re - threshold) >= krylov_margin:
-                return max_re
         ev = np.linalg.eigvals(L.toarray())
     else:
         max_re = _arpack_max_re(L, scale)
@@ -2146,7 +2094,8 @@ def _arpack_max_re(L, scale, maxiter=None, retry_ncv=None):
     matrix-vector products. Partly converged values are never used: they
     can miss the rightmost eigenvalue. None unless a run converges
     fully. Not a proof: a converged run can also miss the rightmost
-    eigenvalue (see :func:`_max_real_eigenvalue`)."""
+    eigenvalue, when it lies to the right of eigenvalues with large
+    imaginary parts close to the imaginary axis."""
     from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigs
 
     n = L.shape[0]
@@ -2175,38 +2124,6 @@ def _arpack_max_re(L, scale, maxiter=None, retry_ncv=None):
         if ev.size == 6 and np.all(np.isfinite(ev)):
             return float(np.max(ev.real)) / scale
     return None
-
-
-def _krylov_max_re(L, scale, agree, maxiter=KRYLOV_MAXITER):
-    """Largest real part of the 6 rightmost eigenvalues (ARPACK, "LR") of
-    ``L`` relative to ``scale``, from two runs with fixed, different start
-    vectors and at most ``maxiter`` restarts each (bounds the cost before
-    the dense fallback). None unless both runs converge fully and agree
-    within ``1e-3 * agree``: a partly converged run can miss the rightmost
-    eigenvalue."""
-    from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigs
-
-    n = L.shape[0]
-    rng = np.random.default_rng(20261130)
-    vals = []
-    for _ in range(2):
-        try:
-            ev = eigs(
-                L,
-                k=6,
-                which="LR",
-                v0=rng.standard_normal(n),
-                return_eigenvectors=False,
-                maxiter=maxiter,
-            )
-        except (ArpackNoConvergence, ArpackError):
-            return None
-        if ev.size < 6 or not np.all(np.isfinite(ev)):
-            return None
-        vals.append(float(np.max(ev.real)) / scale)
-    if abs(vals[0] - vals[1]) > 1e-3 * agree:
-        return None
-    return max(vals)
 
 
 def _kept_face_points(evolving, fi, fj, perp_walls):
@@ -2239,7 +2156,6 @@ def _plane_dagp(
     value_extra=4,
     evolving=None,
     perp_walls=True,
-    stability_check="full",
     plane=None,
 ):
     """Per-plane CSR blocks (local node / face-point numbering).
@@ -2263,14 +2179,10 @@ def _plane_dagp(
     with real part above ``stability_tol`` times its norm. That operator is
     the block that BOUT++ evolves: with Dirichlet walls (``evolving``: mask of
     the evolving nodes) only evolving rows and columns, without the face
-    points that :func:`dagp_unstructured` drops (``perp_walls``).
-    ``stability_check`` selects how the largest real part is computed (see
-    :func:`_max_real_eigenvalue`): ``"full"`` (default; dense eigenvalues,
-    exact, up to 4096 evolving rows, ARPACK above) or ``"fast"`` (heuristic
-    ARPACK screening for 512 to 4096 rows, with the dense eigenvalues near
-    the tolerance; it can miss an unstable eigenvalue, also one 1e-3 times
-    the norm above zero, that lies right of eigenvalues with large
-    imaginary parts near the imaginary axis).
+    points that :func:`dagp_unstructured` drops (``perp_walls``). The
+    largest real part comes from the dense eigenvalues (exact) for up to
+    4096 evolving rows and from ARPACK above (see
+    :func:`_max_real_eigenvalue`).
 
     The fits use ``num_coefs(order) + extra`` nodes (default ``extra = 16``;
     order 4 is the default from :func:`build_grid_data`).
@@ -2290,7 +2202,6 @@ def _plane_dagp(
     """
     from scipy.sparse import csr_matrix
 
-    _check_stability_check(stability_check)
     # Small meshes (e.g. the 1D test grids) cannot provide the full stencil;
     # use as many nodes as there are
     max_extra = pol.n_nodes - num_coefs(order)
@@ -2425,12 +2336,7 @@ def _plane_dagp(
                 )
                 if block:
                     grad = grad[kept][:, ev]
-                max_re = _max_real_eigenvalue(
-                    div @ grad,
-                    threshold=stability_tol,
-                    stability_check=stability_check,
-                    plane=plane,
-                )
+                max_re = _max_real_eigenvalue(div @ grad, plane=plane)
                 if (
                     not np.isfinite(max_re)  # not verified (warned)
                     or max_re <= stability_tol
@@ -2655,7 +2561,6 @@ def dagp_unstructured(
     strict=True,
     processes=1,
     perp_walls=True,
-    stability_check="full",
     **plane_options,
 ):
     """Global CSR matrices for ``FV::Div_a_Grad_perp_FCI_unstructured``.
@@ -2689,10 +2594,6 @@ def dagp_unstructured(
     ``stats["planes_computed"]`` is the number of planes computed;
     ``stats["fallback"]`` and ``stats["not_verified"]`` count those only.
 
-    ``stability_check``: ``"full"`` (default, exact) or ``"fast"``
-    (heuristic) stability check of the plane operators, see
-    :func:`_plane_dagp` and :func:`_max_real_eigenvalue`.
-
     Returns ``(matrices, stats)``. ``stats["max_re"]`` and ``stats["beta"]``
     are the largest final values over the planes. ``stats["not_verified"]``
     is the number of planes whose final stability check did not converge
@@ -2701,7 +2602,6 @@ def dagp_unstructured(
     calling process (the per-plane warnings of worker processes are not
     seen there).
     """
-    _check_stability_check(stability_check)
     interior = grid.interior
     # Planes are processed one at a time and their blocks released after use
     # (planes that share one UnstructuredPoloidalGrid, or have exactly the
@@ -2719,7 +2619,6 @@ def dagp_unstructured(
         strict=strict,
         evolving=interior,
         perp_walls=perp_walls,
-        stability_check=stability_check,
         **plane_options,
     )
     # First plane index of each distinct poloidal grid, in order of use
@@ -4066,7 +3965,6 @@ def build_grid_data(
     k2_order=2,
     k2_refine="auto",
     k2_tube_volume="auto",
-    stability_check="full",
     field_tracer=None,
     trace_processes=None,
     _stacklevel=2,
@@ -4129,24 +4027,16 @@ def build_grid_data(
     (:meth:`UnstructuredPoloidalGrid.use_centroid_dofs`): next to walls
     K2 is second order only with centroid unknowns, and Hermes-3 uses K2 by
     default when the grid file has the matrices.
-    ``stability_check`` selects the stability check of the perpendicular
-    operator (see :func:`_plane_dagp`): ``"full"`` (default) takes the
-    largest real part from the dense eigenvalues for planes with up to 4096
-    evolving nodes (exact) and from ARPACK above; ``"fast"`` screens
-    planes with 512 to 4096 evolving nodes with ARPACK first and uses the
-    dense eigenvalues only when that is not decisive (much faster for
-    planes of a few thousand nodes). ``"fast"`` is a heuristic: it can miss
-    an unstable eigenvalue (also one 1e-3 times the norm above zero) that
-    lies right of eigenvalues with large imaginary parts near the imaginary
-    axis (then the written beta may be too small); the plane operators
-    checked so far were all decided as with ``"full"``.
+    The stability check of the perpendicular operator (see
+    :func:`_plane_dagp`) takes the largest real part from the dense
+    eigenvalues for planes with up to 4096 evolving nodes (exact) and from
+    ARPACK above.
     ``field_tracer``: the field-line tracer of the maps and of K2 (``None``,
     the default: ``fieldtracer.FieldTracer(field)``; e.g. an exact
     analytic tracer for tests); the interface is described in
     :func:`trace_maps`. ``field`` is still needed for the metric and the
     magnetic field.
     """
-    _check_stability_check(stability_check)
     grid._check_placement()
     _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, _stacklevel + 1)
     maps = trace_maps(
@@ -4178,7 +4068,6 @@ def build_grid_data(
         value_order=value_order,
         processes=processes,
         perp_walls=perp_walls,
-        stability_check=stability_check,
     )
     data = {}
     data.update(slab_metric(grid, field, maps))
