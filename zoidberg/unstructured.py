@@ -451,6 +451,16 @@ def _gmsh_mesh(
     return points, index, walls
 
 
+def _drop_trees(pol):
+    """Drop the search trees of the plane ``pol`` (of its unknowns and of
+    its triangle centroids), which depend on the positions of the unknowns,
+    the triangles and the scaling ``pol.h``."""
+    pol._kdtree = None
+    for attr in ("_centroid_tree", "_centroids", "_centroid_buckets"):
+        if hasattr(pol, attr):
+            delattr(pol, attr)
+
+
 class UnstructuredPoloidalGrid:
     """A triangulated poloidal plane.
 
@@ -811,10 +821,7 @@ class UnstructuredPoloidalGrid:
         """
         self.centroid_dofs = bool(enable)
         self._dof = None
-        self._kdtree = None
-        for attr in ("_centroid_tree", "_centroids", "_centroid_buckets"):
-            if hasattr(self, attr):
-                delattr(self, attr)
+        _drop_trees(self)
         return self
 
     def minimum_image(self, d):
@@ -925,11 +932,8 @@ class UnstructuredPoloidalGrid:
 
     def _invalidate(self):
         self._faces = None
-        self._kdtree = None
         self._dof = None
-        for attr in ("_centroid_tree", "_centroids", "_centroid_buckets"):
-            if hasattr(self, attr):
-                delattr(self, attr)
+        _drop_trees(self)
 
     def dual_centroid_offsets(self):
         """Offset of each node from the centroid of its dual cell."""
@@ -1852,12 +1856,7 @@ def trace_maps(
                         on_wall = np.zeros(target.n_nodes, dtype=bool)
                         on_wall[wall_nodes] = True
                         sub = copy.copy(target)
-                        for key in (
-                            "_centroid_tree",
-                            "_centroids",
-                            "_centroid_buckets",
-                        ):
-                            sub.__dict__.pop(key, None)
+                        _drop_trees(sub)  # those of all triangles
                         sub.triangles = target.triangles[
                             ~on_wall[target.triangles].any(axis=1)
                         ]
@@ -2135,12 +2134,7 @@ def _kept_face_points(evolving, fi, fj, perp_walls):
     return evolving[fi] & evolving[fj]
 
 
-def _drop_trees(pol):
-    """Drop the search trees of ``pol``, which depend on its scaling ``pol.h``."""
-    pol._kdtree = None
-    for attr in ("_centroid_tree", "_centroids", "_centroid_buckets"):
-        if hasattr(pol, attr):
-            delattr(pol, attr)
+
 
 
 def _plane_dagp(
@@ -3187,10 +3181,10 @@ def _k2_reconstruction(pol, candidates, order, max_cond=1e6):
         dup = np.zeros(node.shape, dtype=bool)
         # a point is a duplicate if its node appeared earlier in the row
         # (rows are sorted by distance, so the first is the nearest image)
-        order = np.argsort(node, axis=1, kind="stable")
+        by_node = np.argsort(node, axis=1, kind="stable")
         same = np.zeros(node.shape, dtype=bool)
         same[:, 1:] = srt[:, 1:] == srt[:, :-1]
-        np.put_along_axis(dup, order, same, axis=1)
+        np.put_along_axis(dup, by_node, same, axis=1)
         dup |= node == np.arange(nc)[:, None]
         n_ok = np.sum(~dup, axis=1)
         if np.all(n_ok >= kmax) or kq == len(big):
