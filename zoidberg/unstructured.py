@@ -98,14 +98,16 @@ Geometry and maps
     BOUT++ puts the points with ``xt_prime`` below ``xstart`` into its inner
     parallel boundary regions (``par_fwd_xin``, ``par_bkwd_xin``) and the
     others into the outer ones (``par_fwd_xout``, ``par_bkwd_xout``). Code
-    that selects parallel boundaries with the options ``mesh:lower_y`` and
-    ``mesh:upper_y`` (BOUT++ ``YBoundary``, e.g. the Hermes-3 sheath
-    boundaries) gets, on FCI grids, the outer regions with ``lower_y`` and
-    the inner ones with ``upper_y``, each in both directions along the
-    field: ``lower_y`` = hits on the outer wall (``xt_prime = nx``),
-    ``upper_y`` = hits on the inner wall (``xt_prime = -1``), not the lower
-    and upper end in y. Which wall is inner and which outer: see
-    :func:`trace_maps`.
+    that takes its parallel boundaries from BOUT++'s ``YBoundary``
+    (``Coordinates::getYBoundary``, e.g. the Hermes-3 sheath boundaries)
+    selects them on FCI grids with the options ``mesh:outer_x`` (default
+    true) and ``mesh:inner_x`` (default **false**), each for both
+    directions along the field; ``mesh:lower_y`` and ``mesh:upper_y`` are
+    only read on meshes that are not FCI. So the hits on the outer wall
+    (``xt_prime = nx``) are in ``YBoundary`` by default, and the hits on
+    the inner wall (``xt_prime = -1``) only with ``mesh:inner_x = true``
+    (as in the Hermes-3 test ``wall-hits-fci-unstructured``). Which wall is
+    inner and which outer: see :func:`trace_maps`.
 
 Parallel operators (support operator method, read by ``PetscOperators``)
     These use the same names and numbering scheme as
@@ -1660,8 +1662,9 @@ def trace_maps(
     otherwise on the outer wall if R is above the mesh centre (the mean R
     of the nodes), and past the end of a domain that is not periodic in y
     (or with ``walls_y``) always on the outer wall. In the grid file the
-    side is the sentinel ``xt_prime`` (-1 inner, ``nx`` outer); in BOUT++
-    ``mesh:upper_y`` selects the inner and ``mesh:lower_y`` the outer hits
+    side is the sentinel ``xt_prime`` (-1 inner, ``nx`` outer); BOUT++'s
+    ``YBoundary`` has the outer hits by default (``mesh:outer_x``) and the
+    inner hits only with ``mesh:inner_x = true``
     (see the module docstring, "Geometry and maps"). End points
     within about ``domain_tol`` node spacings outside the mesh count as
     inside (their stencils extrapolate slightly), so that round-off at the
