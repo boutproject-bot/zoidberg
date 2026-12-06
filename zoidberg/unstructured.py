@@ -2020,11 +2020,9 @@ def som_weights(
                 f"{name}_leg_interior_number": interior_leg,
                 f"{name}_leg_boundary_number": boundary_leg,
                 f"{name}_leg_weights": np.ones(n_legs),
-                f"{name}_rows": ptr,
-                f"{name}_columns": cols,
-                f"{name}_weights": wts,
             }
         )
+        result.update(_csr_vars(name, ptr, cols, wts))
     return result, stats
 
 
@@ -2443,38 +2441,41 @@ def _plane_dagp(
 
 
 def _csr(n_rows, row_idx, col_idx, vals):
-    """CSR arrays with sorted, unique columns in each row.
+    """CSR arrays ``(ptr, cols, vals)`` of the entries ``vals`` at
+    ``(row_idx, col_idx)``, with sorted, unique columns in each row.
 
-    Duplicate (row, column) entries are summed: BOUT++ inserts the entries
-    into PETSc with INSERT_VALUES, which would keep only one of them.
+    Duplicate (row, column) entries are summed, in the order given: BOUT++
+    inserts the entries into PETSc with INSERT_VALUES, which would keep
+    only one of them.
     """
     row_idx, col_idx = np.asarray(row_idx), np.asarray(col_idx)
-    new = None
-    if len(row_idx) and row_idx.min() >= 0 and col_idx.min() >= 0:
-        # One stable sort of the combined key (row, column) gives the
-        # permutation of np.lexsort((col_idx, row_idx)), so duplicates are
-        # summed in the same order
-        n_cols = int(col_idx.max()) + 1
-        if (int(row_idx.max()) + 1) * n_cols < 2**62:
-            key = row_idx.astype(np.int64) * n_cols + col_idx
-            order = np.argsort(key, kind="stable")
-            key = key[order]
-            new = np.ones(len(key), dtype=bool)
-            new[1:] = key[1:] != key[:-1]
-    if new is None:
-        order = np.lexsort((col_idx, row_idx))
-    row_idx, col_idx, vals = row_idx[order], col_idx[order], vals[order]
     if len(row_idx):
-        if new is None:
-            new = np.ones(len(row_idx), dtype=bool)
-            new[1:] = (row_idx[1:] != row_idx[:-1]) | (col_idx[1:] != col_idx[:-1])
-        group = np.cumsum(new) - 1
-        vals = np.bincount(group, weights=vals)
-        row_idx, col_idx = row_idx[new], col_idx[new]
+        if row_idx.min() < 0 or col_idx.min() < 0:
+            raise ValueError("_csr: negative row or column index")
+        # One stable sort by (row, column): the duplicates stay in the order
+        # given, which fixes the order of their sum
+        n_cols = int(col_idx.max()) + 1
+        key = row_idx.astype(np.int64) * n_cols + col_idx
+        order = np.argsort(key, kind="stable")
+        key = key[order]
+        new = np.ones(len(key), dtype=bool)
+        new[1:] = key[1:] != key[:-1]
+        vals = np.bincount(np.cumsum(new) - 1, weights=vals[order])
+        row_idx, col_idx = row_idx[order][new], col_idx[order][new]
     ptr = np.zeros(n_rows + 1, dtype=int)
     # (a row index >= n_rows gives an error)
     np.cumsum(np.bincount(row_idx, minlength=n_rows), out=ptr[1:])
     return ptr, col_idx.astype(int), vals
+
+
+def _csr_vars(prefix, ptr, cols, vals, ncols=None):
+    """The grid variables of a CSR matrix: ``<prefix>_rows`` (the row
+    pointer), ``<prefix>_columns``, ``<prefix>_weights`` and, with
+    ``ncols``, ``<prefix>_ncols``."""
+    out = {f"{prefix}_rows": ptr, f"{prefix}_columns": cols, f"{prefix}_weights": vals}
+    if ncols is not None:
+        out[f"{prefix}_ncols"] = ncols
+    return out
 
 
 def _same_data(x, y):
@@ -2746,11 +2747,7 @@ def dagp_unstructured(
         "flowR": (fr, fc, fR, total_cells, n_fp_total),
         "flowZ": (fr, fc, fZ, total_cells, n_fp_total),
     }.items():
-        ptr, cols, vals = build(r, c, v, nrow)
-        out[f"dagp_us_{name}_rows"] = ptr
-        out[f"dagp_us_{name}_columns"] = cols
-        out[f"dagp_us_{name}_weights"] = vals
-        out[f"dagp_us_{name}_ncols"] = ncol
+        out.update(_csr_vars(f"dagp_us_{name}", *build(r, c, v, nrow), ncols=ncol))
     out["dagp_us_volume"] = grid.to3d(volume)
     return out, stats
 
@@ -3877,9 +3874,7 @@ def k2_divergence(
         stats[f"max_column_sum_{name}"] = float(
             np.max(np.abs(colsum) / np.maximum(colabs, 1e-300), initial=0.0)
         )
-        out[f"k2_{name}_rows"] = ptr
-        out[f"k2_{name}_columns"] = cols
-        out[f"k2_{name}_weights"] = vals
+        out.update(_csr_vars(f"k2_{name}", ptr, cols, vals))
         stats[f"nnz_{name}"] = len(vals)
     out["k2_order"] = int(order)
     out["k2_version"] = K2_VERSION
