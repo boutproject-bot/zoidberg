@@ -3451,3 +3451,176 @@ def test_field_tracer_used_by_k2(tmp_path):
     with DataFile(path) as f:
         for key in ("k2_forward_weights", "k2_backward_columns"):
             assert np.array_equal(f[key], ref[key]), key
+
+
+# ----------------------------------------------------------------------
+# Field-line tracing in worker processes (trace_processes)
+
+
+class _Swirl(zbfield.MagneticField):
+    def Bxfunc(self, x, z, phi):
+        return 0.3 * np.sin(3 * z + phi)
+
+    def Bzfunc(self, x, z, phi):
+        return 0.2 * np.cos(2 * x - phi) + 0.1 * x
+
+
+class _SubTracer(us.fieldtracer.FieldTracer):
+    pass
+
+
+@pytest.mark.parametrize("n", [1, 999, 1000, 1999, 2000, 2001, 2999, 3000, 4567])
+def test_trace_spans_are_the_tracer_chunks(n, monkeypatch):
+    # The spans are the chunks that FieldTracer.follow_field_lines
+    # integrates with one odeint call each (pinned here by recording the
+    # odeint calls), and a call with the points of one span is one odeint call
+    tracer = us.fieldtracer.FieldTracer(_Swirl())
+    spans = us._trace_spans(tracer, n)
+    assert spans[0][0] == 0 and spans[-1][1] == n
+    assert all(lo < hi for lo, hi in spans)
+    assert [lo for lo, _ in spans[1:]] == [hi for _, hi in spans[:-1]]
+    assert len(spans) == max(1, n // 1000)
+    sizes = []
+
+    def odeint(func, position, y_values, **kwargs):
+        sizes.append(len(position) // 2)
+        return np.tile(position, (len(y_values), 1))
+
+    monkeypatch.setattr(us.fieldtracer, "odeint", odeint)
+    x = np.linspace(1.0, 2.0, n)
+    tracer.follow_field_lines(x, x, [0.0, 0.1])
+    assert sizes == [hi - lo for lo, hi in spans]
+    for lo, hi in spans:
+        sizes.clear()
+        tracer.follow_field_lines(x[lo:hi], x[lo:hi], [0.0, 0.1])
+        assert sizes == [hi - lo]
+    # Other tracers (also subclasses) are called once with all points
+    for other in (_SubTracer(_Swirl()), _SpiralTracer()):
+        assert us._trace_spans(other, n) == [(0, n)]
+
+
+def test_trace_spans_same_bits():
+    # Traced span by span: the bits of one call with all points
+    tracer = us.fieldtracer.FieldTracer(_Swirl())
+    rng = np.random.default_rng(7)
+    points = rng.uniform(1.0, 2.0, (2345, 2))
+    ys = [0.0, 0.2, 0.4]
+    spans = us._trace_spans(tracer, len(points))
+    assert len(spans) == 2
+    whole = us._trace_maps_task(points, ys, (tracer, 1e-10))
+    parts = [us._trace_maps_task(points[lo:hi], ys, (tracer, 1e-10)) for lo, hi in spans]
+    assert np.concatenate(parts, axis=1).tobytes() == whole.tobytes()
+
+
+@pytest.fixture
+def pool_sizes(monkeypatch):
+    """max_workers of every worker pool created, in order"""
+    import concurrent.futures
+
+    sizes = []
+
+    class Recording(concurrent.futures.ProcessPoolExecutor):
+        def __init__(self, max_workers=None, **kwargs):
+            sizes.append(max_workers)
+            super().__init__(max_workers=max_workers, **kwargs)
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", Recording)
+    return sizes
+
+
+def test_trace_maps_chunks_in_processes(pool_sizes, monkeypatch):
+    # More than 2000 nodes per plane: the chunks of a plane are traced in
+    # separate tasks, with the same bits as on one process
+    pol = us.UnstructuredPoloidalGrid.slab(
+        50, 44, 1.0, 1.0, R0=1.5, jitter=0.2, periodic_R=False, periodic_Z=True, seed=5
+    )
+    grid = us.UnstructuredGrid(pol, np.array([0.0]), 0.4)
+    field = _Swirl()
+    one = us.trace_maps(grid, field)
+    assert pool_sizes == []
+    n_tasks = []
+    spans = us._trace_spans
+    monkeypatch.setattr(
+        us, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
+    )
+    three = us.trace_maps(grid, field, processes=3)
+    assert pool_sizes == [3] and n_tasks == [2, 2]
+    assert sorted(one) == sorted(three)
+    for key in one:
+        assert one[key].dtype == three[key].dtype
+        assert one[key].tobytes() == three[key].tobytes(), key
+
+
+def _trace_processes_grid(**kwargs):
+    planes = [
+        us.UnstructuredPoloidalGrid.slab(
+            14, 14, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
+        )
+        for j in range(3)
+    ]
+    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
+    return us.make_unstructured_grid(
+        None, planes, field, ny=3, Ly=1.0, k2=True, dirichlet_walls=False, **kwargs
+    )[1]
+
+
+def test_trace_processes(pool_sizes, monkeypatch):
+    # trace_processes: the workers of the tracing (maps, K2), separate from
+    # processes (dagp planes, K2 plane pairs); default: processes. The data
+    # do not depend on either
+    assert inspect.signature(us.build_grid_data).parameters["trace_processes"].default is None
+    assert inspect.signature(us.k2_divergence).parameters["trace_processes"].default is None
+    ref = _trace_processes_grid()
+    assert pool_sizes == []
+    n_tasks = []
+    spans = us._trace_spans
+    monkeypatch.setattr(
+        us, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
+    )
+    for kwargs, expected in (
+        ({"trace_processes": 3}, [3, 3]),  # maps, K2 traces
+        ({"processes": 2, "trace_processes": 3}, [3, 2, 3, 2]),  # + dagp, K2 pairs
+        ({"processes": 2}, [2, 2, 2, 2]),
+        ({"processes": 2, "trace_processes": 1}, [2, 2]),
+    ):
+        pool_sizes.clear()
+        n_tasks.clear()
+        data = _trace_processes_grid(**kwargs)
+        assert pool_sizes == expected, kwargs
+        # 3 planes, 2 directions: the maps in one task each (fewer than 2000
+        # nodes), the K2 traces in more than one task each
+        if kwargs.get("trace_processes") != 1:
+            assert n_tasks[:6] == [1] * 6 and len(n_tasks) == 12, kwargs
+            assert min(n_tasks[6:]) > 1, kwargs
+        assert data.keys() == ref.keys()
+        for key in ref:
+            a, b = np.asarray(ref[key]), np.asarray(data[key])
+            assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), (kwargs, key)
+
+
+def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
+    # A custom tracer is called once per plane and direction, also in the
+    # trace workers (which inherit it): identical grids
+    _, exact, _ = _spiral_grid(field_tracer=_SpiralTracer())
+    _, ref, _ = us.make_test_grid("bout_mms", 8, k2=True)
+    assert pool_sizes == []
+    n_tasks = []
+    spans = us._trace_spans
+    monkeypatch.setattr(
+        us, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
+    )
+    _, forked, _ = _spiral_grid(field_tracer=_SpiralTracer(), trace_processes=2)
+    assert pool_sizes == [2] and n_tasks == [1] * (2 * _SPIRAL_NY)
+    for key in exact:
+        np.testing.assert_array_equal(np.asarray(forked[key]), np.asarray(exact[key]))
+    # Maps and K2
+    pool_sizes.clear()
+    n_tasks.clear()
+    grid, field = us.family_grid("bout_mms", 8)
+    _, data, _ = us.make_test_grid(
+        "bout_mms", 8, k2=True, field_tracer=_RecordingTracer(field), trace_processes=2
+    )
+    assert pool_sizes == [2, 2] and n_tasks == [1] * (4 * grid.ny)
+    assert data.keys() == ref.keys()
+    for key in ref:
+        np.testing.assert_array_equal(np.asarray(data[key]), np.asarray(ref[key]))

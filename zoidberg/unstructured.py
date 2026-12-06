@@ -1631,6 +1631,23 @@ class UnstructuredGrid:
 _TRACE_MAPS = None  # (tracer, rtol) inherited by the trace_maps workers
 
 
+def _trace_spans(tracer, n):
+    """Index ranges ``(lo, hi)`` of ``n`` start points that can be traced by
+    separate calls of ``tracer.follow_field_lines`` with the same results as
+    one call with all points: the chunks that
+    :meth:`fieldtracer.FieldTracer.follow_field_lines` forms itself
+    (``np.array_split`` into ``int(n / 1000)`` pieces, each integrated by
+    one ``odeint`` call; a piece has 1000 to 1500 points, so a call with
+    one piece does not split it again). Every ``odeint`` call is therefore
+    unchanged. One range with all points for any other tracer (also
+    subclasses, which may couple the points differently)."""
+    if type(tracer) is not fieldtracer.FieldTracer or n < 2000:
+        return [(0, n)]
+    sizes = [len(c) for c in np.array_split(np.arange(n), int(n / 1000))]
+    bounds = np.concatenate([[0], np.cumsum(sizes)]).tolist()
+    return list(itertools.pairwise(bounds))
+
+
 def _trace_maps_task(points, ys, trace=None):
     """Positions in the planes at ``ys`` of the points of the plane at
     ``ys[0]`` (``trace`` = (tracer, rtol), by default the inherited
@@ -1675,9 +1692,12 @@ def trace_maps(
     the parallel boundary takes them instead of an extrapolation next to the
     wall.
 
-    ``processes > 1`` traces the planes and directions in that many worker
-    processes; each plane is traced with the same call as on one process,
-    so the results are identical.
+    ``processes > 1`` traces in that many worker processes: with the
+    default tracer one task per chunk of points that the tracer integrates
+    together (see :func:`_trace_spans`; the integrator calls are the same as
+    on one process), with a ``field_tracer`` one task per plane and
+    direction (the same call as on one process). The results are identical
+    to those on one process.
 
     ``field_tracer``: the field-line tracer; ``None`` (default) uses
     ``fieldtracer.FieldTracer(field)``. Any object with the method
@@ -1708,7 +1728,8 @@ def trace_maps(
         for sign in (+1, -1)
         for j in range(ny)
     ]
-    if processes > 1 and len(tasks) > 1:
+    spans = [_trace_spans(tracer, len(points)) for points, _ in tasks]
+    if processes > 1 and sum(len(s) for s in spans) > 1:
         import multiprocessing
         from concurrent.futures import ProcessPoolExecutor
 
@@ -1718,8 +1739,13 @@ def trace_maps(
             with ProcessPoolExecutor(
                 max_workers=processes, mp_context=multiprocessing.get_context("fork")
             ) as ex:
-                futures = [ex.submit(_trace_maps_task, *task) for task in tasks]
-                traces = [f.result() for f in futures]
+                futures = [
+                    [ex.submit(_trace_maps_task, points[lo:hi], ys) for lo, hi in s]
+                    for (points, ys), s in zip(tasks, spans)
+                ]
+                traces = [
+                    np.concatenate([f.result() for f in fs], axis=1) for fs in futures
+                ]
         finally:
             _TRACE_MAPS = None
     else:
@@ -3371,6 +3397,7 @@ def k2_divergence(
     pullback=None,
     map_walls=True,
     field_tracer=None,
+    trace_processes=None,
 ):
     """Flux-reconstructed conservative parallel half-divergences ("K2").
 
@@ -3445,6 +3472,12 @@ def k2_divergence(
     :func:`trace_maps`, here with ``ycoords = [y0, y1]``).
     ``processes``: worker processes, one plane pair at a time. Identical plane pairs (same meshes, legs and
     pulled-back vertices to 1e-12 node spacings) are computed once.
+    ``trace_processes``: worker processes of the field-line tracing
+    (``None``, the default: ``processes``), which need little memory: with
+    the default tracer one task per chunk of points that the tracer
+    integrates together, with a ``field_tracer`` one task per plane and
+    direction (as :func:`trace_maps`). The result does not depend on
+    ``processes`` and ``trace_processes``.
 
     Always-on self-checks (``AssertionError``): the pieces do not overlap
     (area sums at most the source and destination cell areas, 1e-12
@@ -3567,10 +3600,22 @@ def k2_divergence(
     levels_traced = 1 if refine == "auto" else int(refine)
     pulled = []
     max_dev = 0.0
-    # The traces of the items are independent: in parallel if processes > 1
-    # (fork, so that the tracer is inherited rather than pickled)
+    # The traces of the items, and of the chunks of points that the default
+    # tracer integrates together, are independent: in parallel if
+    # trace_processes > 1 (fork, so that the tracer is inherited rather than
+    # pickled)
     traced_items = [None] * len(items)
-    if processes > 1 and pullback is None and len(items) > 1:
+    if trace_processes is None:
+        trace_processes = processes
+    spans = []
+    if trace_processes > 1 and pullback is None:
+        spans = [
+            _trace_spans(
+                tracer, len(dest_triangles(grid.plane(jd), levels_traced)[2])
+            )
+            for _, _, _, jd, _ in items
+        ]
+    if sum(len(s) for s in spans) > 1:
         import multiprocessing
         from concurrent.futures import ProcessPoolExecutor
 
@@ -3578,18 +3623,24 @@ def k2_divergence(
         _K2_TRACE = (tracer, rtol)
         try:
             with ProcessPoolExecutor(
-                max_workers=processes, mp_context=multiprocessing.get_context("fork")
+                max_workers=trace_processes,
+                mp_context=multiprocessing.get_context("fork"),
             ) as ex:
                 futures = [
-                    ex.submit(
-                        _k2_trace_task,
-                        dest_triangles(grid.plane(jd), levels_traced)[2],
-                        grid.ycoords[j] + sign * dyj[j],
-                        grid.ycoords[j],
-                    )
-                    for _, sign, j, jd, _ in items
+                    [
+                        ex.submit(
+                            _k2_trace_task,
+                            dest_triangles(grid.plane(jd), levels_traced)[2][lo:hi],
+                            grid.ycoords[j] + sign * dyj[j],
+                            grid.ycoords[j],
+                        )
+                        for lo, hi in s
+                    ]
+                    for (_, sign, j, jd, _), s in zip(items, spans)
                 ]
-                traced_items = [f.result() for f in futures]
+                traced_items = [
+                    np.concatenate([f.result() for f in fs]) for fs in futures
+                ]
         finally:
             _K2_TRACE = None
     for it, (name, sign, j, jd, interior) in enumerate(items):
@@ -3876,6 +3927,7 @@ def build_grid_data(
     k2_tube_volume="auto",
     stability_check="full",
     field_tracer=None,
+    trace_processes=None,
     _stacklevel=2,
 ):
     """Compute every variable of the grid-file contract. Returns
@@ -3920,6 +3972,13 @@ def build_grid_data(
     tracing of the maps (see :func:`trace_maps`) and the perpendicular
     operator of the planes (see :func:`dagp_unstructured`; each worker holds
     one plane, about 0.3 GB for a 7000-node gmsh plane).
+    ``trace_processes`` is the number of worker processes of the field-line
+    tracing alone (the maps and K2; ``None``, the default: ``processes``).
+    The tracing needs little memory per worker and, with the default
+    tracer, uses any number of workers (see :func:`trace_maps`), so
+    ``trace_processes`` can be the number of cores while ``processes``
+    (planes of the perpendicular operator and K2 plane pairs in memory at a
+    time) stays small. The grid data do not depend on either number.
     ``k2=True`` also computes the flux-reconstructed conservative
     parallel half-divergences ``k2_*`` (see :func:`k2_divergence`) with
     reconstruction order ``k2_order`` (2 = quadratic, 1 = linear),
@@ -3955,7 +4014,7 @@ def build_grid_data(
         rtol=rtol,
         domain_tol=domain_tol,
         near_wall_hits=near_wall_hits,
-        processes=processes,
+        processes=processes if trace_processes is None else trace_processes,
         field_tracer=field_tracer,
     )
     som, som_stats = som_weights(
@@ -4027,6 +4086,7 @@ def build_grid_data(
             processes=processes,
             map_walls=map_walls,
             field_tracer=field_tracer,
+            trace_processes=trace_processes,
         )
         data.update(k2_data)
     data["unstructured"] = 1
