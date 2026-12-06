@@ -1648,6 +1648,17 @@ def _trace_spans(tracer, n):
     return list(itertools.pairwise(bounds))
 
 
+def _concatenated_results(futures, axis=0):
+    """The results of each list of futures of ``futures``, concatenated
+    along ``axis``. ``futures`` is emptied on the way, so that the results
+    of the tasks do not stay alive beside the concatenated copies."""
+    out = []
+    while futures:
+        chunks = [f.result() for f in futures.pop(0)]
+        out.append(np.concatenate(chunks, axis=axis))
+    return out
+
+
 def _trace_maps_task(points, ys, trace=None):
     """Positions in the planes at ``ys`` of the points of the plane at
     ``ys[0]`` (``trace`` = (tracer, rtol), by default the inherited
@@ -1743,9 +1754,7 @@ def trace_maps(
                     [ex.submit(_trace_maps_task, points[lo:hi], ys) for lo, hi in s]
                     for (points, ys), s in zip(tasks, spans)
                 ]
-                traces = [
-                    np.concatenate([f.result() for f in fs], axis=1) for fs in futures
-                ]
+                traces = _concatenated_results(futures, axis=1)
         finally:
             _TRACE_MAPS = None
     else:
@@ -3610,9 +3619,7 @@ def k2_divergence(
     spans = []
     if trace_processes > 1 and pullback is None:
         spans = [
-            _trace_spans(
-                tracer, len(dest_triangles(grid.plane(jd), levels_traced)[2])
-            )
+            _trace_spans(tracer, len(dest_triangles(grid.plane(jd), levels_traced)[2]))
             for _, _, _, jd, _ in items
         ]
     if sum(len(s) for s in spans) > 1:
@@ -3638,15 +3645,14 @@ def k2_divergence(
                     ]
                     for (_, sign, j, jd, _), s in zip(items, spans)
                 ]
-                traced_items = [
-                    np.concatenate([f.result() for f in fs]) for fs in futures
-                ]
+                traced_items = _concatenated_results(futures)
         finally:
             _K2_TRACE = None
     for it, (name, sign, j, jd, interior) in enumerate(items):
         dst = grid.plane(jd)
         td, od, verts, inv = dest_triangles(dst, levels_traced)
         end = traced_items[it] if traced_items[it] is not None else pull(verts, j, sign)
+        traced_items[it] = None  # (not needed again: not kept for the pair stage)
         disp = end - verts
         tdp = td + disp[inv].reshape(td.shape)
         if refine == "auto":

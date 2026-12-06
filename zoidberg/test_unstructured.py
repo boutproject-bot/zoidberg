@@ -3508,7 +3508,9 @@ def test_trace_spans_same_bits():
     spans = us._trace_spans(tracer, len(points))
     assert len(spans) == 2
     whole = us._trace_maps_task(points, ys, (tracer, 1e-10))
-    parts = [us._trace_maps_task(points[lo:hi], ys, (tracer, 1e-10)) for lo, hi in spans]
+    parts = [
+        us._trace_maps_task(points[lo:hi], ys, (tracer, 1e-10)) for lo, hi in spans
+    ]
     assert np.concatenate(parts, axis=1).tobytes() == whole.tobytes()
 
 
@@ -3568,8 +3570,8 @@ def test_trace_processes(pool_sizes, monkeypatch):
     # trace_processes: the workers of the tracing (maps, K2), separate from
     # processes (dagp planes, K2 plane pairs); default: processes. The data
     # do not depend on either
-    assert inspect.signature(us.build_grid_data).parameters["trace_processes"].default is None
-    assert inspect.signature(us.k2_divergence).parameters["trace_processes"].default is None
+    for func in (us.build_grid_data, us.k2_divergence):
+        assert inspect.signature(func).parameters["trace_processes"].default is None
     ref = _trace_processes_grid()
     assert pool_sizes == []
     n_tasks = []
@@ -3624,3 +3626,84 @@ def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
     assert data.keys() == ref.keys()
     for key in ref:
         np.testing.assert_array_equal(np.asarray(data[key]), np.asarray(ref[key]))
+
+
+def test_trace_processes_many_chunks(monkeypatch):
+    # K2 traces in 4 chunks per plane and direction, in 3 workers: the
+    # chunks are put together in order
+    planes = [
+        us.UnstructuredPoloidalGrid.slab(
+            20, 20, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
+        )
+        for j in range(2)
+    ]
+    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
+    options = {"ny": 2, "Ly": 1.0, "k2": True, "dirichlet_walls": False}
+    _, ref, _ = us.make_unstructured_grid(None, planes, field, **options)
+    n_tasks = []
+    spans = us._trace_spans
+    monkeypatch.setattr(
+        us, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
+    )
+    _, data, _ = us.make_unstructured_grid(
+        None, planes, field, trace_processes=3, **options
+    )
+    assert n_tasks == [1] * 4 + [4] * 4
+    assert data.keys() == ref.keys()
+    for key in ref:
+        a, b = np.asarray(ref[key]), np.asarray(data[key])
+        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), key
+
+
+def test_concatenated_results_releases_tasks():
+    # The task results are dropped as they are concatenated
+    import weakref
+    from concurrent.futures import Future
+
+    class Result(np.ndarray):  # (plain arrays cannot be weakly referenced)
+        pass
+
+    futures, alive = [], []
+    for item in range(3):
+        futures.append([])
+        for chunk in range(2):
+            a = np.full((2, 3 + chunk, 2), 10.0 * item + chunk).view(Result)
+            alive.append(weakref.ref(a))
+            f = Future()
+            f.set_result(a)
+            futures[-1].append(f)
+    del a, f
+    out = us._concatenated_results(futures, axis=1)
+    assert futures == [] and all(r() is None for r in alive)
+    assert [o.shape for o in out] == [(2, 7, 2)] * 3
+    for item, o in enumerate(out):
+        assert np.all(o[:, :3] == 10.0 * item) and np.all(o[:, 3:] == 10.0 * item + 1)
+
+
+def test_k2_pullback_is_not_traced_in_workers(pool_sizes):
+    # With a pullback the traces are not computed (also not in trace
+    # workers): a pullback that calls the tracer gives the traced matrices
+    grid, field = us.family_grid("bout_mms", 8)
+    data, _ = us.build_grid_data(grid, field, k2=False)
+    maps = us.trace_maps(grid, field)
+    ref, _ = us.k2_divergence(grid, field, maps, data)
+    tracer = us.fieldtracer.FieldTracer(field)
+    dy = grid.dy()
+    calls = []
+
+    def pullback(R, Z, j, sign):
+        calls.append((j, sign))
+        y0 = grid.ycoords[j] + sign * dy[j]
+        end = us._k2_trace_task(
+            np.column_stack([R, Z]), y0, grid.ycoords[j], (tracer, 1e-10)
+        )
+        return end[:, 0], end[:, 1]
+
+    k2, _ = us.k2_divergence(
+        grid, field, maps, data, pullback=pullback, trace_processes=2
+    )
+    assert pool_sizes == []
+    assert sorted(calls) == sorted((j, s) for j in range(grid.ny) for s in (1, -1))
+    assert k2.keys() == ref.keys()
+    for key in ref:
+        np.testing.assert_array_equal(np.asarray(k2[key]), np.asarray(ref[key]))
