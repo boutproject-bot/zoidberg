@@ -2751,6 +2751,8 @@ def _csr(n_rows, row_idx, col_idx, vals):
         # One stable sort by (row, column): the duplicates stay in the order
         # given, which fixes the order of their sum
         n_cols = int(col_idx.max()) + 1
+        if (int(row_idx.max()) + 1) * n_cols >= 2**63:
+            raise ValueError("_csr: too many rows times columns for a 64-bit key")
         key = row_idx.astype(np.int64) * n_cols + col_idx
         order = np.argsort(key, kind="stable")
         key = key[order]
