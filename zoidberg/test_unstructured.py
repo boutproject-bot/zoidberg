@@ -3091,3 +3091,42 @@ def test_stabilisation_two_point_weights(cylindrical, centroid_dofs):
     assert np.array_equal(block["fi"][-n_faces:], i)
     assert np.array_equal(block["fj"][-n_faces:], j)
 
+
+@pytest.mark.parametrize(
+    "dirichlet_walls, perp_walls", [(False, True), (True, True), (True, False)]
+)
+def test_facepoint_owner_is_a_cell_of_the_face(dirichlet_walls, perp_walls):
+    # CODE-REVIEW-1 B3: dagp_us_facepoint_owner is the stored cell number of
+    # a cell of the face: of the evolving node at a wall face, of the
+    # lower-numbered node between two evolving nodes. The cells of a face
+    # point are read from its column of the divergence matrix (one entry
+    # per evolving cell of the face)
+    grid = _layout_grid(dirichlet_walls=dirichlet_walls)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        data, _ = us.build_grid_data(
+            grid, _TiltedSlab(), k2=False, perp_walls=perp_walls
+        )
+    nc, nfp = int(data["total_cells"]), int(data["dagp_us_n_facepoints"])
+    owner = data["dagp_us_facepoint_owner"]
+    assert owner.shape == (nfp,)
+    div = _csr_from(data, "dagp_us_div", (nc, nfp)).tocsc()
+    div.sort_indices()
+    # Node index and plane of every stored cell number of a node
+    cells = data["cell_number"][grid.node_x, :, 0]
+    node_of = np.full(nc, -1)
+    plane_of = np.full(nc, -1)
+    node_of[cells] = np.arange(grid.n_nodes)[:, None]
+    plane_of[cells] = np.arange(grid.ny)[None, :]
+    count = np.diff(div.indptr)
+    assert set(np.unique(count)) == ({1, 2} if perp_walls and dirichlet_walls else {2})
+    first = div.indices[div.indptr[:-1]]
+    last = div.indices[div.indptr[1:] - 1]
+    assert np.all(grid.interior[node_of[first]] & grid.interior[node_of[last]])
+    assert np.array_equal(plane_of[first], plane_of[last])
+    expected = np.where(node_of[first] <= node_of[last], first, last)
+    assert np.array_equal(owner, expected)
+    # Faces between two evolving nodes: two different candidates
+    two = count == 2
+    assert two.sum() > 100 and np.all(first[two] != last[two])
+
