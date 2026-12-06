@@ -95,6 +95,17 @@ Geometry and maps
     always for wall nodes), ``-1`` for an inner wall hit and ``nx`` for an
     outer wall hit of an evolving node. ``forward_zt_prime`` /
     ``backward_zt_prime`` are 0.
+    BOUT++ puts the points with ``xt_prime`` below ``xstart`` into its inner
+    parallel boundary regions (``par_fwd_xin``, ``par_bkwd_xin``) and the
+    others into the outer ones (``par_fwd_xout``, ``par_bkwd_xout``). Code
+    that selects parallel boundaries with the options ``mesh:lower_y`` and
+    ``mesh:upper_y`` (BOUT++ ``YBoundary``, e.g. the Hermes-3 sheath
+    boundaries) gets, on FCI grids, the outer regions with ``lower_y`` and
+    the inner ones with ``upper_y``, each in both directions along the
+    field: ``lower_y`` = hits on the outer wall (``xt_prime = nx``),
+    ``upper_y`` = hits on the inner wall (``xt_prime = -1``), not the lower
+    and upper end in y. Which wall is inner and which outer: see
+    :func:`trace_maps`.
 
 Parallel operators (support operator method, read by ``PetscOperators``)
     These use the same names and numbering scheme as
@@ -136,7 +147,9 @@ Perpendicular diffusion (poloidal-plane form)
     which is enough for second order. Interior dual faces connect the
     centroids of the two adjacent triangles; at a boundary edge the face
     runs from the centroid to the edge midpoint, and the wall itself is
-    zero-flux.
+    zero-flux. With Dirichlet walls the faces between a wall node and an
+    evolving node carry a flux, unless ``perp_walls=False`` (see
+    :func:`dagp_unstructured` for what that option does and does not do).
 
 Metric
     ``dx = dz = 1`` (Coordinates requires uniform dx, dz for FCI; the
@@ -1644,7 +1657,12 @@ def trace_maps(
 
     End points outside the target plane's mesh are wall hits. On planes with
     marked ``walls`` the hit is on the wall with the nearest wall node,
-    otherwise on the outer wall if R is above the mesh centre. End points
+    otherwise on the outer wall if R is above the mesh centre (the mean R
+    of the nodes), and past the end of a domain that is not periodic in y
+    (or with ``walls_y``) always on the outer wall. In the grid file the
+    side is the sentinel ``xt_prime`` (-1 inner, ``nx`` outer); in BOUT++
+    ``mesh:upper_y`` selects the inner and ``mesh:lower_y`` the outer hits
+    (see the module docstring, "Geometry and maps"). End points
     within about ``domain_tol`` node spacings outside the mesh count as
     inside (their stencils extrapolate slightly), so that round-off at the
     mesh edge does not create wall hits. With ``near_wall_hits`` (planes with
@@ -2459,7 +2477,16 @@ def dagp_unstructured(
     Dirichlet wall nodes are dropped; faces between a wall node and an
     evolving node use the wall value, which BOUT++ holds at the wall node.
     With ``perp_walls=False`` those faces are dropped too, so that no flux
-    crosses them (insulating walls).
+    crosses them: the fluxes through the remaining faces (between two
+    evolving nodes) sum to zero over the evolving cells. The walls are
+    **not** fully insulating, however: the least-squares stencils of the
+    remaining faces (``gradp``, ``value``, and the upwind ``left``/``right``)
+    are still fitted over all nearby nodes, wall nodes included, so the
+    Dirichlet wall values still enter the fluxes between evolving cells
+    next to a wall (e.g. a uniform field with another wall value is not a
+    steady state: the wall values redistribute the quantity between those
+    cells, without changing its total). Known limitation (CODE-REVIEW-1
+    D1/A1), to be fixed by fitting those faces over evolving nodes only.
 
     ``processes > 1`` computes the planes in that many worker processes (at
     most ``processes`` planes ahead of the assembly, so that memory stays
@@ -3824,8 +3851,11 @@ def build_grid_data(
     :func:`k2_divergence`); ``near_wall_hits``: see :func:`trace_maps`.
     Without ``near_wall_hits`` the stencils of end points next to a wall
     extrapolate one-sidedly, so use ``map_walls=False`` only together with
-    ``near_wall_hits=True``. ``perp_walls=False`` makes the walls insulating
-    for the perpendicular operator (see :func:`dagp_unstructured`).
+    ``near_wall_hits=True``. ``perp_walls=False`` drops the faces between
+    wall nodes and evolving nodes from the perpendicular operator, so that
+    no perpendicular flux leaves the evolving cells; the wall values still
+    enter the fluxes between evolving cells next to a wall, through the
+    stencils of the remaining faces (see :func:`dagp_unstructured`).
     Which wall options to use: walls that field lines cross between planes
     (divertor plates, limiters): ``map_walls=False`` with
     ``near_wall_hits=True`` (as the Hermes-3 TCV-X21 example); walls that
