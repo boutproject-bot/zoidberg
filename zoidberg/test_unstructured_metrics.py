@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from . import unstructured as us
-from .field import MagneticField
+from .field import MagneticField, Slab
 
 RTOL = 1e-7
 
@@ -395,3 +395,40 @@ def test_hit_side_marked_annulus(dirichlet_walls, near_wall_hits):
         assert np.all(got[in_hole & ev] == -1)
         own = np.tile(grid.node_x, (ny, 1))
         assert np.array_equal(got[inside | ~ev], own[inside | ~ev])
+
+
+@pytest.mark.parametrize("ends", ["not_periodic", "walls_y"])
+@pytest.mark.parametrize("dirichlet_walls", [True, False])
+def test_hit_side_past_the_y_ends(ends, dirichlet_walls):
+    # Lines that leave through the ends in y (domain not periodic in y, or
+    # walls_y) are hits on the outer wall: hit +1 and xt_prime = nx forward
+    # from the last plane and backward from the first one, whatever R. The
+    # field has B_R = 0 and Z is periodic, so there are no other hits
+    pol = _slab_plane()
+    ny, Ly = 4, 2.0
+    grid = us.UnstructuredGrid(
+        pol,
+        np.linspace(0, Ly, ny, endpoint=False),
+        Ly,
+        yperiodic=ends != "not_periodic",
+        walls_y=ends == "walls_y",
+        dirichlet_walls=dirichlet_walls,
+    )
+    field = Slab(Bz=0.05, Bzprime=0.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        data, _ = us.build_grid_data(grid, field, k2=False)
+    maps = us.trace_maps(grid, field)
+    n = pol.n_nodes
+    on_wall = np.isclose(pol.R, R_MIN) | np.isclose(pol.R, R_MAX)
+    evolving = ~on_wall if dirichlet_walls else np.ones(n, dtype=bool)
+    # Nodes on both sides of the mesh centre in R
+    assert np.any(pol.R[evolving] < pol.R.mean())
+    assert np.any(pol.R[evolving] > pol.R.mean())
+    for name, last in (("forward", ny - 1), ("backward", 0)):
+        expected = np.zeros((ny, n), dtype=int)
+        expected[last] = 1
+        assert np.array_equal(maps[f"{name}_hit"], expected), name
+        xt = _expected_xt_prime(grid, expected, evolving)
+        assert np.all(xt[last, evolving] == grid.nx)
+        assert np.array_equal(_per_node(grid, data[f"{name}_xt_prime"]), xt), name
