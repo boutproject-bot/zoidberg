@@ -1159,6 +1159,50 @@ def test_parallel_planes_identical():
         assert np.array_equal(np.asarray(results[0][key]), np.asarray(results[1][key]))
 
 
+def test_dagp_row_blocks_identical(monkeypatch):
+    # The per-plane matrices are assembled in blocks of rows (face points):
+    # every block size gives the same arrays as the whole plane at once
+    planes = [
+        us.UnstructuredPoloidalGrid.slab(
+            8, 8, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
+        )
+        for j in range(2)
+    ]
+    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
+    results = []
+    for block in (10**9, us.DAGP_ROW_BLOCK, 7, 1):
+        monkeypatch.setattr(us, "DAGP_ROW_BLOCK", block)
+        _, data, _ = us.make_unstructured_grid(
+            None, planes, field, ny=2, Ly=1.0, k2=False, dirichlet_walls=False
+        )
+        results.append({k: v for k, v in data.items() if k.startswith("dagp_us_")})
+    assert results[0]["dagp_us_n_facepoints"] > 4 * 7
+    for other in results[1:]:
+        assert other.keys() == results[0].keys()
+        for key, ref in results[0].items():
+            a, b = np.asarray(ref), np.asarray(other[key])
+            assert a.dtype == b.dtype and np.array_equal(a, b), key
+
+
+@pytest.mark.parametrize("value_order", [2, None])
+def test_plane_dagp_block_is_compact(value_order):
+    # The block of a plane (pickled to the calling process with
+    # processes > 1): int32 stencils, and the value weights of the gradient
+    # fit only without a separate value fit
+    pol = us.UnstructuredPoloidalGrid.slab(8, 8, 1.0, 1.0, jitter=0.2, seed=3)
+    b = us._plane_dagp(pol, order=4, value_order=value_order)
+    for key in ("inds", "left_inds", "right_inds"):
+        assert b[key].dtype == np.int32, key
+        assert b[key].min() >= 0 and b[key].max() < pol.n_nodes
+    if value_order is None:
+        assert b["v_inds"] is None and b["v_val"] is None
+        assert b["w_val"].shape == b["inds"].shape
+    else:
+        assert b["w_val"] is None
+        assert b["v_inds"].dtype == np.int32
+        assert b["v_val"].shape == b["v_inds"].shape
+
+
 # ----------------------------------------------------------------------
 # K2: flux-reconstructed conservative parallel half-divergences
 

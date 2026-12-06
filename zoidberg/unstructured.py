@@ -2414,6 +2414,17 @@ def _plane_dagp(
         pol.h = saved_h
         _drop_trees(pol)
     owner_node = np.minimum(fi, fj)
+    # Smaller block (it is pickled to the calling process and alive during
+    # the assembly): the value weights of the gradient fit are not used with
+    # a separate value fit, and the stencils hold node numbers of this
+    # plane, which fit in int32
+    if v_inds is not None:
+        w_val = None
+    if pol.n_nodes <= np.iinfo(np.int32).max:
+        inds, v_inds, left_inds, right_inds = (
+            None if a is None else a.astype(np.int32)
+            for a in (inds, v_inds, left_inds, right_inds)
+        )
 
     return {
         "n_fp": len(fi),
@@ -2472,6 +2483,11 @@ def _csr(n_rows, row_idx, col_idx, vals):
     # (a row index >= n_rows gives an error, as before)
     np.cumsum(np.bincount(row_idx, minlength=n_rows), out=ptr[1:])
     return ptr, col_idx.astype(int), vals
+
+
+# Rows (face points) per block in the assembly of the per-plane matrices of
+# dagp_unstructured
+DAGP_ROW_BLOCK = 16384
 
 
 def dagp_unstructured(
@@ -2573,14 +2589,18 @@ def dagp_unstructured(
         """Per-plane CSR block of a matrix with one row per face point."""
         ptrs, cols, vals = row_mats[name]
         nfp, k = inds.shape
-        r = np.repeat(np.arange(nfp), k)
-        c = cells[inds].ravel()
-        v = w.ravel()
-        keep = np.abs(v) > 1e-300
-        ptr, col, val = _csr(nfp, r[keep], c[keep], v[keep])
-        ptrs.append(ptr[1:] + sum(len(a) for a in cols))
-        cols.append(col)
-        vals.append(val)
+        # In blocks of rows (the rows are independent, so the CSR arrays
+        # are the same): the temporaries stay small
+        for r0 in range(0, max(nfp, 1), DAGP_ROW_BLOCK):
+            r1 = min(nfp, r0 + DAGP_ROW_BLOCK)
+            r = np.repeat(np.arange(r1 - r0), k)
+            c = cells[inds[r0:r1]].ravel()
+            v = w[r0:r1].ravel()
+            keep = np.abs(v) > 1e-300
+            ptr, col, val = _csr(r1 - r0, r[keep], c[keep], v[keep])
+            ptrs.append(ptr[1:] + sum(len(a) for a in cols))
+            cols.append(col)
+            vals.append(val)
 
     try:
         for y in range(grid.ny):
