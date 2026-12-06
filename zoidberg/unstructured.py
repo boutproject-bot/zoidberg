@@ -2197,6 +2197,110 @@ def _kept_face_points(evolving, fi, fj, perp_walls):
     return evolving[fi] & evolving[fj]
 
 
+def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=None):
+    """Raise the stabilisation factor of a plane until its perpendicular
+    operator is stable.
+
+    ``inds`` (n_fp, k), ``w_gauss`` (2 F, k) and ``w_stab`` (F, k, for
+    ``beta = 1``) are the flux stencils of :func:`_plane_dagp`, ``div`` the
+    sparse divergence matrix (n_nodes, n_fp) for a = 1. ``block`` is
+    ``None`` or the masks ``(evolving nodes, kept face points)`` of the
+    block that BOUT++ evolves. Starting from ``beta``, beta is doubled (up
+    to ``max_beta``) until ``div @ grad`` has no eigenvalue with real part
+    above ``tol`` times its norm, or the check cannot be made
+    (:func:`_max_real_eigenvalue` gives NaN; ``plane`` is the label of its
+    warnings).
+
+    Returns ``(w_grad, beta, max_re)``: the flux weights (n_fp, k) with the
+    final beta, and the largest real part found with it (``None`` without
+    evolving nodes).
+    """
+    from scipy.sparse import csr_matrix
+
+    n, nfp = div.shape
+    rows = np.repeat(np.arange(nfp), inds.shape[1])
+    if block is not None:
+        ev, kept = block
+        div = div[ev][:, kept]
+    max_re = None
+    if not div.shape[0]:
+        warnings.warn("No evolving nodes; stability check skipped")
+        return np.vstack([w_gauss, beta * w_stab]), beta, max_re
+    while True:
+        w_grad = np.vstack([w_gauss, beta * w_stab])
+        grad = csr_matrix((w_grad.ravel(), (rows, inds.ravel())), shape=(nfp, n))
+        if block is not None:
+            grad = grad[kept][:, ev]
+        max_re = _max_real_eigenvalue(div @ grad, plane=plane)
+        if (
+            not np.isfinite(max_re)  # not verified (warned)
+            or max_re <= tol
+            or 2 * beta > max_beta
+        ):
+            break
+        beta *= 2
+    if np.isfinite(max_re) and max_re > tol:
+        warnings.warn(
+            f"Perpendicular operator still has growing modes "
+            f"(max Re = {max_re:.2g} * norm) with beta = {beta}"
+        )
+    return w_grad, beta, max_re
+
+
+def _upwind_stencils(pol, fi, fj, off_l, off_r, lsq):
+    """Upwind reconstruction at the face points from either side: the fit
+    of order p around the unknown on that side (``fi`` left, ``fj`` right;
+    options ``lsq`` of :meth:`UnstructuredPoloidalGrid.lsq_weights`),
+    evaluated at the face point, which is at the offset ``off_l`` /
+    ``off_r`` (n_fp, 2) from the unknown. It is O(h^(p+1)); a linear
+    reconstruction is only O(h^2) per face point, which on irregular meshes
+    gives an O(h) truncation error once upwinding is on.
+
+    Returns ``(left_inds, left_w, right_inds, right_w, fallback)``: stencil
+    arrays (n_fp, kmax) and the number of fits of lower order.
+    """
+    # Both sides together, sorted by unknown: lsq_weights fits each distinct
+    # target of a block once, so every unknown is fitted about once instead
+    # of once per block that contains one of its faces. The blocks are
+    # passed one at a time (the same blocks as lsq_weights would form) and
+    # scattered straight into the left/right arrays, so that only one block
+    # of fit results is alive at a time
+    nfp = len(fi)
+    side = np.concatenate([fi, fj])
+    off_s = np.concatenate([off_l, off_r])
+    by_node = np.argsort(side, kind="stable")
+    left_inds = right_inds = left_w = right_w = None
+    fallback = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", StencilFallbackWarning)
+        for start in range(0, 2 * nfp, pol.lsq_block_size):
+            sel = by_node[start : start + pol.lsq_block_size]
+            fit = pol.lsq_weights(
+                pol.dof[side[sel]], eval_offsets=off_s[sel, None, :], **lsq
+            )
+            r_inds, w_e = fit.inds, fit.at_offsets
+            fallback += fit.fallback
+            if left_inds is None:
+                shape = (nfp, r_inds.shape[1])
+                left_inds = np.empty(shape, dtype=r_inds.dtype)
+                right_inds = np.empty(shape, dtype=r_inds.dtype)
+                left_w = np.empty(shape, dtype=w_e.dtype)
+                right_w = np.empty(shape, dtype=w_e.dtype)
+            is_l = sel < nfp
+            left_inds[sel[is_l]] = r_inds[is_l]
+            left_w[sel[is_l]] = w_e[is_l, 0]
+            is_r = ~is_l
+            right_inds[sel[is_r] - nfp] = r_inds[is_r]
+            right_w[sel[is_r] - nfp] = w_e[is_r, 0]
+            del fit, r_inds, w_e
+    if fallback:
+        warnings.warn(
+            f"{fallback} of {2 * nfp} stencils dropped below order {lsq['order']}",
+            StencilFallbackWarning,
+        )
+    return left_inds, left_w, right_inds, right_w, fallback
+
+
 def _plane_dagp(
     pol,
     order=3,
@@ -2212,11 +2316,43 @@ def _plane_dagp(
     perp_walls=True,
     plane=None,
 ):
-    """Per-plane CSR blocks (local node / face-point numbering).
+    """Pieces of the perpendicular operator of one plane, in the plane's
+    own node and face-point numbers.
 
-    ``plane`` (index of the plane, for warnings) is only a label. The result
-    has ``not_verified``: True if the final stability check did not converge
-    (``max_re`` is then NaN).
+    ``plane`` (index of the plane, for warnings) is only a label.
+
+    Face points and stencils. With F dual faces (one per primal edge
+    ``i < j``, :meth:`UnstructuredPoloidalGrid.faces`) the plane has
+    ``n_fp = 3 F`` face points: rows ``2 f`` and ``2 f + 1`` are the two
+    Gauss points of face ``f``, rows ``2 F + f`` its stabilisation point
+    (``n_fp = 2 F`` with ``stabilisation = 0``). The flux stencils have
+    one row per face point and ``k = kmax + 2`` columns: the ``kmax``
+    nodes of the least-squares fit (see
+    :meth:`UnstructuredPoloidalGrid.lsq_weights`), then the nodes ``i`` and
+    ``j`` of the two-point difference, which only the stabilisation rows
+    use. Unused entries have weight 0 (and node 0 where there is no fit
+    node); :func:`dagp_unstructured` drops them.
+
+    Returns a dict with
+
+    - ``n_fp``; ``fi``, ``fj`` (n_fp,): the nodes ``i < j`` of the face of
+      each face point; ``owner_node`` (n_fp,): the lower of the two
+    - ``inds`` (n_fp, k) int32, ``w_grad`` (n_fp, k): the flux
+      ``S . grad f`` through each face point (with beta)
+    - ``w_val`` (n_fp, k): the value at each face point from the same fit
+      (stencil ``inds``), or ``None`` with ``value_order``; then
+      ``v_inds``, ``v_val`` (n_fp, kmax of the value fit) are used
+      (``None`` otherwise)
+    - ``left_inds``, ``left_w``, ``right_inds``, ``right_w`` (n_fp, kmax):
+      upwind reconstruction from the unknown of node ``i`` / ``j``
+    - ``pos_i`` (n_fp, 2): face point relative to node ``i``; ``edge``
+      (n_fp, 2): ``x_j - x_i``
+    - ``vol`` (n_nodes,): dual-cell areas (times R if ``cylindrical``)
+    - ``fallback``: number of fits of lower order; ``beta``: final
+      stabilisation factor; ``max_re``: largest real part of the
+      eigenvalues relative to the norm (``None`` without a check);
+      ``not_verified``: True if the final stability check did not
+      converge (``max_re`` is then NaN).
 
     Each face contributes two Gauss points, where the flux is
     ``a (S . grad f)`` with least-squares gradients, plus one stabilisation
@@ -2367,7 +2503,6 @@ def _plane_dagp(
         edge_fp = np.vstack([edge_fp, edge])
 
         n, nfp = pol.n_nodes, len(fi)
-        rows = np.repeat(np.arange(nfp), inds.shape[1])
         div = csr_matrix(
             (
                 np.concatenate([1.0 / vol[fi], -1.0 / vol[fj]]),
@@ -2379,83 +2514,30 @@ def _plane_dagp(
         # columns only add a source), dropped face points removed
         ev = np.ones(n, dtype=bool) if evolving is None else evolving
         kept = _kept_face_points(ev, fi, fj, perp_walls)
-        block = not (ev.all() and kept.all())
-        if block:
-            div = div[ev][:, kept]
-        beta = stabilisation
-        if not ev.any():
-            warnings.warn("No evolving nodes; stability check skipped")
-            w_grad = np.vstack([w_grad_q, beta * s_grad])
-        while ev.any():
-            w_grad = np.vstack([w_grad_q, beta * s_grad])
-            grad = csr_matrix((w_grad.ravel(), (rows, inds.ravel())), shape=(nfp, n))
-            if block:
-                grad = grad[kept][:, ev]
-            max_re = _max_real_eigenvalue(div @ grad, plane=plane)
-            if (
-                not np.isfinite(max_re)  # not verified (warned)
-                or max_re <= stability_tol
-                or 2 * beta > max_stabilisation
-            ):
-                break
-            beta *= 2
-        if max_re is not None and np.isfinite(max_re) and max_re > stability_tol:
-            warnings.warn(
-                f"Perpendicular operator still has growing modes "
-                f"(max Re = {max_re:.2g} * norm) with beta = {beta}"
-            )
-        div = grad = rows = s_grad = w_grad_q = None
+        block = None if ev.all() and kept.all() else (ev, kept)
+        w_grad, beta, max_re = _stabilise(
+            div,
+            block,
+            inds,
+            w_grad_q,
+            s_grad,
+            stabilisation,
+            max_stabilisation,
+            stability_tol,
+            plane,
+        )
+        del div, s_grad, w_grad_q
 
-    # Upwind reconstruction of a at each face point from either side:
-    # order-p fit around the side's unknown, evaluated at the face point,
-    # O(h^(p+1)). (A linear reconstruction is only O(h^2) per face point,
-    # which on irregular meshes gives an O(h) truncation error once
-    # upwinding is on.)
-    lsq_v = dict(lsq, gradient=False)
-
-    # Offsets from the unknowns (nodes or dual-cell centroids). Both
-    # sides together, sorted by unknown: lsq_weights fits each distinct
-    # target of a block once, so every unknown is fitted about once
-    # instead of once per block that contains one of its faces. The
-    # blocks are passed one at a time (the same blocks as lsq_weights
-    # would form) and scattered straight into the left/right arrays, so
-    # that only one block of fit results is alive at a time
+    # Upwind reconstruction of a at each face point from either side.
+    # Offsets of the face points from the unknowns (nodes or dual-cell
+    # centroids) on the two sides
     off_l, off_r = pos_i, pos_i - edge_fp
     if shift is not None:
         off_l, off_r = off_l + shift[fi], off_r + shift[fj]
-    nfp = len(fi)
-    side = np.concatenate([fi, fj])
-    off_s = np.concatenate([off_l, off_r])
-    by_node = np.argsort(side, kind="stable")
-    left_inds = right_inds = left_w = right_w = None
-    r_fallback = 0
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", StencilFallbackWarning)
-        for start in range(0, 2 * nfp, pol.lsq_block_size):
-            sel = by_node[start : start + pol.lsq_block_size]
-            fit = iso.lsq_weights(
-                pol.dof[side[sel]], eval_offsets=off_s[sel, None, :], **lsq_v
-            )
-            r_inds, w_e = fit.inds, fit.at_offsets
-            r_fallback += fit.fallback
-            if left_inds is None:
-                shape = (nfp, r_inds.shape[1])
-                left_inds = np.empty(shape, dtype=r_inds.dtype)
-                right_inds = np.empty(shape, dtype=r_inds.dtype)
-                left_w = np.empty(shape, dtype=w_e.dtype)
-                right_w = np.empty(shape, dtype=w_e.dtype)
-            is_l = sel < nfp
-            left_inds[sel[is_l]] = r_inds[is_l]
-            left_w[sel[is_l]] = w_e[is_l, 0]
-            is_r = ~is_l
-            right_inds[sel[is_r] - nfp] = r_inds[is_r]
-            right_w[sel[is_r] - nfp] = w_e[is_r, 0]
-            del fit, r_inds, w_e
-    if r_fallback:
-        warnings.warn(
-            f"{r_fallback} of {2 * nfp} stencils dropped below order {lsq_v['order']}",
-            StencilFallbackWarning,
-        )
+    left_inds, left_w, right_inds, right_w, r_fallback = _upwind_stencils(
+        iso, fi, fj, off_l, off_r, dict(lsq, gradient=False)
+    )
+    del off_l, off_r
     fallback += r_fallback
 
     # Face values of the coefficient a. By default they come from the
