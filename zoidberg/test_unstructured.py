@@ -3256,3 +3256,154 @@ def test_k2_refine_accuracy_on_curved_maps(centroid_dofs):
         assert np.all((ratio > 3.6) & (ratio < 4.4)), (coarse, fine, errors)
     # "auto" is as accurate as level 1, not as level 0
     assert np.allclose(errors["auto"], errors[1], rtol=1e-12, atol=0)
+
+
+# ----------------------------------------------------------------------
+# Custom field-line tracer (field_tracer)
+
+_SPIRAL_NK, _SPIRAL_NZ, _SPIRAL_NY = 8, 6, 4
+_SPIRAL_Q = 1.25  # ratio of the radii of neighbouring node columns
+_SPIRAL_PITCH = np.log(_SPIRAL_Q) / (2 * np.pi / _SPIRAL_NY)  # B_R / B_phi
+
+
+class _Spiral(zbfield.MagneticField):
+    """B_phi = 1/R, B_R = PITCH/R: field lines R = R0 exp(PITCH (y - y0))"""
+
+    def __init__(self):
+        self.attributes = {}
+
+    def Bxfunc(self, x, z, phi):
+        return _SPIRAL_PITCH / np.asarray(x, dtype=float)
+
+    def Byfunc(self, x, z, phi):
+        return 1.0 / np.asarray(x, dtype=float)
+
+    def Bzfunc(self, x, z, phi):
+        return np.zeros(np.shape(x))
+
+    def Rfunc(self, x, z, phi):
+        return np.asarray(x, dtype=float)
+
+
+class _SpiralTracer:
+    """Exact field lines of _Spiral; records the y values of every call"""
+
+    def __init__(self):
+        self.calls = []
+
+    def follow_field_lines(self, x_values, z_values, y_values, rtol=None):
+        self.calls.append(list(y_values))
+        x = np.asarray(x_values, dtype=float)
+        z = np.asarray(z_values, dtype=float)
+        y = np.asarray(y_values, dtype=float)
+        growth = np.exp(_SPIRAL_PITCH * (y - y[0]))[:, None]
+        return np.stack((x * growth, z + 0.0 * growth), axis=-1)
+
+
+def _spiral_grid(centroid_dofs=False, **kwargs):
+    """Node columns at R_k = Q^k, so that the field line from a node ends on
+    a node of the next plane (the maps are injections) if traced exactly"""
+    nk, nz = _SPIRAL_NK, _SPIRAL_NZ
+    R, Z = np.meshgrid(
+        _SPIRAL_Q ** np.arange(nk + 1), np.arange(nz) / nz, indexing="ij"
+    )
+    node = np.arange(R.size).reshape(R.shape)
+    triangles = []
+    for k in range(nk):
+        for m in range(nz):
+            a, b = node[k, m], node[k + 1, m]
+            c, d = node[k + 1, (m + 1) % nz], node[k, (m + 1) % nz]
+            triangles += [(a, b, c), (a, c, d)]
+    pol = us.UnstructuredPoloidalGrid(
+        R.ravel(),
+        Z.ravel(),
+        triangles,
+        period_Z=1.0,
+        origin=(1.0, 0.0),
+        walls=(node[0], node[nk]),
+    )
+    if centroid_dofs:
+        pol.use_centroid_dofs()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return us.make_unstructured_grid(
+            None,
+            pol,
+            _Spiral(),
+            ny=_SPIRAL_NY,
+            Ly=2 * np.pi,
+            map_walls=False,
+            near_wall_hits=True,
+            multiple_of=1,
+            **kwargs,
+        )
+
+
+def test_field_tracer_is_used():
+    # Interior legs: from the evolving columns 1..NK-1 one column out (in),
+    # except the last (first) evolving column, whose lines hit the wall
+    n_legs = 2 * (_SPIRAL_NK - 2) * _SPIRAL_NZ * _SPIRAL_NY
+    # zoidberg's ODE tracer misses the nodes by more than snap_tol
+    _, default, stats = _spiral_grid()
+    assert stats["som"]["snapped"] < n_legs
+    tracer = _SpiralTracer()
+    _, exact, stats = _spiral_grid(field_tracer=tracer)
+    assert stats["som"]["snapped"] == n_legs
+    # Hits: the outer (inner) wall nodes and the last (first) evolving column
+    n_hits = 2 * _SPIRAL_NZ * _SPIRAL_NY
+    assert stats["forward_hits"] == stats["backward_hits"] == n_hits
+    # Every map call (two directions per plane) went to the custom tracer
+    assert len(tracer.calls) == 2 * _SPIRAL_NY
+    assert all(len(y) == 3 for y in tracer.calls)
+    # Exact end points: forward_R of a node is the R of the next column
+    R = exact["R"][:, :, 0]
+    fR = exact["forward_R"][:, :, 0]
+    interior = exact["forward_xt_prime"][:, :, 0]
+    ok = (interior >= 0) & (interior < R.shape[0])
+    assert np.any(ok)
+    np.testing.assert_allclose(fR[ok], R[ok] * _SPIRAL_Q, rtol=1e-14, atol=0)
+    assert not np.allclose(default["forward_R"], exact["forward_R"], rtol=1e-12, atol=0)
+    # Worker processes inherit the tracer: identical grid
+    _, forked, stats2 = _spiral_grid(field_tracer=_SpiralTracer(), processes=2)
+    assert stats2["som"]["snapped"] == n_legs
+    for key in exact:
+        np.testing.assert_array_equal(np.asarray(forked[key]), np.asarray(exact[key]))
+
+
+class _RecordingTracer:
+    """zoidberg's FieldTracer, recording the y values of every call"""
+
+    def __init__(self, field):
+        from .fieldtracer import FieldTracer
+
+        self.tracer = FieldTracer(field)
+        self.calls = []
+
+    def follow_field_lines(self, x_values, z_values, y_values, rtol=None):
+        self.calls.append(list(y_values))
+        return self.tracer.follow_field_lines(x_values, z_values, y_values, rtol=rtol)
+
+
+def test_field_tracer_used_by_k2(tmp_path):
+    # The maps (three y values) and the K2 traces (two y values) go to the
+    # custom tracer; a pass-through tracer gives the default grid exactly
+    from boututils.datafile import DataFile
+
+    _, ref, _ = us.make_test_grid("bout_mms", 8, k2=True)
+    grid, field = us.family_grid("bout_mms", 8)
+    tracer = _RecordingTracer(field)
+    _, data, _ = us.make_test_grid("bout_mms", 8, k2=True, field_tracer=tracer)
+    assert {len(y) for y in tracer.calls} == {2, 3}
+    assert sum(len(y) == 3 for y in tracer.calls) == 2 * grid.ny
+    assert data.keys() == ref.keys()
+    for key in ref:
+        np.testing.assert_array_equal(np.asarray(data[key]), np.asarray(ref[key]))
+    # add_k2_to_file
+    path = str(tmp_path / "g.nc")
+    us.make_test_grid("bout_mms", 8, filename=path, k2=False)
+    tracer = _RecordingTracer(field)
+    us.add_k2_to_file(path, grid, field, field_tracer=tracer)
+    assert {len(y) for y in tracer.calls} == {2, 3}
+    with DataFile(path) as f:
+        for key in ("k2_forward_weights", "k2_backward_columns"):
+            assert np.array_equal(f[key], ref[key]), key

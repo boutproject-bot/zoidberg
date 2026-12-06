@@ -1678,8 +1678,19 @@ def trace_maps(
     ``processes > 1`` traces the planes and directions in that many worker
     processes; each plane is traced with the same call as on one process,
     so the results are identical.
+
+    ``field_tracer``: the field-line tracer; ``None`` (default) uses
+    ``fieldtracer.FieldTracer(field)``. Any object with the method
+    ``follow_field_lines(x, z, ycoords, rtol=rtol)`` can be passed (e.g. an
+    exact analytic tracer for tests): ``x``, ``z`` are 1D arrays of the start
+    points in the plane at ``ycoords[0]``, ``ycoords`` a list of 3 values of
+    y, and it returns an array-like of shape ``(len(ycoords), len(x), 2)``
+    with the (x, z) positions in the planes at ``ycoords`` (the first entry
+    the start points), as :meth:`FieldTracer.follow_field_lines`. With
+    ``processes > 1`` the workers are forked and inherit the tracer (it is
+    not pickled), so it needs no special support for that.
     """
-    tracer = field_tracer or fieldtracer.FieldTracer(field)
+    tracer = fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
     ny, n = grid.ny, grid.n_nodes
     dy = grid.dy()
 
@@ -3339,6 +3350,7 @@ def k2_divergence(
     processes=1,
     pullback=None,
     map_walls=True,
+    field_tracer=None,
 ):
     """Flux-reconstructed conservative parallel half-divergences ("K2").
 
@@ -3408,6 +3420,9 @@ def k2_divergence(
     ``"B"``).
     ``pullback(R, Z, j, sign)``: optional exact map of points of plane
     ``j + sign`` to plane ``j`` (tests), instead of tracing with ``rtol``.
+    ``field_tracer``: the tracer used without ``pullback`` (``None``:
+    ``fieldtracer.FieldTracer(field)``; the interface as for
+    :func:`trace_maps`, here with ``ycoords = [y0, y1]``).
     ``processes``: worker processes, one plane pair at a time. Identical plane pairs (same meshes, legs and
     pulled-back vertices to 1e-12 node spacings) are computed once.
 
@@ -3431,7 +3446,9 @@ def k2_divergence(
     dyj = grid.dy()
     tracer = None
     if pullback is None:
-        tracer = fieldtracer.FieldTracer(field)
+        tracer = (
+            fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
+        )
     cyl = is_cylindrical(field)
 
     # Cell-space metric (boundary virtual cells: as their parent cell, as
@@ -3838,6 +3855,7 @@ def build_grid_data(
     k2_refine="auto",
     k2_tube_volume="auto",
     stability_check="full",
+    field_tracer=None,
     _stacklevel=2,
 ):
     """Compute every variable of the grid-file contract. Returns
@@ -3902,6 +3920,11 @@ def build_grid_data(
     lies right of eigenvalues with large imaginary parts near the imaginary
     axis (then the written beta may be too small); the plane operators
     checked so far were all decided as with ``"full"``.
+    ``field_tracer``: the field-line tracer of the maps and of K2 (``None``,
+    the default: ``fieldtracer.FieldTracer(field)``; e.g. an exact
+    analytic tracer for tests); the interface is described in
+    :func:`trace_maps`. ``field`` is still needed for the metric and the
+    magnetic field.
     """
     _check_stability_check(stability_check)
     grid._check_placement()
@@ -3913,6 +3936,7 @@ def build_grid_data(
         domain_tol=domain_tol,
         near_wall_hits=near_wall_hits,
         processes=processes,
+        field_tracer=field_tracer,
     )
     som, som_stats = som_weights(
         grid,
@@ -3982,6 +4006,7 @@ def build_grid_data(
             rtol=rtol,
             processes=processes,
             map_walls=map_walls,
+            field_tracer=field_tracer,
         )
         data.update(k2_data)
     data["unstructured"] = 1
@@ -4040,8 +4065,10 @@ def make_unstructured_grid(
     ``poloidal`` is one :class:`UnstructuredPoloidalGrid` for every plane or
     a list of ``ny`` of them (e.g. from :func:`gmsh_planes`). ``wall_layout``:
     must be 1; ``wall_placement``: see :class:`UnstructuredGrid`. Further keyword
-    arguments (``map_extra``, ``dagp_extra``, ``value_order``, ...) are passed
-    to :func:`build_grid_data`.
+    arguments (``map_extra``, ``dagp_extra``, ``value_order``,
+    ``field_tracer``, ...) are passed to :func:`build_grid_data`;
+    ``field_tracer`` replaces zoidberg's field-line tracer (see
+    :func:`trace_maps`), e.g. ``field_tracer=MyExactTracer()``.
     """
     ycoords = np.linspace(0.0, Ly, ny, endpoint=False)
     grid = UnstructuredGrid(
@@ -4369,6 +4396,7 @@ def add_k2_to_file(
     rtol=1e-10,
     domain_tol=1e-9,
     near_wall_hits=False,
+    field_tracer=None,
     **k2_options,
 ):
     """Add (or overwrite) the ``k2_*`` variables of an existing unstructured
@@ -4385,7 +4413,7 @@ def add_k2_to_file(
     to 1e-10 (relative to the node spacing).
     The numbering, the leg stencils, ``dy``, ``g_22`` and ``dagp_us_volume``
     are read from the file, so the matrices match its other variables.
-    ``rtol``, ``domain_tol`` and ``near_wall_hits`` as for
+    ``rtol``, ``domain_tol``, ``near_wall_hits`` and ``field_tracer`` as for
     :func:`build_grid_data`; further options go to :func:`k2_divergence`
     (pass the same ``map_walls`` as for the file). The file gets a new
     ``grid_id`` (and ``id``); the previous ones are kept as ``old_grid_id``
@@ -4458,7 +4486,12 @@ def add_k2_to_file(
         if np.max(np.abs(grid.to3d(dof[..., c]) - data[key])) > 1e-10 * h:
             raise ValueError(f"{key} of the grid does not match the file")
     maps = trace_maps(
-        grid, field, rtol=rtol, domain_tol=domain_tol, near_wall_hits=near_wall_hits
+        grid,
+        field,
+        rtol=rtol,
+        domain_tol=domain_tol,
+        near_wall_hits=near_wall_hits,
+        field_tracer=field_tracer,
     )
     ev = grid.interior
     for d in ("forward", "backward"):
@@ -4469,7 +4502,9 @@ def add_k2_to_file(
         legs = data[f"{d}_leg_interior_number"][grid.node_x[ev], :, 0].T
         if not np.array_equal(legs >= 0, maps[f"{d}_hit"][:, ev] == 0):
             raise ValueError(f"{d}: leg classification differs from the file")
-    k2_data, stats = k2_divergence(grid, field, maps, data, rtol=rtol, **k2_options)
+    k2_data, stats = k2_divergence(
+        grid, field, maps, data, rtol=rtol, field_tracer=field_tracer, **k2_options
+    )
     if existing:
         # netCDF cannot resize dimensions: copy the file without the old
         # k2 variables
