@@ -2972,3 +2972,84 @@ def test_k2_auto_tube_volume_refuses_nan():
     for tube_volume, fld in (("B", field), ("dV", field), ("auto", good)):
         _, stats = us.k2_divergence(grid, fld, maps, data, tube_volume=tube_volume)
         assert stats["tube_volume"] == ("B" if tube_volume == "auto" else tube_volume)
+
+
+def _plane_operator(block, n):
+    """Dense div @ gradp of one plane from the blocks of _plane_dagp (all
+    nodes evolving, a = 1)"""
+    from scipy.sparse import csr_matrix
+
+    nfp = block["n_fp"]
+    rows = np.repeat(np.arange(nfp), block["inds"].shape[1])
+    grad = csr_matrix(
+        (block["w_grad"].ravel(), (rows, block["inds"].ravel())), shape=(nfp, n)
+    )
+    fi, fj, vol = block["fi"], block["fj"], block["vol"]
+    div = csr_matrix(
+        (
+            np.concatenate([1.0 / vol[fi], -1.0 / vol[fj]]),
+            (np.concatenate([fi, fj]), np.tile(np.arange(nfp), 2)),
+        ),
+        shape=(n, nfp),
+    )
+    return (div @ grad).toarray()
+
+
+def _max_re_dense(block, n):
+    """Largest real part of the eigenvalues of the plane operator relative
+    to its infinity norm (numpy, independent of _max_real_eigenvalue)"""
+    L = _plane_operator(block, n)
+    return np.linalg.eigvals(L).real.max() / np.abs(L).sum(axis=1).max()
+
+
+def _fixed_beta(pol, beta, **options):
+    """_plane_dagp with the stabilisation beta and no doubling (the cap is
+    beta itself); growing-mode warnings are expected"""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return us._plane_dagp(pol, stabilisation=beta, max_stabilisation=beta, **options)
+
+
+def test_stabilisation_beta_doubles_until_stable():
+    # CODE-REVIEW-1 B3: no test needed beta > its starting value. Unrelaxed
+    # jittered mesh with small stencils: the operator with a small beta has
+    # growing modes. The reference is the stability of the operator of every
+    # beta of the doubling sequence, each built without doubling and judged
+    # by numpy's dense eigenvalues: the loop must return the first stable
+    # beta of the sequence, and its operator
+    pol = us.UnstructuredPoloidalGrid.slab(
+        10, 10, 1.0, 1.0, jitter=0.25, jitter_dirs="rz", periodic_R=True,
+        periodic_Z=True, seed=3, relax=False,
+    )
+    n = pol.n_nodes
+    options = {"order": 3, "extra": 4, "strict": False}
+    tol = 1e-10  # stability_tol of _plane_dagp
+    start = 1.0 / 32
+    sequence = start * 2.0 ** np.arange(9)  # up to the default cap 8
+    max_re = np.array([_max_re_dense(_fixed_beta(pol, b, **options), n) for b in sequence])
+    stable = max_re <= tol
+    first = int(np.argmax(stable))
+    # The case needs at least two doublings, and is clear of the tolerance
+    assert stable.any() and first >= 2, max_re
+    assert np.all(max_re[:first] > 1e-3) and np.all(np.abs(max_re[first:]) < 1e-12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # stable in the end: no warning
+        block = us._plane_dagp(pol, stabilisation=start, **options)
+    assert block["beta"] == sequence[first]
+    assert block["max_re"] <= tol
+    assert _max_re_dense(block, n) <= tol
+    reference = _fixed_beta(pol, sequence[first], **options)
+    assert np.array_equal(block["w_grad"], reference["w_grad"])
+    assert np.array_equal(block["inds"], reference["inds"])
+
+    # Cap: beta stops at the last value of the sequence not above
+    # max_stabilisation, with a warning if that operator still grows
+    cap = 1.5 * sequence[first - 1]  # allows first - 1, not first
+    with pytest.warns(UserWarning, match="still has growing modes"):
+        capped = us._plane_dagp(
+            pol, stabilisation=start, max_stabilisation=cap, **options
+        )
+    assert capped["beta"] == sequence[first - 1]
+    assert capped["max_re"] > 1e-3
+    assert np.isclose(capped["max_re"], max_re[first - 1], rtol=1e-6)
+
