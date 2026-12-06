@@ -1020,8 +1020,16 @@ class UnstructuredPoloidalGrid:
         ``fallback`` (number of points that dropped to a lower order) and
         ``snapped`` (number of injections). Value weights are exact for
         polynomials of total degree <= order. ``nodes`` (index array) restricts
-        the stencils to these nodes (default: all nodes).
+        the stencils to these nodes (default: all nodes). ``order`` must be
+        at least 1 (the fit always includes the gradient); ``ValueError``
+        otherwise.
         """
+        if order < 1:
+            raise ValueError(
+                f"lsq_weights: order must be at least 1, got {order} (there is "
+                "no order-0 fit; map_order, dagp_order and value_order of "
+                "build_grid_data are passed here)"
+            )
         targets = np.atleast_2d(np.asarray(targets, dtype=float))
         m = len(targets)
         k0 = num_coefs(order) + extra
@@ -1726,6 +1734,14 @@ def trace_maps(
                         sub.triangles = target.triangles[
                             ~on_wall[target.triangles].any(axis=1)
                         ]
+                        if len(sub.triangles) == 0:
+                            raise ValueError(
+                                "near_wall_hits=True needs triangles without "
+                                f"wall nodes, but every triangle of plane "
+                                f"{jn % ny} has a wall node (the mesh has too "
+                                "few node layers between the walls): refine "
+                                "the mesh or use near_wall_hits=False"
+                            )
                         plasma_meshes[id(target)] = sub
                     inside &= plasma_meshes[id(target)].in_domain(pos, tol=domain_tol)
             else:
@@ -3354,7 +3370,9 @@ def k2_divergence(
     with the traced half point, for fields whose ``B_y`` changes along the
     field lines) or ``"auto"`` (``"dV"`` if ``b = B_y/R`` (cylindrical
     fields; ``B_y`` in slabs), the quantity in ``integral(ds/|B|)``, is
-    constant along every leg to 1e-10, else ``"B"``).
+    constant along every leg to 1e-10, else ``"B"``; the legs with a wall
+    hit are tested too, and if ``b`` is NaN on some legs and no change is
+    seen on the others, ``ValueError``: choose ``"dV"`` or ``"B"``).
     ``pullback(R, Z, j, sign)``: optional exact map of points of plane
     ``j + sign`` to plane ``j`` (tests), instead of tracing with ``rtol``.
     ``processes``: worker processes, one plane pair at a time. Identical plane pairs (same meshes, legs and
@@ -3406,6 +3424,7 @@ def k2_divergence(
     # Tube volumes per source node and direction
     if tube_volume == "auto":
         const = True
+        n_nan = 0
         for name, sign in (("forward", 1), ("backward", -1)):
             for j in range(ny):
                 pol = grid.plane(j)
@@ -3423,8 +3442,21 @@ def k2_divergence(
                     ),
                 ):
                     _, b1 = bfield(R, Z, y)
-                    if np.max(np.abs(b1 - b0) / np.abs(b0)) > 1e-10:
+                    change = np.abs(b1 - b0) / np.abs(b0)
+                    if np.max(change) > 1e-10:
                         const = False
+                    n_nan += int(np.sum(np.isnan(change)))
+        if const and n_nan:
+            # A NaN makes the maximum NaN and the comparison above False:
+            # no change was seen, but not every leg was compared
+            raise ValueError(
+                "k2_divergence: tube_volume='auto' cannot be decided, because "
+                f"B_y (B_y/R if cylindrical) is not finite at {n_nan} node, "
+                "half-step or end points of the legs (e.g. a field that is not "
+                "defined outside the mesh, where the legs with a wall hit "
+                "end). Pass tube_volume='dV' (B_y, or B_y/R, constant along "
+                "the field lines) or 'B' (k2_tube_volume of build_grid_data)"
+            )
         tube_volume = "dV" if const else "B"
     if tube_volume not in ("dV", "B"):
         raise ValueError("tube_volume must be 'auto', 'dV' or 'B'")

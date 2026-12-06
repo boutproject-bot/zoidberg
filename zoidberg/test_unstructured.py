@@ -2874,3 +2874,101 @@ def test_make_unstructured_grid_wall_warning_points_at_caller():
             field, 2, 1.0, k2=False, map_walls=False,
         )
     assert rec[0].filename == __file__
+
+
+@pytest.mark.parametrize("order", [0, -1])
+def test_lsq_weights_order_below_one_refused(order):
+    # CODE-REVIEW-1 D2: order 0 used to return all-zero weights silently
+    pol = periodic_slab()
+    with pytest.raises(ValueError, match="order must be at least 1"):
+        pol.lsq_weights(np.array([[0.31, 0.47]]), order=order)
+    # ... also through the grid options that are passed to lsq_weights
+    grid = us.UnstructuredGrid(
+        pol, np.array([0.0, 0.5]), 1.0, dirichlet_walls=False
+    )
+    field = zbfield.Slab(Bz=0.05, Bzprime=0.0)
+    for option in ("map_order", "dagp_order", "value_order"):
+        with pytest.raises(ValueError, match="order must be at least 1"):
+            us.build_grid_data(grid, field, k2=False, **{option: order})
+
+
+def test_lsq_weights_order_one_still_works():
+    # The lowest allowed order: exact for linear functions
+    pol = periodic_slab()
+    target = np.array([[0.31, 0.47]])
+    inds, w, _ = pol.lsq_weights(target, order=1)
+    offsets = pol.minimum_image(pol.dof[inds[0]] - target[0])
+    assert np.isclose(w.sum(), 1.0)
+    assert np.allclose(w[0] @ offsets, 0.0, atol=1e-13)
+
+
+def test_near_wall_hits_needs_triangles_without_wall_nodes():
+    # CODE-REVIEW-1 D4: three R layers with marked walls, so that every
+    # triangle has a wall node and near_wall_hits leaves no plasma triangle
+    # (used to fail with "zero-size array to reduction operation maximum")
+    pol = us.UnstructuredPoloidalGrid.slab(
+        3,
+        8,
+        1.0,
+        1.0,
+        R0=1.5,
+        jitter=0.2,
+        jitter_dirs="z",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=3,
+        r_on_walls=True,
+    )
+    pol.walls = (
+        np.flatnonzero(np.isclose(pol.R, 1.5)),
+        np.flatnonzero(np.isclose(pol.R, 2.5)),
+    )
+    grid = us.UnstructuredGrid(pol, np.array([0.0, 0.5]), 1.0, multiple_of=1)
+    field = zbfield.Slab(Bz=0.05, Bzprime=0.0)
+    with pytest.raises(ValueError, match="near_wall_hits=True.*every triangle"):
+        us.trace_maps(grid, field, near_wall_hits=True)
+    # Without the option the same grid is traced as before
+    maps = us.trace_maps(grid, field)
+    assert not maps["forward_hit"].any()
+
+
+class _NaNOutsideField(_RadialDriftField):
+    """:class:`_RadialDriftField` with B_phi = 1 (so that B_phi/R varies
+    along the lines), not defined (NaN) outside ``R_min <= R <= R_max``."""
+
+    def __init__(self, R_min, R_max):
+        super().__init__(False)
+        self.R_min, self.R_max = R_min, R_max
+
+    def Byfunc(self, x, z, phi):
+        x = np.asarray(x, dtype=float)
+        return np.where((x < self.R_min) | (x > self.R_max), np.nan, 1.0)
+
+
+def test_k2_auto_tube_volume_refuses_nan():
+    # CODE-REVIEW-1 D5: B_phi/R varies along every leg, so "auto" must give
+    # "B" (test_k2_auto_tube_volume_uses_By_over_R). A field that is NaN
+    # outside the range of the unknowns, where the legs that leave the mesh
+    # have their half-step and end points, used to mask the test (max of an
+    # array with NaN) and gave "dV" silently
+    pol, _, layout = us.family_spec("bout_mms_cyl_sheared", 8)
+    good = _RadialDriftField(False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        grid, data, _ = us.make_unstructured_grid(None, pol, good, **layout, k2=False)
+        maps = us.trace_maps(grid, good)
+    R = np.array([grid.plane(j).dof[:, 0] for j in range(grid.ny)])
+    field = _NaNOutsideField(R.min(), R.max())
+    # In every plane and direction some half-step and end points lie
+    # outside, where the field is NaN
+    for name in ("forward", "backward"):
+        for key in (f"{name}_half_R", f"{name}_R"):
+            outside = (maps[key] < R.min()) | (maps[key] > R.max())
+            assert np.all(outside.any(axis=1)), key
+    with pytest.raises(ValueError, match="tube_volume='auto'.*not finite"):
+        us.k2_divergence(grid, field, maps, data)
+    # An explicit choice is not affected, and "auto" still works where the
+    # field is finite
+    for tube_volume, fld in (("B", field), ("dV", field), ("auto", good)):
+        _, stats = us.k2_divergence(grid, fld, maps, data, tube_volume=tube_volume)
+        assert stats["tube_volume"] == ("B" if tube_volume == "auto" else tube_volume)
