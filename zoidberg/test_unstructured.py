@@ -1254,6 +1254,7 @@ def test_dagp_once_for_identical_planes(monkeypatch, processes):
     a, c = slab(20), slab(21)
     b, d = copy.deepcopy(a), copy.deepcopy(a)
     d.Z[5] = np.nextafter(d.Z[5], 1.0)
+    d._invalidate()
     planes = [a, b, c, d, a, copy.deepcopy(c)]
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     options = {"ny": 6, "Ly": 1.0, "k2": False, "dirichlet_walls": False}

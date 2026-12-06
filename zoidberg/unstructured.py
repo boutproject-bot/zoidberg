@@ -2329,7 +2329,7 @@ def _plane_dagp(
             w_grad_q = pad(w_grad, k, 0.0)
             if w_val is not None:
                 w_val = np.vstack([pad(w_val, k, 0.0), pad(m_val, k, 0.0)])
-            del m_inds, m_val, m_eval, m_grad, s_inds
+            del m_inds, m_val, _, m_eval, m_grad, s_inds
             fi = np.concatenate([fi, f["i"]])
             fj = np.concatenate([fj, f["j"]])
             if shift is None:
@@ -2550,7 +2550,14 @@ def _same_plane(a, b):
     triangles, periods, origin, scalings, walls, kind of unknowns; the
     private attributes are caches derived from these and the record of
     ``gmsh_planes``). Whatever is computed from one plane alone, as its
-    perpendicular operator, is then the same for both."""
+    perpendicular operator, is then the same for both.
+
+    The caches are not compared, so both planes must be valid: a plane
+    whose nodes or triangles were changed in place needs its caches
+    dropped afterwards (``_invalidate()``; ``_topology = None`` after a
+    change of the triangles), as for any other use of the plane. A plane
+    with stale caches can compare equal to one with fresh caches and give
+    another result."""
     if a is b:
         return True
     if type(a) is not type(b):
@@ -2616,7 +2623,9 @@ def dagp_unstructured(
     nodes, triangles, walls etc., see :func:`_same_plane`; e.g. the planes
     that :func:`gmsh_planes` makes from equal curves) are computed, and
     their stability checked, once: the operator of a plane depends on
-    nothing else. The matrices are the same as without this.
+    nothing else. The matrices are the same as without this. The planes
+    must be valid (caches dropped after a change in place, see
+    :func:`_same_plane`).
     ``stats["planes_computed"]`` is the number of planes computed;
     ``stats["fallback"]`` and ``stats["not_verified"]`` count those only.
 

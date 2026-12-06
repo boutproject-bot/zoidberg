@@ -460,6 +460,7 @@ def _two_wall_slabs(seed):
     pols = [_wall_slab(seed), _wall_slab(seed)]
     k = pols[1].n_nodes // 2
     pols[1].Z[k] = np.nextafter(pols[1].Z[k], np.inf)
+    pols[1]._invalidate()
     return pols
 
 
