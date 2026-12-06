@@ -89,8 +89,9 @@ def test_lsq_cubic_exact_interior_and_seam():
     targets = np.vstack(
         [rng.uniform(0.0, 1.0, (50, 2)), rng.uniform(-0.02, 0.02, (20, 2)) % 1.0]
     )
-    inds, w, info = pol.lsq_weights(targets, order=3, snap_tol=None, strict=True)
-    assert info["fallback"] == 0
+    fit = pol.lsq_weights(targets, order=3, snap_tol=None, strict=True)
+    inds, w = fit.inds, fit.value
+    assert fit.fallback == 0
     off = pol.minimum_image(pol.points[inds] - targets[:, None, :])
     for deg in range(4):
         vals = poly(off[..., 0], off[..., 1], deg)
@@ -102,9 +103,8 @@ def test_lsq_gradient_exact():
     pol = strip()
     rng = np.random.default_rng(1)
     targets = np.column_stack((rng.uniform(-0.04, 0.04, 30), rng.uniform(0, 1, 30)))
-    inds, _w, wR, wZ, _info = pol.lsq_weights(
-        targets, order=3, gradient=True, snap_tol=None, strict=True
-    )
+    fit = pol.lsq_weights(targets, order=3, gradient=True, snap_tol=None, strict=True)
+    inds, wR, wZ = fit.inds, fit.dR, fit.dZ
     off = pol.minimum_image(pol.points[inds] - targets[:, None, :])
     f = 3 * off[..., 0] ** 3 - 2 * off[..., 0] * off[..., 1] ** 2 + off[..., 1] + 0.5
     # d/dR and d/dZ at offset 0: 0 and 1
@@ -115,8 +115,9 @@ def test_lsq_gradient_exact():
 def test_injection_snap():
     pol = strip()
     targets = pol.points[[0, 5, 17]]
-    inds, w, info = pol.lsq_weights(targets, order=3)
-    assert info["snapped"] == 3
+    fit = pol.lsq_weights(targets, order=3)
+    inds, w = fit.inds, fit.value
+    assert fit.snapped == 3
     assert np.all(inds[:, 0] == [0, 5, 17])
     assert np.all(w[:, 0] == 1.0) and np.all(w[:, 1:] == 0.0)
 
@@ -895,7 +896,8 @@ def test_lsq_eval_offsets_exact():
     rng = np.random.default_rng(1)
     targets = np.column_stack((rng.uniform(0.3, 0.7, 20), rng.uniform(0.3, 0.7, 20)))
     offsets = rng.uniform(-0.05, 0.05, (20, 2, 2))
-    inds, _, w_eval, _ = pol.lsq_weights(targets, order=4, eval_offsets=offsets)
+    fit = pol.lsq_weights(targets, order=4, eval_offsets=offsets)
+    inds, w_eval = fit.inds, fit.at_offsets
 
     def poly(R, Z):
         return 1 + R - 2 * Z + R**2 * Z - 3 * Z**4 + R**3 * Z
@@ -1134,7 +1136,8 @@ def test_lsq_blocks_and_repeated_targets_identical():
     for i in range(5):
         assert np.array_equal(ref[i], blocked[i])
         assert np.array_equal(ref[i], np.concatenate([s[i] for s in single]))
-    assert ref[5] == blocked[5]
+    # fallback and snapped
+    assert ref[5:] == blocked[5:]
 
 
 def test_parallel_planes_identical():
@@ -3050,7 +3053,8 @@ def test_lsq_weights_order_one_still_works():
     # The lowest allowed order: exact for linear functions
     pol = periodic_slab()
     target = np.array([[0.31, 0.47]])
-    inds, w, _ = pol.lsq_weights(target, order=1)
+    fit = pol.lsq_weights(target, order=1)
+    inds, w = fit.inds, fit.value
     offsets = pol.minimum_image(pol.dof[inds[0]] - target[0])
     assert np.isclose(w.sum(), 1.0)
     assert np.allclose(w[0] @ offsets, 0.0, atol=1e-13)

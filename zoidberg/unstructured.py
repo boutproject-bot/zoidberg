@@ -244,6 +244,7 @@ from collections import Counter
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from dataclasses import replace as dc_replace
+from typing import NamedTuple
 
 import numpy as np
 from scipy.spatial import KDTree
@@ -260,6 +261,19 @@ _GAUSS2 = (
 
 class StencilFallbackWarning(UserWarning):
     """Raised when a least-squares stencil has to drop to a lower order."""
+
+
+class Stencil(NamedTuple):
+    """Least-squares stencils of ``m`` target points, see
+    :meth:`UnstructuredPoloidalGrid.lsq_weights`."""
+
+    inds: np.ndarray  # (m, kmax) node indices, the nearest first
+    value: np.ndarray  # (m, kmax) weights of the value at the target
+    dR: np.ndarray | None  # (m, kmax) weights of d/dR (with gradient)
+    dZ: np.ndarray | None  # (m, kmax) weights of d/dZ (with gradient)
+    at_offsets: np.ndarray | None  # (m, q, kmax) values at the eval_offsets
+    fallback: int  # number of targets fitted with a lower order
+    snapped: int  # number of targets that coincide with a node
 
 
 def num_coefs(order):
@@ -1085,17 +1099,54 @@ class UnstructuredPoloidalGrid:
     ):
         """Least-squares value (and gradient) weights at target points.
 
-        Returns ``(inds, w_value[, w_dR, w_dZ][, w_eval], info)``, each of shape
-        ``(m, k)``, with ``k = num_coefs(order) + extra``. With
-        ``eval_offsets`` (shape ``(m, q, 2)``, physical offsets from each
-        target), ``w_eval`` (shape ``(m, q, k)``) evaluates the same fitted
-        polynomial at ``target + offset``. ``info`` contains
-        ``fallback`` (number of points that dropped to a lower order) and
-        ``snapped`` (number of injections). Value weights are exact for
-        polynomials of total degree <= order. ``nodes`` (index array) restricts
-        the stencils to these nodes (default: all nodes). ``order`` must be
-        at least 1 (the fit always includes the gradient); ``ValueError``
-        otherwise.
+        A polynomial of total degree ``order`` is fitted to the unknowns
+        nearest to each target, in coordinates scaled by ``h``; the weights
+        give its value (and derivatives) at the target. The value weights
+        are exact for polynomials of total degree <= ``order``.
+
+        Parameters
+        ----------
+        targets : array_like, shape (m, 2)
+            Target points (R, Z)
+        order : int
+            Polynomial order of the fit, at least 1 (the fit always
+            includes the gradient)
+        extra : int
+            A fit uses the ``k0 = num_coefs(order) + extra`` nearest nodes
+        gradient : bool
+            Also return the weights of the derivatives
+        snap_tol : float or None
+            A target within ``snap_tol`` (scaled distance) of a node gets
+            the injection from that node as its value weights
+        max_cond : float
+            Largest condition number of an accepted fit. An
+            ill-conditioned stencil (e.g. next to a wall, where the nearest
+            nodes span too few layers) first grows to ``k0 + 6`` and
+            ``k0 + 14`` nodes, then drops in order
+        strict : bool
+            ``ValueError`` instead of a fit of lower order
+        weight_power : float
+            Weight ``(r0 / max(r, r0))**weight_power`` of the nodes in the
+            fit, with r the scaled distance and r0 the larger of the
+            nearest distance and one node spacing; 0: unweighted
+        eval_offsets : array_like, shape (m, q, 2), optional
+            Physical offsets from each target at which the fitted
+            polynomial is evaluated as well
+        nodes : array of int, optional
+            Restrict the stencils to these nodes (default: all nodes)
+
+        Returns
+        -------
+        Stencil
+            ``inds``, ``value`` (and ``dR``, ``dZ`` with ``gradient``) of
+            shape ``(m, kmax)``, where ``kmax = k0 + 14`` (less if the mesh
+            has fewer nodes): the ``kmax`` nearest nodes of each target and
+            their weights, which are zero beyond the nodes that the fit of
+            the target used (the first ``k0`` unless it had to grow).
+            ``at_offsets``, shape ``(m, q, kmax)``, with ``eval_offsets``.
+            ``fallback``: number of targets fitted with a lower order (one
+            :class:`StencilFallbackWarning` for all); ``snapped``: number
+            of injections.
         """
         if order < 1:
             raise ValueError(
@@ -1112,46 +1163,65 @@ class UnstructuredPoloidalGrid:
                 f"Need at least {k0} nodes for an order-{order} stencil, "
                 f"mesh has {n_avail}"
             )
+        if eval_offsets is not None:
+            eval_offsets = np.asarray(eval_offsets, dtype=float)
         # The fits are independent per target: process the targets in blocks
         # so that the work arrays (Vandermonde matrices, SVDs, pseudo-
         # inverses: O(block * k * num_coefs)) stay small
         block = self.lsq_block_size
-        if m > block:
-            parts = []
-            for start in range(0, m, block):
-                sl = slice(start, start + block)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", StencilFallbackWarning)
-                    parts.append(
-                        self.lsq_weights(
-                            targets[sl],
-                            order=order,
-                            extra=extra,
-                            gradient=gradient,
-                            snap_tol=snap_tol,
-                            max_cond=max_cond,
-                            strict=strict,
-                            weight_power=weight_power,
-                            eval_offsets=None
-                            if eval_offsets is None
-                            else np.asarray(eval_offsets, dtype=float)[sl],
-                            nodes=nodes,
-                        )
-                    )
-            info = {
-                key: sum(part[-1][key] for part in parts)
-                for key in ("fallback", "snapped")
-            }
-            if info["fallback"]:
-                warnings.warn(
-                    f"{info['fallback']} of {m} stencils dropped below order {order}",
-                    StencilFallbackWarning,
-                )
-            n_out = len(parts[0]) - 1
-            out = tuple(
-                np.concatenate([part[i] for part in parts]) for i in range(n_out)
+        parts = []
+        for start in range(0, max(m, 1), block):
+            sl = slice(start, start + block)
+            part = self._lsq_block(
+                targets[sl],
+                None if eval_offsets is None else eval_offsets[sl],
+                order,
+                extra,
+                snap_tol,
+                max_cond,
+                strict,
+                weight_power,
+                nodes,
             )
-            return out + (info,)
+            if not gradient:
+                part = part._replace(dR=None, dZ=None)
+            parts.append(part)
+        if len(parts) == 1:
+            out = parts[0]
+        else:
+            out = Stencil(
+                *(
+                    None if a[0] is None else np.concatenate(a)
+                    for a in list(zip(*parts))[:5]
+                ),
+                fallback=sum(part.fallback for part in parts),
+                snapped=sum(part.snapped for part in parts),
+            )
+        if out.fallback:
+            warnings.warn(
+                f"{out.fallback} of {m} stencils dropped below order {order}",
+                StencilFallbackWarning,
+            )
+        return out
+
+    def _lsq_block(
+        self,
+        targets,
+        eval_offsets,
+        order,
+        extra,
+        snap_tol,
+        max_cond,
+        strict,
+        weight_power,
+        nodes,
+    ):
+        """:meth:`lsq_weights` for one block of targets (arguments as there,
+        ``targets`` and ``eval_offsets`` as arrays), always with the
+        gradient weights and without the warning."""
+        m = len(targets)
+        k0 = num_coefs(order) + extra
+        n_avail = self.n_nodes if nodes is None else len(nodes)
         # Targets that occur several times (e.g. the reconstructions around
         # a node, evaluated at each of its face points) are fitted once
         inverse = None
@@ -1239,17 +1309,8 @@ class UnstructuredPoloidalGrid:
         if inverse is not None:
             inds, w_val, w_dR, w_dZ = (a[inverse] for a in (inds, w_val, w_dR, w_dZ))
             snapped, fallback_targets = snapped[inverse], fallback_targets[inverse]
-        fallback = int(np.sum(fallback_targets))
-        if fallback:
-            warnings.warn(
-                f"{fallback} of {m} stencils dropped below order {order}",
-                StencilFallbackWarning,
-            )
-        out = (inds, w_val)
-        if gradient:
-            out += (w_dR, w_dZ)
+        w_eval = None
         if eval_offsets is not None:
-            eval_offsets = np.asarray(eval_offsets, dtype=float)
             w_eval = np.zeros((m, eval_offsets.shape[1], kmax))
             for idx, p, kk, P in groups:
                 if inverse is None:
@@ -1262,9 +1323,15 @@ class UnstructuredPoloidalGrid:
                 off = eval_offsets[sel]
                 mono = _monomials(off[..., 0] / self.h[0], off[..., 1] / self.h[1], p)
                 w_eval[sel, :, :kk] = mono @ Psel
-            out += (w_eval,)
-        info = {"fallback": fallback, "snapped": int(np.sum(snapped))}
-        return out + (info,)
+        return Stencil(
+            inds,
+            w_val,
+            w_dR,
+            w_dZ,
+            w_eval,
+            fallback=int(np.sum(fallback_targets)),
+            snapped=int(np.sum(snapped)),
+        )
 
     def in_domain(self, pos, tol=1e-9):
         """True where positions lie inside the meshed domain: a barycentric
@@ -1985,7 +2052,7 @@ def som_weights(
                 pos = np.column_stack(
                     (maps[f"{name}_R"][y, src], maps[f"{name}_Z"][y, src])
                 )
-                inds, w, info = target.lsq_weights(
+                fit = target.lsq_weights(
                     pos,
                     order=order,
                     extra=extra,
@@ -1994,13 +2061,13 @@ def som_weights(
                     snap_tol=snap_tol,
                     nodes=None if map_walls else np.flatnonzero(grid.interior),
                 )
-                stats["fallback"] += info["fallback"]
-                stats["snapped"] += info["snapped"]
-                keep = np.abs(w) > 1e-14
+                stats["fallback"] += fit.fallback
+                stats["snapped"] += fit.snapped
+                keep = np.abs(fit.value) > 1e-14
                 leg = interior_leg[node_x[src], y, 0]
                 e_leg.append(np.broadcast_to(leg[:, None], keep.shape)[keep])
-                e_col.append(cell_number[node_x[inds], yt, 0][keep])
-                e_val.append(w[keep])
+                e_col.append(cell_number[node_x[fit.inds], yt, 0][keep])
+                e_val.append(fit.value[keep])
             bsrc = np.flatnonzero((hit[y] != 0) & grid.interior)
             e_leg.append(boundary_leg[node_x[bsrc], y, 0])
             e_col.append(bnd[node_x[bsrc], y, 0])
@@ -2225,16 +2292,17 @@ def _plane_dagp(
         "snap_tol": None,
         "strict": strict,
     }
-    inds, w_val, w_dR, w_dZ, info = iso.lsq_weights(pol.wrap(fp), **lsq)
+    fit = iso.lsq_weights(pol.wrap(fp), **lsq)
+    inds, w_val, fallback = fit.inds, fit.value, fit.fallback
     nvec = np.repeat(normal, nq, axis=0) * np.tile(wq, n_faces)[:, None]
     if cylindrical:
         nvec = nvec * pol.wrap(fp)[:, :1]  # R at each face point
-    w_grad = nvec[:, :1] * w_dR + nvec[:, 1:] * w_dZ
+    w_grad = nvec[:, :1] * fit.dR + nvec[:, 1:] * fit.dZ
     # Arrays that are not needed again are released as soon as possible
     # (here and below): the largest ones of a plane would otherwise all
     # be alive during the last fits. The value weights of the gradient
     # fits are only used without a separate value fit
-    del w_dR, w_dZ
+    del fit
     if value_order is not None:
         w_val = None
     fi = np.repeat(f["i"], nq)
@@ -2254,7 +2322,6 @@ def _plane_dagp(
         shift = None
         edge_s = edge
         mid_s = None
-    fallback = info["fallback"]
     beta = 0.0
     max_re = None
 
@@ -2266,11 +2333,12 @@ def _plane_dagp(
         # Prediction P(x_j) - P(x_i) of the order-p fit around the
         # midpoint: the bracket is O(h^(p+1))
         half = 0.5 * edge_s[:, None, :]
-        m_inds, m_val, _, _, m_eval, m_info = iso.lsq_weights(
+        fit = iso.lsq_weights(
             mid, eval_offsets=np.concatenate([-half, half], axis=1), **lsq
         )
-        m_grad = -c[:, None] * (m_eval[:, 1, :] - m_eval[:, 0, :])
-        fallback += m_info["fallback"]
+        m_inds, m_val = fit.inds, fit.value
+        m_grad = -c[:, None] * (fit.at_offsets[:, 1, :] - fit.at_offsets[:, 0, :])
+        fallback += fit.fallback
         # Append the two-point difference as two extra columns
         k = max(inds.shape[1], m_inds.shape[1]) + 2
 
@@ -2289,7 +2357,7 @@ def _plane_dagp(
         w_grad_q = pad(w_grad, k, 0.0)
         if w_val is not None:
             w_val = np.vstack([pad(w_val, k, 0.0), pad(m_val, k, 0.0)])
-        del m_inds, m_val, _, m_eval, m_grad, s_inds
+        del fit, m_inds, m_val, m_grad, s_inds
         fi = np.concatenate([fi, f["i"]])
         fj = np.concatenate([fj, f["j"]])
         if shift is None:
@@ -2365,10 +2433,11 @@ def _plane_dagp(
         warnings.simplefilter("ignore", StencilFallbackWarning)
         for start in range(0, 2 * nfp, pol.lsq_block_size):
             sel = by_node[start : start + pol.lsq_block_size]
-            r_inds, _, w_e, r_info = iso.lsq_weights(
+            fit = iso.lsq_weights(
                 pol.dof[side[sel]], eval_offsets=off_s[sel, None, :], **lsq_v
             )
-            r_fallback += r_info["fallback"]
+            r_inds, w_e = fit.inds, fit.at_offsets
+            r_fallback += fit.fallback
             if left_inds is None:
                 shape = (nfp, r_inds.shape[1])
                 left_inds = np.empty(shape, dtype=r_inds.dtype)
@@ -2381,7 +2450,7 @@ def _plane_dagp(
             is_r = ~is_l
             right_inds[sel[is_r] - nfp] = r_inds[is_r]
             right_w[sel[is_r] - nfp] = w_e[is_r, 0]
-            del r_inds, _, w_e
+            del fit, r_inds, w_e
     if r_fallback:
         warnings.warn(
             f"{r_fallback} of {2 * nfp} stencils dropped below order {lsq_v['order']}",
@@ -2398,14 +2467,16 @@ def _plane_dagp(
         pts = pol.wrap(fp)
         if stabilisation:
             pts = np.vstack([pts, mid])
-        v_inds, v_val, v_info = iso.lsq_weights(
+        fit = iso.lsq_weights(
             pts,
             order=value_order,
             extra=min(value_extra, max(pol.n_nodes - num_coefs(value_order), 0)),
             snap_tol=None,
             strict=strict,
         )
-        fallback += v_info["fallback"]
+        v_inds, v_val = fit.inds, fit.value
+        fallback += fit.fallback
+        del fit
     owner_node = np.minimum(fi, fj)
     # Smaller block (it is pickled to the calling process and alive during
     # the assembly): the stencils hold node numbers of this plane, which
