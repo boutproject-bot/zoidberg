@@ -1926,9 +1926,7 @@ def som_weights(
     cell_number = np.full((nx, ny, 1), -1, dtype=int)
     cell_number[x_ev, :, 0] = np.arange(n_ev * ny).reshape(n_ev, ny)
     n_evolving = n_ev * ny
-    cell_number[node_x[walls], :, 0] = n_evolving + np.arange(n_w * ny).reshape(
-        n_w, ny
-    )
+    cell_number[node_x[walls], :, 0] = n_evolving + np.arange(n_w * ny).reshape(n_w, ny)
     next_cell = n_evolving + n_w * ny
 
     # Parallel-boundary virtual cells: for each evolving node and y the
@@ -2134,9 +2132,6 @@ def _kept_face_points(evolving, fi, fj, perp_walls):
     return evolving[fi] & evolving[fj]
 
 
-
-
-
 def _plane_dagp(
     pol,
     order=3,
@@ -2206,217 +2201,213 @@ def _plane_dagp(
         )
         extra = max(max_extra, 0)
 
-    saved_h = pol.h.copy()
-    pol.h = np.full(2, np.sqrt(saved_h[0] * saved_h[1]))
-    _drop_trees(pol)
-    try:
-        f = pol.faces()
-        vol = pol.dual_volumes(cylindrical=cylindrical)
-        tq, wq = _GAUSS2
-        nq = len(tq)
-        n_faces = len(f["i"])
-        s, e = f["start"], f["end"]
-        d = e - s  # (n_faces, 2)
-        # normal (dZ, -dR) has length |d|; quadrature weight includes length
-        normal = np.column_stack((d[:, 1], -d[:, 0]))
-        xi = pol.points[f["i"]]
-        fp = xi[:, None, :] + s[:, None, :] + tq[None, :, None] * d[:, None, :]
-        fp = fp.reshape(-1, 2)
-        lsq = {
-            "order": order,
-            "extra": extra,
-            "gradient": True,
-            "snap_tol": None,
-            "strict": strict,
-        }
-        inds, w_val, w_dR, w_dZ, info = pol.lsq_weights(pol.wrap(fp), **lsq)
-        nvec = np.repeat(normal, nq, axis=0) * np.tile(wq, n_faces)[:, None]
+    f = pol.faces()
+    # The least-squares fits use physical distances: they are made on a
+    # copy of the plane with the same scaling in R and Z (and its own
+    # search trees). The copy shares the cached faces and unknowns
+    dof = pol.dof  # (cached before the copy)
+    iso = copy.copy(pol)
+    iso.h = np.full(2, np.sqrt(pol.h[0] * pol.h[1]))
+    _drop_trees(iso)
+    vol = pol.dual_volumes(cylindrical=cylindrical)
+    tq, wq = _GAUSS2
+    nq = len(tq)
+    n_faces = len(f["i"])
+    s, e = f["start"], f["end"]
+    d = e - s  # (n_faces, 2)
+    # normal (dZ, -dR) has length |d|; quadrature weight includes length
+    normal = np.column_stack((d[:, 1], -d[:, 0]))
+    xi = pol.points[f["i"]]
+    fp = xi[:, None, :] + s[:, None, :] + tq[None, :, None] * d[:, None, :]
+    fp = fp.reshape(-1, 2)
+    lsq = {
+        "order": order,
+        "extra": extra,
+        "gradient": True,
+        "snap_tol": None,
+        "strict": strict,
+    }
+    inds, w_val, w_dR, w_dZ, info = iso.lsq_weights(pol.wrap(fp), **lsq)
+    nvec = np.repeat(normal, nq, axis=0) * np.tile(wq, n_faces)[:, None]
+    if cylindrical:
+        nvec = nvec * pol.wrap(fp)[:, :1]  # R at each face point
+    w_grad = nvec[:, :1] * w_dR + nvec[:, 1:] * w_dZ
+    # Arrays that are not needed again are released as soon as possible
+    # (here and below): the largest ones of a plane would otherwise all
+    # be alive during the last fits. The value weights of the gradient
+    # fits are only used without a separate value fit
+    del w_dR, w_dZ
+    if value_order is not None:
+        w_val = None
+    fi = np.repeat(f["i"], nq)
+    fj = np.repeat(f["j"], nq)
+    # Face-point positions relative to node i, and x_j - x_i (for flows)
+    edge = pol.minimum_image(pol.points[f["j"]] - xi)
+    pos_i = (s[:, None, :] + tq[None, :, None] * d[:, None, :]).reshape(-1, 2)
+    edge_fp = np.repeat(edge, nq, axis=0)
+    if pol.centroid_dofs:
+        # Unknowns at the dual-cell centroids: the two-point
+        # stabilisation connects the unknowns, and reconstructions start
+        # from them. shift = node - unknown (relative positions)
+        shift = pol.minimum_image(pol.points - dof)
+        edge_s = pol.minimum_image(dof[f["j"]] - dof[f["i"]])
+        mid_s = pol.wrap(dof[f["i"]] + 0.5 * edge_s)
+    else:
+        shift = None
+        edge_s = edge
+        mid_s = None
+    fallback = info["fallback"]
+    beta = 0.0
+    max_re = None
+
+    if stabilisation:
+        mid = pol.wrap(xi + 0.5 * edge) if mid_s is None else mid_s
+        c = np.sum(normal**2, axis=1) / np.sum(edge_s * normal, axis=1)
         if cylindrical:
-            nvec = nvec * pol.wrap(fp)[:, :1]  # R at each face point
-        w_grad = nvec[:, :1] * w_dR + nvec[:, 1:] * w_dZ
-        # Arrays that are not needed again are released as soon as possible
-        # (here and below): the largest ones of a plane would otherwise all
-        # be alive during the last fits. The value weights of the gradient
-        # fits are only used without a separate value fit
-        del w_dR, w_dZ
-        if value_order is not None:
-            w_val = None
-        fi = np.repeat(f["i"], nq)
-        fj = np.repeat(f["j"], nq)
-        # Face-point positions relative to node i, and x_j - x_i (for flows)
-        edge = pol.minimum_image(pol.points[f["j"]] - xi)
-        pos_i = (s[:, None, :] + tq[None, :, None] * d[:, None, :]).reshape(-1, 2)
-        edge_fp = np.repeat(edge, nq, axis=0)
-        if pol.centroid_dofs:
-            # Unknowns at the dual-cell centroids: the two-point
-            # stabilisation connects the unknowns, and reconstructions start
-            # from them. shift = node - unknown (relative positions)
-            dof = pol.dof
-            shift = pol.minimum_image(pol.points - dof)
-            edge_s = pol.minimum_image(dof[f["j"]] - dof[f["i"]])
-            mid_s = pol.wrap(dof[f["i"]] + 0.5 * edge_s)
+            c = c * mid[:, 0]
+        # Prediction P(x_j) - P(x_i) of the order-p fit around the
+        # midpoint: the bracket is O(h^(p+1))
+        half = 0.5 * edge_s[:, None, :]
+        m_inds, m_val, _, _, m_eval, m_info = iso.lsq_weights(
+            mid, eval_offsets=np.concatenate([-half, half], axis=1), **lsq
+        )
+        m_grad = -c[:, None] * (m_eval[:, 1, :] - m_eval[:, 0, :])
+        fallback += m_info["fallback"]
+        # Append the two-point difference as two extra columns
+        k = max(inds.shape[1], m_inds.shape[1]) + 2
+
+        def pad(a, width, fill):
+            out = np.full((a.shape[0], width), fill, dtype=a.dtype)
+            out[:, : a.shape[1]] = a
+            return out
+
+        s_inds = pad(m_inds, k, 0)
+        s_inds[:, -2] = f["i"]
+        s_inds[:, -1] = f["j"]
+        s_grad = pad(m_grad, k, 0.0)  # for beta = 1
+        s_grad[:, -2] -= c
+        s_grad[:, -1] += c
+        inds = np.vstack([pad(inds, k, 0), s_inds])
+        w_grad_q = pad(w_grad, k, 0.0)
+        if w_val is not None:
+            w_val = np.vstack([pad(w_val, k, 0.0), pad(m_val, k, 0.0)])
+        del m_inds, m_val, _, m_eval, m_grad, s_inds
+        fi = np.concatenate([fi, f["i"]])
+        fj = np.concatenate([fj, f["j"]])
+        if shift is None:
+            pos_i = np.vstack([pos_i, 0.5 * edge])
         else:
-            shift = None
-            edge_s = edge
-            mid_s = None
-        fallback = info["fallback"]
-        beta = 0.0
-        max_re = None
+            pos_i = np.vstack([pos_i, 0.5 * edge_s - shift[f["i"]]])
+        edge_fp = np.vstack([edge_fp, edge])
 
-        if stabilisation:
-            mid = pol.wrap(xi + 0.5 * edge) if mid_s is None else mid_s
-            c = np.sum(normal**2, axis=1) / np.sum(edge_s * normal, axis=1)
-            if cylindrical:
-                c = c * mid[:, 0]
-            # Prediction P(x_j) - P(x_i) of the order-p fit around the
-            # midpoint: the bracket is O(h^(p+1))
-            half = 0.5 * edge_s[:, None, :]
-            m_inds, m_val, _, _, m_eval, m_info = pol.lsq_weights(
-                mid, eval_offsets=np.concatenate([-half, half], axis=1), **lsq
-            )
-            m_grad = -c[:, None] * (m_eval[:, 1, :] - m_eval[:, 0, :])
-            fallback += m_info["fallback"]
-            # Append the two-point difference as two extra columns
-            k = max(inds.shape[1], m_inds.shape[1]) + 2
-
-            def pad(a, width, fill):
-                out = np.full((a.shape[0], width), fill, dtype=a.dtype)
-                out[:, : a.shape[1]] = a
-                return out
-
-            s_inds = pad(m_inds, k, 0)
-            s_inds[:, -2] = f["i"]
-            s_inds[:, -1] = f["j"]
-            s_grad = pad(m_grad, k, 0.0)  # for beta = 1
-            s_grad[:, -2] -= c
-            s_grad[:, -1] += c
-            inds = np.vstack([pad(inds, k, 0), s_inds])
-            w_grad_q = pad(w_grad, k, 0.0)
-            if w_val is not None:
-                w_val = np.vstack([pad(w_val, k, 0.0), pad(m_val, k, 0.0)])
-            del m_inds, m_val, _, m_eval, m_grad, s_inds
-            fi = np.concatenate([fi, f["i"]])
-            fj = np.concatenate([fj, f["j"]])
-            if shift is None:
-                pos_i = np.vstack([pos_i, 0.5 * edge])
-            else:
-                pos_i = np.vstack([pos_i, 0.5 * edge_s - shift[f["i"]]])
-            edge_fp = np.vstack([edge_fp, edge])
-
-            n, nfp = pol.n_nodes, len(fi)
-            rows = np.repeat(np.arange(nfp), inds.shape[1])
-            div = csr_matrix(
-                (
-                    np.concatenate([1.0 / vol[fi], -1.0 / vol[fj]]),
-                    (np.concatenate([fi, fj]), np.tile(np.arange(nfp), 2)),
-                ),
-                shape=(n, nfp),
-            )
-            # Evolving block: wall rows dropped, wall values fixed (their
-            # columns only add a source), dropped face points removed
-            ev = np.ones(n, dtype=bool) if evolving is None else evolving
-            kept = _kept_face_points(ev, fi, fj, perp_walls)
-            block = not (ev.all() and kept.all())
+        n, nfp = pol.n_nodes, len(fi)
+        rows = np.repeat(np.arange(nfp), inds.shape[1])
+        div = csr_matrix(
+            (
+                np.concatenate([1.0 / vol[fi], -1.0 / vol[fj]]),
+                (np.concatenate([fi, fj]), np.tile(np.arange(nfp), 2)),
+            ),
+            shape=(n, nfp),
+        )
+        # Evolving block: wall rows dropped, wall values fixed (their
+        # columns only add a source), dropped face points removed
+        ev = np.ones(n, dtype=bool) if evolving is None else evolving
+        kept = _kept_face_points(ev, fi, fj, perp_walls)
+        block = not (ev.all() and kept.all())
+        if block:
+            div = div[ev][:, kept]
+        beta = stabilisation
+        if not ev.any():
+            warnings.warn("No evolving nodes; stability check skipped")
+            w_grad = np.vstack([w_grad_q, beta * s_grad])
+        while ev.any():
+            w_grad = np.vstack([w_grad_q, beta * s_grad])
+            grad = csr_matrix((w_grad.ravel(), (rows, inds.ravel())), shape=(nfp, n))
             if block:
-                div = div[ev][:, kept]
-            beta = stabilisation
-            if not ev.any():
-                warnings.warn("No evolving nodes; stability check skipped")
-                w_grad = np.vstack([w_grad_q, beta * s_grad])
-            while ev.any():
-                w_grad = np.vstack([w_grad_q, beta * s_grad])
-                grad = csr_matrix(
-                    (w_grad.ravel(), (rows, inds.ravel())), shape=(nfp, n)
-                )
-                if block:
-                    grad = grad[kept][:, ev]
-                max_re = _max_real_eigenvalue(div @ grad, plane=plane)
-                if (
-                    not np.isfinite(max_re)  # not verified (warned)
-                    or max_re <= stability_tol
-                    or 2 * beta > max_stabilisation
-                ):
-                    break
-                beta *= 2
-            if max_re is not None and np.isfinite(max_re) and max_re > stability_tol:
-                warnings.warn(
-                    f"Perpendicular operator still has growing modes "
-                    f"(max Re = {max_re:.2g} * norm) with beta = {beta}"
-                )
-            div = grad = rows = s_grad = w_grad_q = None
-
-        # Upwind reconstruction of a at each face point from either side:
-        # order-p fit around the side's unknown, evaluated at the face point,
-        # O(h^(p+1)). (A linear reconstruction is only O(h^2) per face point,
-        # which on irregular meshes gives an O(h) truncation error once
-        # upwinding is on.)
-        lsq_v = dict(lsq, gradient=False)
-
-        # Offsets from the unknowns (nodes or dual-cell centroids). Both
-        # sides together, sorted by unknown: lsq_weights fits each distinct
-        # target of a block once, so every unknown is fitted about once
-        # instead of once per block that contains one of its faces. The
-        # blocks are passed one at a time (the same blocks as lsq_weights
-        # would form) and scattered straight into the left/right arrays, so
-        # that only one block of fit results is alive at a time
-        off_l, off_r = pos_i, pos_i - edge_fp
-        if shift is not None:
-            off_l, off_r = off_l + shift[fi], off_r + shift[fj]
-        nfp = len(fi)
-        side = np.concatenate([fi, fj])
-        off_s = np.concatenate([off_l, off_r])
-        by_node = np.argsort(side, kind="stable")
-        left_inds = right_inds = left_w = right_w = None
-        r_fallback = 0
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", StencilFallbackWarning)
-            for start in range(0, 2 * nfp, pol.lsq_block_size):
-                sel = by_node[start : start + pol.lsq_block_size]
-                r_inds, _, w_e, r_info = pol.lsq_weights(
-                    pol.dof[side[sel]], eval_offsets=off_s[sel, None, :], **lsq_v
-                )
-                r_fallback += r_info["fallback"]
-                if left_inds is None:
-                    shape = (nfp, r_inds.shape[1])
-                    left_inds = np.empty(shape, dtype=r_inds.dtype)
-                    right_inds = np.empty(shape, dtype=r_inds.dtype)
-                    left_w = np.empty(shape, dtype=w_e.dtype)
-                    right_w = np.empty(shape, dtype=w_e.dtype)
-                is_l = sel < nfp
-                left_inds[sel[is_l]] = r_inds[is_l]
-                left_w[sel[is_l]] = w_e[is_l, 0]
-                is_r = ~is_l
-                right_inds[sel[is_r] - nfp] = r_inds[is_r]
-                right_w[sel[is_r] - nfp] = w_e[is_r, 0]
-                del r_inds, _, w_e
-        if r_fallback:
+                grad = grad[kept][:, ev]
+            max_re = _max_real_eigenvalue(div @ grad, plane=plane)
+            if (
+                not np.isfinite(max_re)  # not verified (warned)
+                or max_re <= stability_tol
+                or 2 * beta > max_stabilisation
+            ):
+                break
+            beta *= 2
+        if max_re is not None and np.isfinite(max_re) and max_re > stability_tol:
             warnings.warn(
-                f"{r_fallback} of {2 * nfp} stencils dropped below order "
-                f"{lsq_v['order']}",
-                StencilFallbackWarning,
+                f"Perpendicular operator still has growing modes "
+                f"(max Re = {max_re:.2g} * norm) with beta = {beta}"
             )
-        fallback += r_fallback
+        div = grad = rows = s_grad = w_grad_q = None
 
-        # Face values of the coefficient a. By default they come from the
-        # gradient fit; a separate lower-order fit is enough for second order
-        # (the flux error (delta a) S.grad f is O(h^(q+2)) per face for an
-        # order-q value fit) and needs far fewer nodes
-        v_inds = v_val = None
-        if value_order is not None:
-            pts = pol.wrap(fp)
-            if stabilisation:
-                pts = np.vstack([pts, mid])
-            v_inds, v_val, v_info = pol.lsq_weights(
-                pts,
-                order=value_order,
-                extra=min(value_extra, max(pol.n_nodes - num_coefs(value_order), 0)),
-                snap_tol=None,
-                strict=strict,
+    # Upwind reconstruction of a at each face point from either side:
+    # order-p fit around the side's unknown, evaluated at the face point,
+    # O(h^(p+1)). (A linear reconstruction is only O(h^2) per face point,
+    # which on irregular meshes gives an O(h) truncation error once
+    # upwinding is on.)
+    lsq_v = dict(lsq, gradient=False)
+
+    # Offsets from the unknowns (nodes or dual-cell centroids). Both
+    # sides together, sorted by unknown: lsq_weights fits each distinct
+    # target of a block once, so every unknown is fitted about once
+    # instead of once per block that contains one of its faces. The
+    # blocks are passed one at a time (the same blocks as lsq_weights
+    # would form) and scattered straight into the left/right arrays, so
+    # that only one block of fit results is alive at a time
+    off_l, off_r = pos_i, pos_i - edge_fp
+    if shift is not None:
+        off_l, off_r = off_l + shift[fi], off_r + shift[fj]
+    nfp = len(fi)
+    side = np.concatenate([fi, fj])
+    off_s = np.concatenate([off_l, off_r])
+    by_node = np.argsort(side, kind="stable")
+    left_inds = right_inds = left_w = right_w = None
+    r_fallback = 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", StencilFallbackWarning)
+        for start in range(0, 2 * nfp, pol.lsq_block_size):
+            sel = by_node[start : start + pol.lsq_block_size]
+            r_inds, _, w_e, r_info = iso.lsq_weights(
+                pol.dof[side[sel]], eval_offsets=off_s[sel, None, :], **lsq_v
             )
-            fallback += v_info["fallback"]
-    finally:
-        pol.h = saved_h
-        _drop_trees(pol)
+            r_fallback += r_info["fallback"]
+            if left_inds is None:
+                shape = (nfp, r_inds.shape[1])
+                left_inds = np.empty(shape, dtype=r_inds.dtype)
+                right_inds = np.empty(shape, dtype=r_inds.dtype)
+                left_w = np.empty(shape, dtype=w_e.dtype)
+                right_w = np.empty(shape, dtype=w_e.dtype)
+            is_l = sel < nfp
+            left_inds[sel[is_l]] = r_inds[is_l]
+            left_w[sel[is_l]] = w_e[is_l, 0]
+            is_r = ~is_l
+            right_inds[sel[is_r] - nfp] = r_inds[is_r]
+            right_w[sel[is_r] - nfp] = w_e[is_r, 0]
+            del r_inds, _, w_e
+    if r_fallback:
+        warnings.warn(
+            f"{r_fallback} of {2 * nfp} stencils dropped below order {lsq_v['order']}",
+            StencilFallbackWarning,
+        )
+    fallback += r_fallback
+
+    # Face values of the coefficient a. By default they come from the
+    # gradient fit; a separate lower-order fit is enough for second order
+    # (the flux error (delta a) S.grad f is O(h^(q+2)) per face for an
+    # order-q value fit) and needs far fewer nodes
+    v_inds = v_val = None
+    if value_order is not None:
+        pts = pol.wrap(fp)
+        if stabilisation:
+            pts = np.vstack([pts, mid])
+        v_inds, v_val, v_info = iso.lsq_weights(
+            pts,
+            order=value_order,
+            extra=min(value_extra, max(pol.n_nodes - num_coefs(value_order), 0)),
+            snap_tol=None,
+            strict=strict,
+        )
+        fallback += v_info["fallback"]
     owner_node = np.minimum(fi, fj)
     # Smaller block (it is pickled to the calling process and alive during
     # the assembly): the stencils hold node numbers of this plane, which
@@ -3910,10 +3901,10 @@ def _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, stacklevel):
     (see :func:`trace_maps`), whatever ``dirichlet_walls``.
     ``stacklevel`` counts from the caller of this function."""
     no_dirichlet = bool(np.all(grid.interior))
-    marked = any(
-        p.walls is not None and len(p.walls[1]) for p in grid._planes
+    marked = any(p.walls is not None and len(p.walls[1]) for p in grid._planes)
+    no_nodes = (
+        "the grid has no Dirichlet wall nodes (dirichlet_walls=False or no walls)"
     )
-    no_nodes = "the grid has no Dirichlet wall nodes (dirichlet_walls=False or no walls)"
     ignored = []
     if no_dirichlet and not map_walls:
         ignored.append(("map_walls=False", no_nodes))
