@@ -37,7 +37,7 @@ true`` (the default).
 The physical parameters default to those of ``HaGrids.py`` and can be
 changed with the options below. ``HaGrids.py`` is loaded from ``--hagrids``
 (default: next to this file); it must have its script part under
-``if __name__ == "__main__":``: everything from the ``#%% Poincare plot``
+``if __name__ == "__main__":``: everything from the ``# %% Poincare plot``
 parameter block on, indented under that line (PR #100 will contain this
 guard). ``flag_type_A_fun = 1`` in the script
 part of ``HaGrids.py`` is not passed to ``Markarov_grid`` there, so the
@@ -108,7 +108,7 @@ def load_hagrids(path):
         raise RuntimeError(
             f"{path} has no 'if __name__ == \"__main__\":' guard, so loading it "
             "would run its whole script. Put its script part (everything from "
-            "the '#%% Poincare plot' parameter block on) inside "
+            "the '# %% Poincare plot' parameter block on) inside "
             "'if __name__ == \"__main__\":', as PR #100 will"
         )
     spec = importlib.util.spec_from_file_location("HaGrids", path)
