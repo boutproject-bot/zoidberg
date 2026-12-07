@@ -71,6 +71,12 @@ def test_tongue_extra_node_uses_initial_mesh_fallback(gmsh_calls):
     assert len(grid.walls[0]) == 51 and len(grid.walls[1]) == 132
     # The Delaunay re-meshing gave one node too many, so the initial mesh was
     # used. If gmsh no longer inserts the node this fails: find a new case.
+    if gmsh_calls == [(5, False), (5, True)]:
+        pytest.skip(
+            "gmsh's Delaunay re-meshing no longer inserts the extra node of "
+            "this geometry: the fallback is covered by "
+            "test_fallback_forced_by_patched_gmsh; find a new reproducer"
+        )
     assert gmsh_calls == [(5, False), (5, True), (3, True)]
     # Every first-pass interior node is kept
     interior = base.R[len(base.walls[0]) : base.n_nodes - len(base.walls[1])]
@@ -102,3 +108,35 @@ def test_disc_without_tongue_no_fallback(gmsh_calls):
     grid = P.from_gmsh(outer, INNER, n_nodes=n_base + ADD, **KW)
     assert grid.n_nodes == n_base + ADD
     assert gmsh_calls == [(5, False), (5, True)]
+
+
+def test_fallback_forced_by_patched_gmsh(monkeypatch):
+    # The Delaunay re-meshing returns one node too many (patched, whatever
+    # gmsh does): the initial mesh (algorithm 3) is used and gives the count
+    outer = _circle(1.0, 96)
+    n_base = P.from_gmsh(outer, INNER, **KW).n_nodes
+    calls = []
+    orig = us._gmsh_mesh
+
+    def wrapper(*args, **kwargs):
+        pts, tri, wall_nodes = orig(*args, **kwargs)
+        calls.append(kwargs.get("algorithm", 5))
+        if kwargs.get("embed") is not None and kwargs.get("algorithm", 5) == 5:
+            pts = np.vstack([pts, pts[-1] + 1e-3])  # one node too many
+        return pts, tri, wall_nodes
+
+    monkeypatch.setattr(us, "_gmsh_mesh", wrapper)
+    grid = P.from_gmsh(outer, INNER, n_nodes=n_base + ADD, **KW)
+    assert grid.n_nodes == n_base + ADD
+    assert calls == [5, 5, 3]
+    # Still wrong after the fallback: raise as before
+
+    def short(*args, **kwargs):
+        pts, tri, wall_nodes = orig(*args, **kwargs)
+        if kwargs.get("embed") is not None:
+            pts = pts[:-1]  # one node too few, also with algorithm 3
+        return pts, tri, wall_nodes
+
+    monkeypatch.setattr(us, "_gmsh_mesh", short)
+    with pytest.raises(RuntimeError, match="re-triangulation gave"):
+        P.from_gmsh(outer, INNER, n_nodes=n_base + ADD, **KW)
