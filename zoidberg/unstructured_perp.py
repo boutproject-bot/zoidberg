@@ -190,7 +190,8 @@ def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=Non
 def _upwind_stencils(pol, fi, fj, off_l, off_r, lsq):
     """Upwind reconstruction at the face points from either side: the fit
     of order p around the unknown on that side (``fi`` left, ``fj`` right;
-    options ``lsq`` of :meth:`UnstructuredPoloidalGrid.lsq_weights`),
+    options ``lsq`` of
+    :meth:`zoidberg.unstructured.UnstructuredPoloidalGrid.lsq_weights`),
     evaluated at the face point, which is at the offset ``off_l`` /
     ``off_r`` (n_fp, 2) from the unknown. It is O(h^(p+1)); a linear
     reconstruction is only O(h^2) per face point, which on irregular meshes
@@ -262,16 +263,16 @@ def _plane_dagp(
     ``plane`` (index of the plane, for warnings) is only a label.
 
     Face points and stencils. With F dual faces (one per primal edge
-    ``i < j``, :meth:`UnstructuredPoloidalGrid.faces`) the plane has
-    ``n_fp = 3 F`` face points: rows ``2 f`` and ``2 f + 1`` are the two
-    Gauss points of face ``f``, rows ``2 F + f`` its stabilisation point
-    (``n_fp = 2 F`` with ``stabilisation = 0``). The flux stencils have
-    one row per face point and ``k = kmax + 2`` columns: the ``kmax``
-    nodes of the least-squares fit (see
-    :meth:`UnstructuredPoloidalGrid.lsq_weights`), then the nodes ``i`` and
-    ``j`` of the two-point difference, which only the stabilisation rows
-    use. Unused entries have weight 0 (and node 0 where there is no fit
-    node); :func:`dagp_unstructured` drops them.
+    ``i < j``, :meth:`zoidberg.unstructured.UnstructuredPoloidalGrid.faces`)
+    the plane has ``n_fp = 3 F`` face points: rows ``2 f`` and ``2 f + 1``
+    are the two Gauss points of face ``f``, rows ``2 F + f`` its
+    stabilisation point (``n_fp = 2 F`` with ``stabilisation = 0``). The
+    flux stencils have one row per face point and ``k = kmax + 2``
+    columns: the ``kmax`` nodes of the least-squares fit (see
+    :meth:`zoidberg.unstructured.UnstructuredPoloidalGrid.lsq_weights`),
+    then the nodes ``i`` and ``j`` of the two-point difference, which only
+    the stabilisation rows use. Unused entries have weight 0 (and node 0
+    where there is no fit node); :func:`dagp_unstructured` drops them.
 
     Returns a dict with
 
@@ -315,7 +316,7 @@ def _plane_dagp(
     :func:`_max_real_eigenvalue`).
 
     The fits use ``num_coefs(order) + extra`` nodes (default ``extra = 16``;
-    order 4 is the default from :func:`build_grid_data`).
+    order 4 is the default from :func:`zoidberg.unstructured.build_grid_data`).
     Compared with the minimal stencils of the parallel maps, the larger
     stencils cut the coarse-grid error on anisotropic meshes by more than 10x
     and remove the remaining growing modes. Larger ``beta`` alone does not
@@ -613,9 +614,9 @@ def dagp_unstructured(
 
     Planes with exactly the same data (the same object, or bitwise equal
     nodes, triangles, walls etc., see :func:`_same_plane`; e.g. the planes
-    that :func:`gmsh_planes` makes from equal curves) are computed, and
-    their stability checked, once: the operator of a plane depends on
-    nothing else. The matrices are the same as without this. The planes
+    that :func:`zoidberg.unstructured.gmsh_planes` makes from equal curves)
+    are computed, and their stability checked, once: the operator of a
+    plane depends on nothing else. The matrices are the same as without this. The planes
     must be valid (caches dropped after a change in place, see
     :func:`_same_plane`).
 
@@ -623,7 +624,8 @@ def dagp_unstructured(
     ----------
     grid : UnstructuredGrid
     cell_number : ndarray of int, shape (nx, ny, 1)
-        Stored cell number of every node (from :func:`som_weights`)
+        Stored cell number of every node (from
+        :func:`zoidberg.unstructured_parallel.som_weights`)
     total_cells : int
         Size of the cell space
     order : int

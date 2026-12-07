@@ -132,9 +132,9 @@ def trace_maps(
         values of y, and it returns an array-like of shape
         ``(len(ycoords), len(x), 2)`` with the (x, z) positions in the
         planes at ``ycoords`` (the first entry the start points), as
-        :meth:`FieldTracer.follow_field_lines`. With ``processes > 1`` the
-        workers are forked and inherit the tracer (it is not pickled), so
-        it needs no special support for that
+        :meth:`fieldtracer.FieldTracer.follow_field_lines`. With
+        ``processes > 1`` the workers are forked and inherit the tracer (it
+        is not pickled), so it needs no special support for that
     domain_tol : float
         End points within about ``domain_tol`` node spacings outside the
         mesh count as inside (their stencils extrapolate slightly), so that
@@ -286,7 +286,7 @@ def som_weights(
         The fits use ``num_coefs(order) + extra`` nodes
     weight_power : float
         Distance weighting of the fits (see
-        :meth:`UnstructuredPoloidalGrid.lsq_weights`)
+        :meth:`zoidberg.unstructured.UnstructuredPoloidalGrid.lsq_weights`)
     map_walls : bool
         False: the interpolation stencils use only evolving nodes, so the
         values at Dirichlet wall nodes do not enter the parallel slices

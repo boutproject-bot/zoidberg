@@ -201,8 +201,9 @@ Indices
     plane (``grid.n_interior``). Cell: stored cell number,
     ``0..total_cells-1``, global over the planes. Leg: leg number,
     ``0..n_legs-1`` for each direction, global over the planes. Face
-    point: ``0..n_fp-1`` in a plane (see :func:`_plane_dagp`) and, in the
-    file, numbered through the planes in the order of y.
+    point: ``0..n_fp-1`` in a plane (see
+    :func:`zoidberg.unstructured_perp._plane_dagp`) and, in the file,
+    numbered through the planes in the order of y.
 
 Node arrays
     Per plane: shape ``(ny, n_nodes)``, ``a[j, k]`` (the maps of
@@ -231,8 +232,8 @@ CSR matrices
     written as ``<name>_rows`` (the row pointer), ``<name>_columns`` and
     ``<name>_weights``, the perpendicular matrices also with
     ``<name>_ncols``. The columns of a row are sorted and unique
-    (:func:`_csr`), except in the parallel maps ``forward``/``backward``,
-    where they are in stencil order.
+    (:func:`zoidberg.unstructured_common._csr`), except in the parallel
+    maps ``forward``/``backward``, where they are in stencil order.
 
 Sentinels
     ``-1``: no cell or leg (``cell_number`` of padding, ``*_cell_number``
@@ -1998,9 +1999,9 @@ def build_grid_data(
     parallel flux into the wall nodes.
 
     The stability check of the perpendicular operator (see
-    :func:`_plane_dagp`) takes the largest real part from the dense
-    eigenvalues for planes with up to 4096 evolving nodes (exact) and from
-    ARPACK above.
+    :func:`zoidberg.unstructured_perp._plane_dagp`) takes the largest real
+    part from the dense eigenvalues for planes with up to 4096 evolving
+    nodes (exact) and from ARPACK above.
 
     Parameters
     ----------
@@ -2015,8 +2016,9 @@ def build_grid_data(
         pre-asymptotic at typical resolutions, so order 4 is the default
     dagp_order : int
         Order of the face gradient/value fits of the perpendicular operator
-        (order 4 with the larger stencils of :func:`_plane_dagp` gives
-        robust second order and no growing modes on the test grids)
+        (order 4 with the larger stencils of
+        :func:`zoidberg.unstructured_perp._plane_dagp` gives robust second
+        order and no growing modes on the test grids)
     strict : bool
         ``ValueError`` instead of a least-squares stencil of lower order
     rtol : float
