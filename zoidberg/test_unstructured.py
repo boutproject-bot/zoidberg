@@ -136,7 +136,11 @@ def test_contract_variables_finite(tmp_path):
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     grid, data, _stats = us.make_unstructured_grid(
-        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0,
+        str(tmp_path / "g.nc"),
+        pol,
+        field,
+        ny=4,
+        Ly=10.0,
         dirichlet_walls=False,
     )
     required = [
@@ -210,7 +214,12 @@ def test_walls_y_marks_boundaries():
     )
     field = zbfield.Slab(Bz=0.0, Bzprime=0.0)
     grid, data, stats = us.make_unstructured_grid(
-        None, pol, field, ny=8, Ly=100.0, walls_y=True,
+        None,
+        pol,
+        field,
+        ny=8,
+        Ly=100.0,
+        walls_y=True,
         dirichlet_walls=False,
     )
     assert stats["forward_hits"] == pol.n_nodes
@@ -405,7 +414,8 @@ def test_gmsh_curved_walls_order():
         assert ends.MXG == 1 and ends.nx == pol.n_nodes + 2
         assert np.array_equal(np.sort(ends.node_x[w_in]), 1 + np.arange(len(w_in)))
         assert np.array_equal(
-            np.sort(ends.node_x[w_out]), ends.nx - 1 - len(w_out) + np.arange(len(w_out))
+            np.sort(ends.node_x[w_out]),
+            ends.nx - 1 - len(w_out) + np.arange(len(w_out)),
         )
         # The default spreads the walls over x
         grid = us.UnstructuredGrid(
@@ -531,8 +541,8 @@ def test_gmsh_planes_node_count_without_dirichlet_walls():
     outers, inners = [o for o, _ in shapes], [i for _, i in shapes]
     planes = us.gmsh_planes(outers, inners, mesh_size=1 / 16, dirichlet_walls=False)
     grid = us.UnstructuredGrid(
-            planes, np.arange(2.0), 2.0, multiple_of=1, dirichlet_walls=False
-        )
+        planes, np.arange(2.0), 2.0, multiple_of=1, dirichlet_walls=False
+    )
     assert grid.n_interior == planes[0].n_nodes
     assert grid.n_interior % 4 == 0
 
@@ -543,7 +553,10 @@ def test_node_count_not_multiple_only_warns():
     pol = strip(nR=5, nZ=5)  # 25 nodes
     with pytest.warns(UserWarning, match="NXPE in \\[1, 5, 25\\]"):
         grid = us.UnstructuredGrid(
-            pol, np.array([0.0]), 1.0, multiple_of=4,
+            pol,
+            np.array([0.0]),
+            1.0,
+            multiple_of=4,
             dirichlet_walls=False,
         )
     assert grid.n_interior == 25
@@ -670,7 +683,13 @@ def test_parallel_planes_identical():
     results = []
     for processes in (1, 3):
         _, data, _ = us.make_unstructured_grid(
-            None, planes, field, ny=4, Ly=1.0, processes=processes, k2=True,
+            None,
+            planes,
+            field,
+            ny=4,
+            Ly=1.0,
+            processes=processes,
+            k2=True,
             dirichlet_walls=False,
         )
         results.append(data)
@@ -714,7 +733,12 @@ def test_same_plane_twice_gives_the_same_grid():
     results = []
     for _ in range(2):
         _, data, stats = us.make_unstructured_grid(
-            None, pol, field, ny=4, Ly=10.0, k2=False,
+            None,
+            pol,
+            field,
+            ny=4,
+            Ly=10.0,
+            k2=False,
             dirichlet_walls=False,
         )
         results.append(
@@ -730,7 +754,9 @@ def test_field_attributes_in_grid_data():
     field = zbfield.Slab(By=1.0, Bz=0.1, Bzprime=0.0)
     field.attributes = {"psi": lambda R, Z, phi: R**2 + Z + phi}
     grid = us.UnstructuredGrid(
-        strip(nR=8, nZ=8), np.linspace(0, 1, 4), 4 / 3,
+        strip(nR=8, nZ=8),
+        np.linspace(0, 1, 4),
+        4 / 3,
         dirichlet_walls=False,
     )
     data, _ = us.build_grid_data(grid, field, k2=False)
@@ -802,7 +828,11 @@ def test_dirichlet_walls_warning_via_make_unstructured_grid(monkeypatch):
         pytest.raises(Stop),
     ):
         us.make_unstructured_grid(
-            None, planes, zbfield.Slab(Bz=0.05, Bzprime=0.1), 2, 2.0,
+            None,
+            planes,
+            zbfield.Slab(Bz=0.05, Bzprime=0.1),
+            2,
+            2.0,
             dirichlet_walls=False,
         )
 
@@ -1300,9 +1330,7 @@ def test_wall_placement_kind_before_node_index():
     _, anchors, _ = _spread_reference(grid)
     w = np.flatnonzero(~grid.evolving)
     anchor = dict(zip(w, anchors[0]))
-    assert any(
-        anchor[i] == anchor[o] and i > o for i in inner for o in outer
-    )
+    assert any(anchor[i] == anchor[o] and i > o for i in inner for o in outer)
     _assert_spread(grid)
 
 
@@ -1311,7 +1339,14 @@ def test_wall_placement_stale_dofs(tmp_path):
     # anchors were taken from: refused with a clear message
     def planes():
         return us.UnstructuredPoloidalGrid.slab(
-            9, 8, 1.0, 1.0, R0=1.5, jitter=0.2, periodic_R=False, seed=3,
+            9,
+            8,
+            1.0,
+            1.0,
+            R0=1.5,
+            jitter=0.2,
+            periodic_R=False,
+            seed=3,
             r_on_walls=True,
         )
 
@@ -1586,16 +1621,17 @@ def _wall_run(kind, **options):
 
 def _wall_warnings(kind, **options):
     _, w = _wall_run(kind, **options)
-    mine = [x for x in w if "has no effect" in str(x.message)
-            or "near_wall_hits=True" in str(x.message)]
+    mine = [
+        x
+        for x in w
+        if "has no effect" in str(x.message) or "near_wall_hits=True" in str(x.message)
+    ]
     return mine
 
 
 def _same_data(a, b):
     assert a.keys() == b.keys()
-    return all(
-        np.array_equal(np.asarray(a[k]), np.asarray(b[k])) for k in a
-    )
+    return all(np.array_equal(np.asarray(a[k]), np.asarray(b[k])) for k in a)
 
 
 # option -> kinds in which it changes the output
@@ -1639,7 +1675,9 @@ def test_wall_options_silent_when_effective(options):
 def test_tcv_x21_wall_options_silent():
     # Hermes-3 TCV-X21: Dirichlet walls, planes with marked walls,
     # map_walls=False and near_wall_hits=True
-    assert _wall_warnings("dirichlet_marked", map_walls=False, near_wall_hits=True) == []
+    assert (
+        _wall_warnings("dirichlet_marked", map_walls=False, near_wall_hits=True) == []
+    )
 
 
 @pytest.mark.parametrize("kind", list(_WALL_KINDS))
@@ -1667,8 +1705,13 @@ def test_make_unstructured_grid_wall_warning_points_at_caller():
     grid, field = _wall_option_grid(True, marked=True)
     with pytest.warns(UserWarning, match="near_wall_hits=True") as rec:
         us.make_unstructured_grid(
-            None, grid.poloidal if hasattr(grid, "poloidal") else grid.planes[0],
-            field, 2, 1.0, k2=False, map_walls=False,
+            None,
+            grid.poloidal if hasattr(grid, "poloidal") else grid.planes[0],
+            field,
+            2,
+            1.0,
+            k2=False,
+            map_walls=False,
         )
     assert rec[0].filename == __file__
 
@@ -1680,9 +1723,7 @@ def test_lsq_weights_order_below_one_refused(order):
     with pytest.raises(ValueError, match="order must be at least 1"):
         pol.lsq_weights(np.array([[0.31, 0.47]]), order=order)
     # ... also through the grid options that are passed to lsq_weights
-    grid = us.UnstructuredGrid(
-        pol, np.array([0.0, 0.5]), 1.0, dirichlet_walls=False
-    )
+    grid = us.UnstructuredGrid(pol, np.array([0.0, 0.5]), 1.0, dirichlet_walls=False)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.0)
     for option in ("map_order", "dagp_order", "value_order"):
         with pytest.raises(ValueError, match="order must be at least 1"):

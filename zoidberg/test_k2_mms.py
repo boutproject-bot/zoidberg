@@ -153,4 +153,3 @@ def test_k2_mms_B_tube_volume_varying_B():
     # B-weighted tube volume ("auto" chooses "B" here: B_y varies along the
     # field lines)
     _check("auto")
-

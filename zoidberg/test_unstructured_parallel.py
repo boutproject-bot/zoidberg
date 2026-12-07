@@ -27,7 +27,11 @@ def test_injection_maps_in_grid_file(tmp_path):
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(By=1.0, Bz=0.0, Bzprime=0.0)
     _grid, d, _stats = us.make_unstructured_grid(
-        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0,
+        str(tmp_path / "g.nc"),
+        pol,
+        field,
+        ny=4,
+        Ly=10.0,
         dirichlet_walls=False,
     )
     cell = np.asarray(d["cell_number"])[..., 0]
@@ -175,7 +179,14 @@ def test_k2_order0_equals_support_operator():
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(By=1.0, Bz=0.0, Bzprime=0.0)
     _, data, stats = us.make_unstructured_grid(
-        None, pol, field, ny=4, Ly=10.0, yperiodic=False, k2_order=0, k2=True,
+        None,
+        pol,
+        field,
+        ny=4,
+        Ly=10.0,
+        yperiodic=False,
+        k2_order=0,
+        k2=True,
         dirichlet_walls=False,
     )
     assert stats["k2"]["order"] == 0
@@ -189,9 +200,7 @@ def test_k2_order0_equals_support_operator():
         assert diff <= 1e-13 * abs(so[name]).max(), name
 
 
-def _k2_apply(
-    data, ycoords, Q, end_face=False, boundary_legs=False, planar_area=None
-):
+def _k2_apply(data, ycoords, Q, end_face=False, boundary_legs=False, planar_area=None):
     """Apply k2_forward / k2_backward to the leg flux q_l = Q(R, Z, y) at the
     source unknown of every leg; returns per direction (plane index, R, Z,
     dl, y of the plane, D q, |D| |q|) on the cells of the planes.
@@ -357,14 +366,28 @@ def test_k2_exact_with_drifting_field_lines():
     # 1e-10 of |D| |q|.
     c, s = 0.02, 2.0
     pol = us.UnstructuredPoloidalGrid.slab(
-        16, 16, 0.1, 1.0, R0=-0.05, Z0=0.0, jitter=0.2, jitter_dirs="z",
-        periodic_R=False, periodic_Z=True, seed=7,
+        16,
+        16,
+        0.1,
+        1.0,
+        R0=-0.05,
+        Z0=0.0,
+        jitter=0.2,
+        jitter_dirs="z",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=7,
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         grid, data, stats = us.make_unstructured_grid(
-            None, pol, _DriftShearSlabField(c, s), ny=4, Ly=1.0,
-            dirichlet_walls=False, k2=True,
+            None,
+            pol,
+            _DriftShearSlabField(c, s),
+            ny=4,
+            Ly=1.0,
+            dirichlet_walls=False,
+            k2=True,
         )
     st = stats["k2"]
     assert st["order"] == 2 and st["refine"] == 0 and st["tube_volume"] == "dV"
@@ -500,7 +523,8 @@ def test_k2_convergence_smooth_flux(family, n):
         def Q(R, Z, y, Ly=Ly):
             xi = (R - Rmid) / Rhalf
             return (
-                np.sin(2 * np.pi * Z / Lz + 1.1 * xi) * (1 + 0.5 * np.cos(2 * np.pi * y / Ly))
+                np.sin(2 * np.pi * Z / Lz + 1.1 * xi)
+                * (1 + 0.5 * np.cos(2 * np.pi * y / Ly))
                 + 0.4 * np.cos(2 * np.pi * y / Ly + 0.5) * xi
                 + 0.3 * xi**2
             )
@@ -557,16 +581,30 @@ def test_k2_variables_in_grid_file(tmp_path):
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     us.make_unstructured_grid(
-        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0, k2=True,
+        str(tmp_path / "g.nc"),
+        pol,
+        field,
+        ny=4,
+        Ly=10.0,
+        k2=True,
         dirichlet_walls=False,
     )
     us.make_unstructured_grid(
-        str(tmp_path / "n.nc"), pol, field, ny=4, Ly=10.0, k2=False,
+        str(tmp_path / "n.nc"),
+        pol,
+        field,
+        ny=4,
+        Ly=10.0,
+        k2=False,
         dirichlet_walls=False,
     )
     # Default: K2 only with centroid unknowns (not on this strip)
     us.make_unstructured_grid(
-        str(tmp_path / "a.nc"), pol, field, ny=4, Ly=10.0,
+        str(tmp_path / "a.nc"),
+        pol,
+        field,
+        ny=4,
+        Ly=10.0,
         dirichlet_walls=False,
     )
     from boututils.datafile import DataFile
@@ -887,8 +925,16 @@ def test_k2_refine_accuracy_on_curved_maps(centroid_dofs):
     # dual triangles misplace: second order in the edge length, a factor 4
     # per refinement level (measured 4.00). "auto" must refine (level 1)
     pol = us.UnstructuredPoloidalGrid.slab(
-        8, 8, 1.0, 1.0, R0=-0.5, jitter=0.2, jitter_dirs="rz", periodic_R=False,
-        periodic_Z=True, seed=7,
+        8,
+        8,
+        1.0,
+        1.0,
+        R0=-0.5,
+        jitter=0.2,
+        jitter_dirs="rz",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=7,
     )
     if centroid_dofs:
         pol.use_centroid_dofs()
@@ -906,8 +952,14 @@ def test_k2_refine_accuracy_on_curved_maps(centroid_dofs):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             grid, data, stats = us.make_unstructured_grid(
-                None, pol, _CurvedShearSlabField(2.0), ny=ny, Ly=Ly,
-                dirichlet_walls=False, k2=True, k2_refine=refine,
+                None,
+                pol,
+                _CurvedShearSlabField(2.0),
+                ny=ny,
+                Ly=Ly,
+                dirichlet_walls=False,
+                k2=True,
+                k2_refine=refine,
             )
         st = stats["k2"]
         assert st["order"] == 2 and st["tube_volume"] == "dV"

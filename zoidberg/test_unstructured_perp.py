@@ -26,7 +26,10 @@ def test_dagp_laplacian_quadratic():
     for n in (16, 32):
         pol = periodic_slab(n=n)
         grid = us.UnstructuredGrid(
-            pol, np.array([0.0]), 1.0, multiple_of=4,
+            pol,
+            np.array([0.0]),
+            1.0,
+            multiple_of=4,
             dirichlet_walls=False,
         )
         cell = np.arange(pol.n_nodes).reshape(1, -1, 1)
@@ -602,7 +605,9 @@ def _fixed_beta(pol, beta, **options):
     beta itself); growing-mode warnings are expected"""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return us_perp._plane_dagp(pol, stabilisation=beta, max_stabilisation=beta, **options)
+        return us_perp._plane_dagp(
+            pol, stabilisation=beta, max_stabilisation=beta, **options
+        )
 
 
 def test_stabilisation_beta_doubles_until_stable():
@@ -613,15 +618,25 @@ def test_stabilisation_beta_doubles_until_stable():
     # by numpy's dense eigenvalues: the loop must return the first stable
     # beta of the sequence, and its operator
     pol = us.UnstructuredPoloidalGrid.slab(
-        10, 10, 1.0, 1.0, jitter=0.25, jitter_dirs="rz", periodic_R=True,
-        periodic_Z=True, seed=3, relax=False,
+        10,
+        10,
+        1.0,
+        1.0,
+        jitter=0.25,
+        jitter_dirs="rz",
+        periodic_R=True,
+        periodic_Z=True,
+        seed=3,
+        relax=False,
     )
     n = pol.n_nodes
     options = {"order": 3, "extra": 4, "strict": False}
     tol = 1e-10  # stability_tol of _plane_dagp
     start = 1.0 / 32
     sequence = start * 2.0 ** np.arange(9)  # up to the default cap 8
-    max_re = np.array([_max_re_dense(_fixed_beta(pol, b, **options), n) for b in sequence])
+    max_re = np.array(
+        [_max_re_dense(_fixed_beta(pol, b, **options), n) for b in sequence]
+    )
     stable = max_re <= tol
     first = int(np.argmax(stable))
     # The case needs at least two doublings, and is clear of the tolerance
@@ -683,8 +698,17 @@ def test_stabilisation_two_point_weights(cylindrical, centroid_dofs):
     # face geometry here; the two-point weights are the last two columns of
     # the stabilisation rows (the last n_faces rows of a plane)
     pol = us.UnstructuredPoloidalGrid.slab(
-        8, 8, 1.0, 1.0, R0=1.0, jitter=0.2, jitter_dirs="rz", periodic_R=False,
-        periodic_Z=True, seed=4, r_on_walls=True,
+        8,
+        8,
+        1.0,
+        1.0,
+        R0=1.0,
+        jitter=0.2,
+        jitter_dirs="rz",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=4,
+        r_on_walls=True,
     )
     if centroid_dofs:
         pol.use_centroid_dofs()
