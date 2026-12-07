@@ -12,8 +12,21 @@ well, which the structured grid cannot do. The lines are those of
 ``HaGrids.py`` unchanged (same calls and settings; its Poincaré plot is
 only drawn there and does not change them). Every poloidal plane is meshed
 independently with gmsh, each line as the polygon through its nz // 4
-points (corners kept, every point a wall node). Both lines are Dirichlet
-walls; field lines that end on them are sheath boundary points.
+points (corners kept, every point a wall node). The structured grid follows
+the periodic cubic spline (``RZline``) through the same points instead; at
+nz = 1024 the two differ by at most 0.15 mm on the flux surfaces and about
+2.2 mm at the target corners of the closed style, where the spline
+overshoots.
+
+There are no Dirichlet nodes: all nodes evolve, and the lines are only
+marked as walls for the classification of the field lines. A field line is
+a wall hit only where it leaves the mesh (``near_wall_hits=False``), so the
+field lines crossing the divertor target are hits, while the flux-surface
+parts of the lines (core and outer flux surface) get no artificial hits
+from the first layer of cells. Hits on the inner line (``xt_prime = -1``,
+core side) are in Hermes-3's ``YBoundary`` only with ``mesh:inner_x =
+true``, hits on the outer line (``xt_prime = nx``) with ``mesh:outer_x =
+true`` (the default).
 
     python HaGrids_unstructured.py                      # nz = 1024, 1 cm
     python HaGrids_unstructured.py --nz 256 --mesh-size 0.03 -o cheap.fci.nc
@@ -22,12 +35,17 @@ walls; field lines that end on them are sheath boundary points.
 The physical parameters default to those of ``HaGrids.py`` and can be
 changed with the options below. ``HaGrids.py`` is loaded from ``--hagrids``
 (default: next to this file); it must have its script part under
-``if __name__ == "__main__":``. Requires zoidberg with
+``if __name__ == "__main__":`` (not yet in PR #100: apply the guard patch
+``HaGrids_main_guard.patch`` first). ``flag_type_A_fun = 1`` in the script
+part of ``HaGrids.py`` is not passed to ``Markarov_grid`` there, so the
+field uses 0; this example does the same and has no option for it.
+Requires zoidberg with
 ``zoidberg.unstructured``, gmsh and shapely. Existing files are kept unless
 ``-f`` is given.
 """
 
 import argparse
+import ast
 import importlib.util
 from pathlib import Path
 
@@ -59,6 +77,20 @@ PARAMETERS = [
 ]
 
 
+def has_main_guard(source):
+    """True if the module has a top-level ``if __name__ == "__main__":``"""
+    for node in ast.parse(source).body:
+        test = getattr(node, "test", None)
+        if (
+            isinstance(node, ast.If)
+            and isinstance(test, ast.Compare)
+            and isinstance(test.left, ast.Name)
+            and test.left.id == "__name__"
+        ):
+            return True
+    return False
+
+
 def load_hagrids(path):
     """The HaGrids.py module of zoidberg PR #100"""
     path = Path(path)
@@ -68,6 +100,12 @@ def load_hagrids(path):
         raise FileNotFoundError(
             f"{path} not found: give --hagrids the HaGrids.py of zoidberg PR #100 "
             "or a checkout of that branch"
+        )
+    if not has_main_guard(path.read_text()):
+        raise RuntimeError(
+            f"{path} has no 'if __name__ == \"__main__\":' guard, so loading it "
+            "would run its whole script. Apply the guard patch for zoidberg "
+            "PR #100 (HaGrids_main_guard.patch) first"
         )
     spec = importlib.util.spec_from_file_location("HaGrids", path)
     module = importlib.util.module_from_spec(spec)
@@ -191,23 +229,23 @@ def main():
     field, inners, outers = boundary_lines(load_hagrids(args.hagrids), args)
 
     print("Meshing the poloidal planes with gmsh")
-    planes = gmsh_planes(outers, inners, mesh_size=args.mesh_size, polygon=True)
+    planes = gmsh_planes(
+        outers, inners, mesh_size=args.mesh_size, polygon=True, dirichlet_walls=False
+    )
     print(f"  {planes[0].n_nodes} nodes per plane")
     if args.plot:
         plot(args.plot, planes, inners, outers)
 
     print("Computing maps, operators and metric")
-    # The divertor target is crossed by field lines: map_walls=False with
-    # near_wall_hits=True, as for the plates of the Hermes-3 TCV-X21 example
+    # No Dirichlet nodes, and wall hits only where field lines leave the
+    # mesh (see the module docstring)
     _, _, stats = make_unstructured_grid(
         str(filename),
         planes,
         field,
         ny=args.ny,
         Ly=2 * np.pi / args.symmetry,
-        dirichlet_walls=True,
-        map_walls=False,
-        near_wall_hits=True,
+        dirichlet_walls=False,
         processes=args.processes,
     )
     print(f"  forward hits {stats['forward_hits']}, backward {stats['backward_hits']}")
