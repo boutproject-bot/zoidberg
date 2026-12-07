@@ -234,7 +234,12 @@ def main():
 
     print("Meshing the poloidal planes with gmsh")
     planes = gmsh_planes(
-        outers, inners, mesh_size=args.mesh_size, polygon=True, dirichlet_walls=False
+        outers,
+        inners,
+        mesh_size=args.mesh_size,
+        polygon=True,
+        dirichlet_walls=False,
+        processes=args.processes,
     )
     print(f"  {planes[0].n_nodes} nodes per plane")
     if args.plot:

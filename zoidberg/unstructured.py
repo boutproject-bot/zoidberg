@@ -245,7 +245,11 @@ Sentinels
 """
 
 import itertools
+import multiprocessing
+import operator
 import warnings
+from concurrent.futures import as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import KW_ONLY, dataclass
 from dataclasses import field as dc_field
 from dataclasses import replace as dc_replace
@@ -2319,6 +2323,54 @@ def make_unstructured_grid(
     return grid, data, stats
 
 
+def _mesh_plane(outer, inner, n_nodes, kw):
+    """One plane of :func:`gmsh_planes` (also the task of a worker)"""
+    return UnstructuredPoloidalGrid.from_gmsh(
+        outer, inner, n_nodes=n_nodes, relax=False, **kw
+    )
+
+
+def _mesh_planes(jobs, kw, processes, progress, desc):
+    """``{j: _mesh_plane(*jobs[j], kw)}`` for the dict ``jobs`` of
+    ``(outer, inner, n_nodes)``, in ``processes`` forked worker processes
+    (one plane per task). The parent counts the finished planes in the
+    progress bar. An error of one plane names it; if a worker dies, the
+    error names the planes that were not finished (which one died is not
+    known)."""
+    planes = {}
+    j = None
+    with _common._progress(len(jobs), desc, progress) as bar:
+        try:
+            if processes > 1 and len(jobs) > 1:
+                with _common._fork_pool(min(processes, len(jobs))) as ex:
+                    futures = {
+                        ex.submit(_mesh_plane, *job, kw): j for j, job in jobs.items()
+                    }
+                    try:
+                        for f in as_completed(futures):
+                            j = futures[f]
+                            planes[j] = f.result()
+                            bar.update()
+                    except BaseException:
+                        for f in futures:
+                            f.cancel()
+                        raise
+            else:
+                for j, job in jobs.items():
+                    planes[j] = _mesh_plane(*job, kw)
+                    bar.update()
+        except BrokenProcessPool as e:
+            unfinished = sorted(set(jobs) - set(planes))
+            raise BrokenProcessPool(
+                f"gmsh_planes ({desc}): a worker process died (killed or "
+                f"crashed) while planes {unfinished} were unfinished"
+            ) from e
+        except Exception as e:
+            e.add_note(f"gmsh_planes ({desc}): plane {j} failed")
+            raise
+    return planes
+
+
 def gmsh_planes(
     outers,
     inners=None,
@@ -2331,6 +2383,7 @@ def gmsh_planes(
     wall_distance=None,
     polygon=False,
     *,
+    processes=1,
     progress=True,
 ):
     """Mesh every poloidal cross-section independently with gmsh.
@@ -2361,6 +2414,11 @@ def gmsh_planes(
         or the reverse)
     relax, centroid_dofs, wall_size, wall_distance, polygon
         See :meth:`UnstructuredPoloidalGrid.from_gmsh`
+    processes : int
+        Number of worker processes (forked, like those of the field-line
+        tracing; not available without ``fork``), one plane per task, in
+        the first meshing and in the re-meshing. The planes are identical
+        for any number of processes. ``1``: no process is created
     progress : bool
         Show progress bars (``tqdm``, if installed) on stderr for the first
         meshing and the re-meshing of the planes (no effect on the result)
@@ -2372,6 +2430,14 @@ def gmsh_planes(
         nodes
     """
     ny = len(outers)
+    processes = operator.index(processes)
+    if processes < 1:
+        raise ValueError(f"processes must be at least 1, not {processes}")
+    if processes > 1 and "fork" not in multiprocessing.get_all_start_methods():
+        raise ValueError(
+            "gmsh_planes with processes > 1 needs the 'fork' start method, which "
+            "this platform does not have: use processes=1"
+        )
     if inners is None:
         inners = [None] * ny
     outer_size = mesh_size if wall_size is None else wall_size
@@ -2382,22 +2448,15 @@ def gmsh_planes(
     kw = {"mesh_size": mesh_size, "n_outer": n_outer, "n_inner": n_inner}
     kw.update(wall_size=wall_size, wall_distance=wall_distance, polygon=polygon)
     kw["centroid_dofs"] = False  # set after relaxing
-    planes = []
-    with _common._progress(ny, "meshing planes", progress) as bar:
-        for o, i in zip(outers, inners):
-            planes.append(UnstructuredPoloidalGrid.from_gmsh(o, i, relax=False, **kw))
-            bar.update()
-    target = max(p.n_nodes for p in planes)
+    jobs = {j: (o, i, None) for j, (o, i) in enumerate(zip(outers, inners))}
+    planes = _mesh_planes(jobs, kw, processes, progress, "meshing planes")
+    target = max(p.n_nodes for p in planes.values())
     target += -target % multiple_of
-    with _common._progress(
-        sum(p.n_nodes != target for p in planes), "re-meshing planes", progress
-    ) as bar:
-        for j, (o, i) in enumerate(zip(outers, inners)):
-            if planes[j].n_nodes != target:
-                planes[j] = UnstructuredPoloidalGrid.from_gmsh(
-                    o, i, n_nodes=target, relax=False, **kw
-                )
-                bar.update()
+    jobs = {
+        j: (outers[j], inners[j], target) for j in jobs if planes[j].n_nodes != target
+    }
+    planes.update(_mesh_planes(jobs, kw, processes, progress, "re-meshing planes"))
+    planes = [planes[j] for j in range(ny)]
     for p in planes:
         p._planes_dirichlet_walls = bool(dirichlet_walls)
         if relax:
