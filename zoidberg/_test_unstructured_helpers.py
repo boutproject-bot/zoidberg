@@ -1,0 +1,97 @@
+"""Helpers shared by the tests of the unstructured-grid modules."""
+
+import numpy as np
+
+from . import field as zbfield
+from . import unstructured as us
+
+
+def periodic_slab(n=12, jitter=0.2, seed=3):
+    return us.UnstructuredPoloidalGrid.slab(
+        n,
+        n,
+        1.0,
+        1.0,
+        R0=0.0,
+        Z0=0.0,
+        jitter=jitter,
+        jitter_dirs="rz",
+        periodic_R=True,
+        periodic_Z=True,
+        seed=seed,
+    )
+
+
+def strip(nR=8, nZ=16, seed=5):
+    # Same shape as the BOUT-dev MMS grids: few fixed R layers, periodic Z
+    return us.UnstructuredPoloidalGrid.slab(
+        nR,
+        nZ,
+        0.1,
+        1.0,
+        R0=-0.05,
+        Z0=0.0,
+        jitter=0.2,
+        jitter_dirs="z",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=seed,
+    )
+
+
+def _curved_annulus(shift=0.0, n=200):
+    th = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+    outer = np.column_stack(
+        (2.0 + 0.45 * np.cos(th) + 0.04 * np.cos(3 * th), (0.38 + shift) * np.sin(th))
+    )
+    inner = np.column_stack(
+        (2.05 + shift + 0.15 * np.cos(th), 0.02 + 0.12 * np.sin(th))
+    )
+    return outer, inner
+
+
+def _csr_from(data, name, shape):
+    from scipy.sparse import csr_matrix
+
+    return csr_matrix(
+        (data[f"{name}_weights"], data[f"{name}_columns"], data[f"{name}_rows"]),
+        shape=shape,
+    )
+
+
+class _TiltedSlab(zbfield.Slab):
+    # Constant B_R: field lines cross the walls, also those of the wall nodes
+    def __init__(self):
+        super().__init__(By=1.0, Bz=0.05, Bzprime=0.0)
+
+    def Bxfunc(self, x, z, phi):
+        return np.full(np.shape(x), 0.4)
+
+
+def _layout_grid(multiple_of=4, dirichlet_walls=True, **kwargs):
+    # 9 x 8 nodes, Dirichlet walls at R = 1.5 (8 nodes) and R = 2.5 (8 nodes)
+    pol = us.UnstructuredPoloidalGrid.slab(
+        9,
+        8,
+        1.0,
+        1.0,
+        R0=1.5,
+        jitter=0.2,
+        jitter_dirs="z",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=3,
+        r_on_walls=True,
+    )
+    pol.walls = (
+        np.flatnonzero(np.isclose(pol.R, 1.5)),
+        np.flatnonzero(np.isclose(pol.R, 2.5)),
+    )
+    return us.UnstructuredGrid(
+        pol,
+        np.linspace(0, 2 * np.pi, 4, endpoint=False),
+        2 * np.pi,
+        dirichlet_walls=dirichlet_walls,
+        multiple_of=multiple_of,
+        **kwargs,
+    )

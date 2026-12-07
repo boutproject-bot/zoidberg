@@ -11,7 +11,7 @@ def _bits(a):
 
 @pytest.fixture
 def geqdsk_field(tmp_path):
-    freeqdsk = pytest.importorskip("freeqdsk")
+    pytest.importorskip("freeqdsk")
     from freeqdsk import geqdsk
 
     import zoidberg

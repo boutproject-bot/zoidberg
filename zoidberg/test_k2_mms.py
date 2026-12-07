@@ -1,8 +1,9 @@
 """MMS of the K2 parallel divergence with the B-weighted tube volume
 (``tube_volume="B"``) in a field whose magnitude varies along the field
-lines (T-099 / P-127)."""
+lines."""
 
 import warnings
+from typing import ClassVar
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -22,7 +23,7 @@ class ModulatedField(MagneticField):
     ``B_x = AX cos(kx x) cos(ky y)``, ``B_y = 1 + a sin(kx x) sin(ky y)``,
     ``B_z = c``, so ``|B|`` and ``B_y`` vary along the field lines."""
 
-    attributes = {}
+    attributes: ClassVar[dict] = {}
 
     def Bxfunc(self, x, z, y):
         return AX * np.cos(KX * x) * np.cos(KY * y) + 0.0 * z
@@ -152,4 +153,3 @@ def test_k2_mms_B_tube_volume_varying_B():
     # B-weighted tube volume ("auto" chooses "B" here: B_y varies along the
     # field lines)
     _check("auto")
-

@@ -8,39 +8,15 @@ import pytest
 
 from . import field as zbfield
 from . import unstructured as us
-
-
-def periodic_slab(n=12, jitter=0.2, seed=3):
-    return us.UnstructuredPoloidalGrid.slab(
-        n,
-        n,
-        1.0,
-        1.0,
-        R0=0.0,
-        Z0=0.0,
-        jitter=jitter,
-        jitter_dirs="rz",
-        periodic_R=True,
-        periodic_Z=True,
-        seed=seed,
-    )
-
-
-def strip(nR=8, nZ=16, seed=5):
-    # Same shape as the BOUT-dev MMS grids: few fixed R layers, periodic Z
-    return us.UnstructuredPoloidalGrid.slab(
-        nR,
-        nZ,
-        0.1,
-        1.0,
-        R0=-0.05,
-        Z0=0.0,
-        jitter=0.2,
-        jitter_dirs="z",
-        periodic_R=False,
-        periodic_Z=True,
-        seed=seed,
-    )
+from . import unstructured_parallel as us_par
+from . import unstructured_perp as us_perp
+from ._test_unstructured_helpers import (
+    _curved_annulus,
+    _layout_grid,
+    _TiltedSlab,
+    periodic_slab,
+    strip,
+)
 
 
 def poly(R, Z, deg):
@@ -89,8 +65,9 @@ def test_lsq_cubic_exact_interior_and_seam():
     targets = np.vstack(
         [rng.uniform(0.0, 1.0, (50, 2)), rng.uniform(-0.02, 0.02, (20, 2)) % 1.0]
     )
-    inds, w, info = pol.lsq_weights(targets, order=3, snap_tol=None, strict=True)
-    assert info["fallback"] == 0
+    fit = pol.lsq_weights(targets, order=3, snap_tol=None, strict=True)
+    inds, w = fit.inds, fit.value
+    assert fit.fallback == 0
     off = pol.minimum_image(pol.points[inds] - targets[:, None, :])
     for deg in range(4):
         vals = poly(off[..., 0], off[..., 1], deg)
@@ -102,9 +79,8 @@ def test_lsq_gradient_exact():
     pol = strip()
     rng = np.random.default_rng(1)
     targets = np.column_stack((rng.uniform(-0.04, 0.04, 30), rng.uniform(0, 1, 30)))
-    inds, _w, wR, wZ, _info = pol.lsq_weights(
-        targets, order=3, gradient=True, snap_tol=None, strict=True
-    )
+    fit = pol.lsq_weights(targets, order=3, gradient=True, snap_tol=None, strict=True)
+    inds, wR, wZ = fit.inds, fit.dR, fit.dZ
     off = pol.minimum_image(pol.points[inds] - targets[:, None, :])
     f = 3 * off[..., 0] ** 3 - 2 * off[..., 0] * off[..., 1] ** 2 + off[..., 1] + 0.5
     # d/dR and d/dZ at offset 0: 0 and 1
@@ -115,96 +91,11 @@ def test_lsq_gradient_exact():
 def test_injection_snap():
     pol = strip()
     targets = pol.points[[0, 5, 17]]
-    inds, w, info = pol.lsq_weights(targets, order=3)
-    assert info["snapped"] == 3
+    fit = pol.lsq_weights(targets, order=3)
+    inds, w = fit.inds, fit.value
+    assert fit.snapped == 3
     assert np.all(inds[:, 0] == [0, 5, 17])
     assert np.all(w[:, 0] == 1.0) and np.all(w[:, 1:] == 0.0)
-
-
-def test_injection_maps_in_grid_file(tmp_path):
-    # Straight field: every field line ends on a node of the next plane, so
-    # each interior map row written to the grid file must be an exact
-    # injection (one entry, weight 1.0) onto the node at the traced end point
-    pol = strip(nR=8, nZ=8)
-    field = zbfield.Slab(By=1.0, Bz=0.0, Bzprime=0.0)
-    _grid, d, _stats = us.make_unstructured_grid(
-        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0,
-        dirichlet_walls=False,
-    )
-    cell = np.asarray(d["cell_number"])[..., 0]
-    R, Z = np.asarray(d["R"])[..., 0], np.asarray(d["Z"])[..., 0]
-    node = {int(c): xy for xy, c in np.ndenumerate(cell) if c >= 0}
-    ny = cell.shape[1]
-    for name, step in (("forward", 1), ("backward", -1)):
-        rows = np.asarray(d[f"{name}_rows"])
-        cols = np.asarray(d[f"{name}_columns"])
-        weights = np.asarray(d[f"{name}_weights"])
-        legs = np.asarray(d[f"{name}_leg_interior_number"])[..., 0]
-        tR, tZ = np.asarray(d[f"{name}_R"])[..., 0], np.asarray(d[f"{name}_Z"])[..., 0]
-        assert np.all(np.diff(rows) == 1)
-        assert np.all(weights == 1.0)
-        n_legs = 0
-        for (x, y), leg in np.ndenumerate(legs):
-            if leg < 0:
-                continue
-            n_legs += 1
-            xt, yt = node[int(cols[rows[leg]])]
-            assert yt == (y + step) % ny
-            assert R[xt, yt] == pytest.approx(tR[x, y], abs=1e-12)
-            assert Z[xt, yt] == pytest.approx(tZ[x, y], abs=1e-12)
-        assert n_legs == np.count_nonzero(cell >= 0)
-
-
-def test_dagp_laplacian_quadratic():
-    # div(grad(R^2 + Z^2)) = 4, with a = 1, on a doubly periodic mesh using a
-    # locally defined quadratic (minimum image from each node). Instead,
-    # check a periodic function against its analytic Laplacian and require
-    # second-order convergence.
-    errs = []
-    for n in (16, 32):
-        pol = periodic_slab(n=n)
-        grid = us.UnstructuredGrid(
-            pol, np.array([0.0]), 1.0, multiple_of=4,
-            dirichlet_walls=False,
-        )
-        cell = np.arange(pol.n_nodes).reshape(1, -1, 1)
-        cell_number = np.full(grid.shape, -1)
-        cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
-        d, stats = us.dagp_unstructured(grid, cell_number, pol.n_nodes, strict=True)
-        assert stats["fallback"] == 0
-        from scipy.sparse import csr_matrix
-
-        def mat(name, shape, d=d):
-            return csr_matrix(
-                (
-                    d[f"dagp_us_{name}_weights"],
-                    d[f"dagp_us_{name}_columns"],
-                    d[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
-
-        nfp = d["dagp_us_n_facepoints"]
-        G = mat("gradp", (nfp, pol.n_nodes))
-        Vv = mat("value", (nfp, pol.n_nodes))
-        D = mat("div", (pol.n_nodes, nfp))
-        R, Z = pol.R, pol.Z
-        k = 2 * np.pi
-        f = np.sin(k * R) * np.cos(k * Z)
-        a = 1.0 + 0.3 * np.cos(k * R)
-        res = D @ ((Vv @ a) * (G @ f))
-        # div(a grad f) = a lap f + grad a . grad f
-        lap = -2 * k**2 * f
-        dadR = -0.3 * k * np.sin(k * R)
-        dfdR = k * np.cos(k * R) * np.cos(k * Z)
-        exact = a * lap + dadR * dfdR
-        errs.append(np.sqrt(np.mean((res - exact) ** 2)))
-        # Conservation: sum V * result = 0 on a closed domain
-        V = pol.dual_volumes()
-        assert abs(np.sum(V * res)) < 1e-10 * np.sum(V * np.abs(res))
-        del cell
-    order = np.log(errs[0] / errs[1]) / np.log(2)
-    assert order > 1.8, (errs, order)
 
 
 def test_bout_mms_grids_no_fallback():
@@ -245,7 +136,11 @@ def test_contract_variables_finite(tmp_path):
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     grid, data, _stats = us.make_unstructured_grid(
-        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0,
+        str(tmp_path / "g.nc"),
+        pol,
+        field,
+        ny=4,
+        Ly=10.0,
         dirichlet_walls=False,
     )
     required = [
@@ -319,128 +214,18 @@ def test_walls_y_marks_boundaries():
     )
     field = zbfield.Slab(Bz=0.0, Bzprime=0.0)
     grid, data, stats = us.make_unstructured_grid(
-        None, pol, field, ny=8, Ly=100.0, walls_y=True,
+        None,
+        pol,
+        field,
+        ny=8,
+        Ly=100.0,
+        walls_y=True,
         dirichlet_walls=False,
     )
     assert stats["forward_hits"] == pol.n_nodes
     assert stats["backward_hits"] == pol.n_nodes
     assert np.all(data["forward_xt_prime"][1:-1, -1, 0] == grid.nx)
     assert stats["som"]["snapped"] == 2 * pol.n_nodes * 7
-
-
-def test_dagp_stable():
-    # The discrete perpendicular Laplacian must not have growing modes
-    # (eigenvalues with positive real part), otherwise time stepping diverges
-    from scipy.sparse import csr_matrix
-
-    for n in (16, 24):
-        pol = periodic_slab(n=n)
-        grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=False)
-        cell_number = np.full(grid.shape, -1)
-        cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
-        d, _ = us.dagp_unstructured(grid, cell_number, pol.n_nodes)
-        nfp = d["dagp_us_n_facepoints"]
-
-        def mat(name, shape, d=d):
-            return csr_matrix(
-                (
-                    d[f"dagp_us_{name}_weights"],
-                    d[f"dagp_us_{name}_columns"],
-                    d[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
-
-        L = mat("div", (pol.n_nodes, nfp)) @ mat("gradp", (nfp, pol.n_nodes))
-        ev = np.linalg.eigvals(L.toarray())
-        assert ev.real.max() < 1e-8 * np.abs(ev.real).max()
-
-
-def test_stability_check_without_converged_eigenvalues(monkeypatch):
-    # ARPACK without any converged eigenvalue: warn, result not a number
-    import scipy.sparse
-    import scipy.sparse.linalg as sla
-
-    def no_convergence(*args, **kwargs):
-        raise sla.ArpackNoConvergence("none", np.array([]), np.array([]))
-
-    monkeypatch.setattr(sla, "eigs", no_convergence)
-    L = scipy.sparse.identity(8, format="csr")
-    with pytest.warns(UserWarning, match="not verified"):
-        assert np.isnan(us._max_real_eigenvalue(L, dense_limit=0))
-
-
-@pytest.mark.parametrize("perp_walls", [True, False])
-def test_stability_check_uses_written_block(perp_walls):
-    # With Dirichlet walls the operator that BOUT++ evolves is the block of
-    # the written matrices between evolving cells (wall values are fixed,
-    # wall rows are not written). The stability check must report the
-    # rightmost eigenvalue of that block, relative to its infinity norm.
-    # Reference: dense eigenvalues of the block assembled from the file arrays.
-    # Only the dense path of _max_real_eigenvalue (<= 4096 rows) is tested;
-    # the ARPACK path for larger planes is not (known limitation)
-    from scipy.sparse import csr_matrix
-
-    pol = us.UnstructuredPoloidalGrid.slab(
-        17,
-        16,
-        1.0,
-        1.0,
-        R0=0.0,
-        jitter=0.2,
-        jitter_dirs="rz",
-        periodic_R=False,
-        periodic_Z=True,
-        seed=23,
-        r_on_walls=True,
-    )
-    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
-    field = zbfield.Slab(Bz=0.0, Bzprime=0.0)
-    data, stats = us.build_grid_data(grid, field, perp_walls=perp_walls)
-    nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
-
-    def mat(name, shape):
-        return csr_matrix(
-            (
-                data[f"dagp_us_{name}_weights"],
-                data[f"dagp_us_{name}_columns"],
-                data[f"dagp_us_{name}_rows"],
-            ),
-            shape=shape,
-        )
-
-    ev = data["cell_number"][grid.node_x[grid.interior], 0, 0]
-    L = (mat("div", (nc, nfp)) @ mat("gradp", (nfp, nc)))[ev][:, ev].toarray()
-    ref = np.linalg.eigvals(L).real.max() / np.abs(L).sum(axis=1).max()
-    assert ref <= 1e-10  # no growing mode in what BOUT++ evolves
-    assert abs(stats["dagp"]["max_re"] - ref) <= 1e-12, (stats["dagp"], ref)
-
-
-def test_stability_check_without_evolving_nodes():
-    # A plane without evolving nodes has nothing to check: warn, keep beta,
-    # and give the same gradient weights as an unchanged beta
-    pol = periodic_slab(n=12)
-    ref = us._plane_dagp(pol, order=4)
-    assert ref["beta"] == 1.0
-    with pytest.warns(UserWarning, match="evolving nodes; stability check skipped"):
-        b = us._plane_dagp(pol, order=4, evolving=np.zeros(pol.n_nodes, dtype=bool))
-    assert b["beta"] == 1.0 and b["max_re"] is None
-    assert np.array_equal(b["w_grad"], ref["w_grad"])
-
-
-def test_stability_check_without_kept_faces():
-    # An isolated evolving node with insulating walls keeps no face: the
-    # evolving block is zero, which is marginally stable (max_re = 0)
-    from scipy.sparse import csr_matrix
-
-    pol = periodic_slab(n=12)
-    evolving = np.zeros(pol.n_nodes, dtype=bool)
-    evolving[0] = True
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        assert us._max_real_eigenvalue(csr_matrix((3, 3))) == 0.0
-        b = us._plane_dagp(pol, order=4, evolving=evolving, perp_walls=False)
-    assert b["beta"] == 1.0 and b["max_re"] == 0.0
 
 
 def test_nonuniform_planes_refused():
@@ -452,7 +237,9 @@ def test_nonuniform_planes_refused():
 
 
 def test_dirichlet_walls_layout_and_order():
-    # Wall nodes lie at the two ends of the x range (MXG = 1) and get no
+    # Wall nodes lie at the two ends of the x range with
+    # wall_placement="ends" (MXG = 1; the default spread placement has the
+    # same matrices per node, see test_wall_placement_*) and get no
     # divergence row; with exact wall values the operator is second order on the evolving nodes
     from scipy.sparse import csr_matrix
 
@@ -471,7 +258,9 @@ def test_dirichlet_walls_layout_and_order():
             seed=7 + n,
             r_on_walls=True,
         )
-        grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
+        grid = us.UnstructuredGrid(
+            pol, np.array([0.0]), 1.0, dirichlet_walls=True, wall_placement="ends"
+        )
         assert grid.MXG == 1 and grid.n_interior == (n - 1) * n
         assert grid.nx == pol.n_nodes + 2
         field = zbfield.Slab(Bz=0.0, Bzprime=0.0)
@@ -509,62 +298,10 @@ def test_dirichlet_walls_layout_and_order():
         f[node_cells] = np.sin(k * pol.R) * np.cos(k * pol.Z)
         res = (D @ (V @ np.ones(nc) * (G @ f)))[node_cells]
         ex = -2 * k * k * np.sin(k * pol.R) * np.cos(k * pol.Z)
-        assert np.all(res[~grid.interior] == 0.0)  # walls are not evolved
-        e = (res - ex)[grid.interior]
+        assert np.all(res[~grid.evolving] == 0.0)  # walls are not evolved
+        e = (res - ex)[grid.evolving]
         errs.append(np.sqrt(np.mean(e**2)))
     assert np.log2(errs[0] / errs[1]) > 1.8, errs
-
-
-def test_dagp_flows_and_conservation():
-    # Flux conservation and the cell-averaged flux vector (exact for linear f)
-    from scipy.sparse import csr_matrix
-
-    pol = periodic_slab(n=12)
-    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=False)
-    cell_number = np.full(grid.shape, -1)
-    cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
-    d, _ = us.dagp_unstructured(grid, cell_number, pol.n_nodes)
-    n, nfp = pol.n_nodes, d["dagp_us_n_facepoints"]
-
-    def mat(name, shape):
-        return csr_matrix(
-            (
-                d[f"dagp_us_{name}_weights"],
-                d[f"dagp_us_{name}_columns"],
-                d[f"dagp_us_{name}_rows"],
-            ),
-            shape=shape,
-        )
-
-    G, Vv, D = mat("gradp", (nfp, n)), mat("value", (nfp, n)), mat("div", (n, nfp))
-    L, Rt = mat("left", (nfp, n)), mat("right", (nfp, n))
-    FR, FZ = mat("flowR", (n, nfp)), mat("flowZ", (n, nfp))
-    V = pol.dual_volumes()
-    rng = np.random.default_rng(3)
-    f, a = rng.normal(size=n), 1.0 + rng.uniform(size=n)
-    flux = (Vv @ a) * (G @ f)
-    # Conservation: every face-point flux leaves one cell and enters another
-    assert abs(np.sum(V * (D @ flux))) < 1e-10 * np.sum(V * np.abs(D @ flux))
-    # Left/right reconstructions are exact for constants and (locally) linear a
-    assert np.allclose(L @ np.ones(n), 1) and np.allclose(Rt @ np.ones(n), 1)
-    # Linear f with a = 1 (local, so use minimum-image offsets from node 0):
-    # the flux vector -grad f = (-2, 3) is reproduced at every node
-    off = pol.minimum_image(pol.points - pol.points[0])
-    mask = np.all(np.abs(off) < 0.25, axis=1)  # away from the periodic seam
-    flin = 2.0 * off[:, 0] - 3.0 * off[:, 1]
-    flux = Vv @ np.ones(n) * (G @ flin)
-    qR, qZ = FR @ flux, FZ @ flux
-    inner = mask & np.all(np.abs(off) < 0.1, axis=1)
-    assert np.allclose(qR[inner], -2.0, atol=1e-9)
-    assert np.allclose(qZ[inner], 3.0, atol=1e-9)
-    # Both reconstructions of a linear a at a face point are exact, so they
-    # agree wherever their stencils avoid the periodic seam
-    alin = 1.0 + 0.5 * off[:, 0] + 0.25 * off[:, 1]
-    smooth = np.all(np.abs(off) < 0.45, axis=1)  # linear away from the seam
-    outside = (~smooth).astype(float)
-    rows = np.flatnonzero((abs(L) @ outside == 0) & (abs(Rt) @ outside == 0))
-    assert len(rows) > 0
-    assert np.allclose((L @ alin)[rows], (Rt @ alin)[rows], atol=1e-9)
 
 
 def test_cylindrical_operator_and_metric():
@@ -634,26 +371,15 @@ def test_cylindrical_operator_and_metric():
         fRR = -k * k * fv
         aR = -0.3 * k * np.sin(k * R)
         ex = (a[cells] * fR) / R + aR * fR + av * fRR - av * k * k * fv
-        e = (res - ex)[grid.interior]
+        e = (res - ex)[grid.evolving]
         errs.append(np.sqrt(np.mean(e**2)))
     assert np.log2(errs[0] / errs[1]) > 1.8, errs
-
-
-def _curved_annulus(shift=0.0, n=200):
-    th = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
-    outer = np.column_stack(
-        (2.0 + 0.45 * np.cos(th) + 0.04 * np.cos(3 * th), (0.38 + shift) * np.sin(th))
-    )
-    inner = np.column_stack(
-        (2.05 + shift + 0.15 * np.cos(th), 0.02 + 0.12 * np.sin(th))
-    )
-    return outer, inner
 
 
 def test_gmsh_curved_walls_order():
     # gmsh annulus with two curved walls: walls ordered inner first, outer
     # last, unmoved by relaxation, Dirichlet nodes at the two ends of the x
-    # range; the operator
+    # range with wall_placement="ends" (spread by default); the operator
     # is second order on the evolving nodes and has no growing modes
     pytest.importorskip("gmsh")
     from scipy.sparse import csr_matrix
@@ -677,15 +403,27 @@ def test_gmsh_curved_walls_order():
         # Unknowns at the dual-cell centroids, wall nodes on the wall
         assert pol.centroid_dofs
         assert np.array_equal(pol.dof[walls], pol.points[walls])
+        ends = us.UnstructuredGrid(
+            pol,
+            np.array([0.0]),
+            1.0,
+            dirichlet_walls=True,
+            multiple_of=1,
+            wall_placement="ends",
+        )
+        assert ends.MXG == 1 and ends.nx == pol.n_nodes + 2
+        assert np.array_equal(np.sort(ends.node_x[w_in]), 1 + np.arange(len(w_in)))
+        assert np.array_equal(
+            np.sort(ends.node_x[w_out]),
+            ends.nx - 1 - len(w_out) + np.arange(len(w_out)),
+        )
+        # The default spreads the walls over x
         grid = us.UnstructuredGrid(
             pol, np.array([0.0]), 1.0, dirichlet_walls=True, multiple_of=1
         )
         assert grid.MXG == 1 and grid.nx == pol.n_nodes + 2
-        assert np.array_equal(np.sort(grid.node_x[w_in]), 1 + np.arange(len(w_in)))
-        assert np.array_equal(
-            np.sort(grid.node_x[w_out]), grid.nx - 1 - len(w_out) + np.arange(len(w_out))
-        )
-        assert not np.any(grid.interior[walls])
+        assert not np.array_equal(grid.node_x[walls], ends.node_x[walls])
+        assert not np.any(grid.evolving[walls])
         data, stats = us.build_grid_data(grid, zbfield.Slab(Bz=0.0, Bzprime=0.0))
         assert stats["dagp"]["max_re"] <= 1e-10
         assert stats["dagp"]["fallback"] == 0
@@ -715,8 +453,8 @@ def test_gmsh_curved_walls_order():
         f[node_cells] = np.sin(k * R) * np.cos(k * Z)
         res = (D @ (V @ np.ones(nc) * (G @ f)))[node_cells]
         ex = -2 * k * k * np.sin(k * R) * np.cos(k * Z)
-        assert np.all(res[~grid.interior] == 0.0)
-        e = (res - ex)[grid.interior]
+        assert np.all(res[~grid.evolving] == 0.0)
+        e = (res - ex)[grid.evolving]
         errs.append(np.sqrt(np.mean(e**2)))
     assert np.log(errs[0] / errs[1]) / np.log(hs[0] / hs[1]) > 1.8, errs
 
@@ -771,7 +509,7 @@ def test_gmsh_graded_mesh_order():
         f[node_cells] = np.sin(k * R) * np.cos(k * Z)
         res = (D @ (V @ np.ones(nc) * (G @ f)))[node_cells]
         ex = -2 * k * k * np.sin(k * R) * np.cos(k * Z)
-        e = (res - ex)[grid.interior]
+        e = (res - ex)[grid.evolving]
         errs.append(np.sqrt(np.mean(e**2)))
     assert np.log(errs[0] / errs[1]) / np.log(hs[0] / hs[1]) > 1.8, errs
 
@@ -803,8 +541,8 @@ def test_gmsh_planes_node_count_without_dirichlet_walls():
     outers, inners = [o for o, _ in shapes], [i for _, i in shapes]
     planes = us.gmsh_planes(outers, inners, mesh_size=1 / 16, dirichlet_walls=False)
     grid = us.UnstructuredGrid(
-            planes, np.arange(2.0), 2.0, multiple_of=1, dirichlet_walls=False
-        )
+        planes, np.arange(2.0), 2.0, multiple_of=1, dirichlet_walls=False
+    )
     assert grid.n_interior == planes[0].n_nodes
     assert grid.n_interior % 4 == 0
 
@@ -815,61 +553,13 @@ def test_node_count_not_multiple_only_warns():
     pol = strip(nR=5, nZ=5)  # 25 nodes
     with pytest.warns(UserWarning, match="NXPE in \\[1, 5, 25\\]"):
         grid = us.UnstructuredGrid(
-            pol, np.array([0.0]), 1.0, multiple_of=4,
+            pol,
+            np.array([0.0]),
+            1.0,
+            multiple_of=4,
             dirichlet_walls=False,
         )
     assert grid.n_interior == 25
-
-
-def _plane_laplacian_error(pol):
-    from scipy.sparse import csr_matrix
-
-    blk = us._plane_dagp(pol, order=4)
-    n, nfp = pol.n_nodes, blk["n_fp"]
-    rows = np.repeat(np.arange(nfp), blk["inds"].shape[1])
-    G = csr_matrix((blk["w_grad"].ravel(), (rows, blk["inds"].ravel())), shape=(nfp, n))
-    D = csr_matrix(
-        (
-            np.concatenate([1 / blk["vol"][blk["fi"]], -1 / blk["vol"][blk["fj"]]]),
-            (np.concatenate([blk["fi"], blk["fj"]]), np.tile(np.arange(nfp), 2)),
-        ),
-        shape=(n, nfp),
-    )
-    R, Z = pol.dof[:, 0], pol.dof[:, 1]
-    k = 2 * np.pi
-    res = D @ (G @ (np.sin(k * R) * np.cos(k * Z)))
-    ex = -2 * k * k * np.sin(k * R) * np.cos(k * Z)
-    assert blk["max_re"] <= 1e-10
-    return np.sqrt(np.mean((res - ex) ** 2))
-
-
-def test_centroid_dofs_unrelaxed_order():
-    # On an unrelaxed irregular mesh node unknowns give a first-order
-    # truncation error; unknowns at the dual-cell centroids give second order
-    def mesh(n, centroid):
-        pol = us.UnstructuredPoloidalGrid.slab(
-            n,
-            n,
-            1.0,
-            1.0,
-            jitter=0.2,
-            jitter_dirs="rz",
-            periodic_R=True,
-            periodic_Z=True,
-            seed=5 + n,
-            relax=False,
-        )
-        return pol.use_centroid_dofs(centroid)
-
-    ns = (24, 48)
-    for centroid, lo, hi in ((True, 1.9, 3.0), (False, 0.5, 1.5)):
-        errs = [_plane_laplacian_error(mesh(n, centroid)) for n in ns]
-        order = np.log2(errs[0] / errs[1])
-        assert lo < order < hi, (centroid, errs)
-    pol = mesh(24, True)
-    offsets = pol.dual_centroid_offsets()
-    assert np.max(np.abs(offsets)) > 0.01 * pol.h[0]  # really unrelaxed
-    assert np.allclose(pol.dof, pol.wrap(pol.points + offsets))
 
 
 def test_lsq_eval_offsets_exact():
@@ -880,7 +570,8 @@ def test_lsq_eval_offsets_exact():
     rng = np.random.default_rng(1)
     targets = np.column_stack((rng.uniform(0.3, 0.7, 20), rng.uniform(0.3, 0.7, 20)))
     offsets = rng.uniform(-0.05, 0.05, (20, 2, 2))
-    inds, _, w_eval, _ = pol.lsq_weights(targets, order=4, eval_offsets=offsets)
+    fit = pol.lsq_weights(targets, order=4, eval_offsets=offsets)
+    inds, w_eval = fit.inds, fit.at_offsets
 
     def poly(R, Z):
         return 1 + R - 2 * Z + R**2 * Z - 3 * Z**4 + R**3 * Z
@@ -889,150 +580,6 @@ def test_lsq_eval_offsets_exact():
     got = np.einsum("mqk,mk->mq", w_eval, vals)
     pts = targets[:, None, :] + offsets
     assert np.allclose(got, poly(pts[..., 0], pts[..., 1]), atol=1e-10)
-
-
-def test_upwind_reconstruction_order():
-    # Upwinding with the polynomial reconstruction stays second order at
-    # fine resolution (the linear reconstruction drops to ~1.5 at n = 128 on
-    # this anisotropic strip) and matches the central value closely
-    from scipy.sparse import csr_matrix
-
-    k = 2 * np.pi
-    errs = {"value": [], "upwind": []}
-    for n in (64, 128):
-        pol = us.UnstructuredPoloidalGrid.slab(
-            8, n, 0.1, 1.0, R0=-0.05, jitter=0.2, jitter_dirs="z", seed=1234 + n
-        )
-        grid = us.UnstructuredGrid(pol, np.array([0.0]), 10.0, dirichlet_walls=False)
-        cn = np.full(grid.shape, -1)
-        cn[1:-1, 0, 0] = np.arange(pol.n_nodes)
-        d, _ = us.dagp_unstructured(grid, cn, pol.n_nodes, strict=False, order=4)
-        nfp, nn = d["dagp_us_n_facepoints"], pol.n_nodes
-
-        def mat(name, shape, d=d):
-            return csr_matrix(
-                (
-                    d[f"dagp_us_{name}_weights"],
-                    d[f"dagp_us_{name}_columns"],
-                    d[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
-
-        G, V, D = (
-            mat("gradp", (nfp, nn)),
-            mat("value", (nfp, nn)),
-            mat("div", (nn, nfp)),
-        )
-        left, right = mat("left", (nfp, nn)), mat("right", (nfp, nn))
-        z = k * pol.Z
-        f = np.sin(np.pi - 2 * z) + np.sin(np.pi - z)
-        a = np.cos(np.pi - z) + 2.0
-        fz = -2 * np.cos(np.pi - 2 * z) - np.cos(np.pi - z)
-        fzz = -4 * np.sin(np.pi - 2 * z) - np.sin(np.pi - z)
-        ex = k * k * (a * fzz + np.sin(np.pi - z) * fz)
-        g = G @ f
-        for name, af in (
-            ("value", V @ a),
-            ("upwind", np.where(g > 0, right @ a, left @ a)),
-        ):
-            errs[name].append(np.sqrt(np.mean((D @ (af * g) - ex) ** 2)))
-    order = np.log2(errs["upwind"][0] / errs["upwind"][1])
-    assert order > 1.9, errs
-    assert np.allclose(errs["upwind"], errs["value"], rtol=0.05), errs
-
-
-def test_map_interpolation_amplification():
-    # The parallel-map weights must not amplify much: large sum|w| spreads
-    # grid-scale noise into stiff parallel conduction (more solver steps)
-    from scipy.sparse import csr_matrix
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        _, data, _ = us.make_test_grid("bout_mms", 16)
-    for name in ("forward", "backward"):
-        nl = data[f"n_{name}_legs"]
-        w = csr_matrix(
-            (data[f"{name}_weights"], data[f"{name}_columns"], data[f"{name}_rows"]),
-            shape=(nl, data["total_cells"]),
-        )
-        amp = np.asarray(abs(w).sum(axis=1)).ravel()
-        interior = np.diff(w.indptr) > 1  # not boundary (single-entry) legs
-        assert np.median(amp[interior]) < 1.7, np.median(amp[interior])
-        assert amp.max() < 4.0, amp.max()
-
-
-def test_value_fit_order_and_size():
-    # The separate order-2 fit for the face values of a keeps second order
-    # with a variable coefficient and needs far fewer nonzeros than the
-    # order-4 gradient fit
-    pytest.importorskip("gmsh")
-    from scipy.sparse import csr_matrix
-
-    outer, inner = _curved_annulus()
-    k = 2 * np.pi
-    errs = []
-    for h in (1 / 16, 1 / 32):
-        pol = us.UnstructuredPoloidalGrid.from_gmsh(outer, inner, mesh_size=h)
-        grid = us.UnstructuredGrid(
-            pol, np.array([0.0]), 1.0, dirichlet_walls=True, multiple_of=1
-        )
-        data, _ = us.build_grid_data(grid, zbfield.Slab(Bz=0.0, Bzprime=0.0))
-        cn = data["cell_number"][:, 0, 0]
-        nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
-
-        def mat(name, shape, data=data):
-            return csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
-
-        G, V, D = (
-            mat("gradp", (nfp, nc)),
-            mat("value", (nfp, nc)),
-            mat("div", (nc, nfp)),
-        )
-        assert V.nnz < 0.4 * G.nnz
-        node = cn[grid.node_x]
-        R, Z = pol.dof[:, 0], pol.dof[:, 1]
-        f, a = np.zeros(nc), np.zeros(nc)
-        f[node] = np.sin(k * R) * np.cos(k * Z)
-        a[node] = 1 + 0.5 * np.sin(k * R + 0.3) * np.cos(k * Z - 0.7)
-        fR, fZ = k * np.cos(k * R) * np.cos(k * Z), -k * np.sin(k * R) * np.sin(k * Z)
-        aR = 0.5 * k * np.cos(k * R + 0.3) * np.cos(k * Z - 0.7)
-        aZ = -0.5 * k * np.sin(k * R + 0.3) * np.sin(k * Z - 0.7)
-        ex = a[node] * (-2 * k * k * f[node]) + aR * fR + aZ * fZ
-        res = (D @ ((V @ a) * (G @ f)))[node]
-        errs.append(np.sqrt(np.mean((res - ex)[grid.interior] ** 2)))
-    assert np.log2(errs[0] / errs[1]) > 1.8, errs
-
-
-def test_operator_order_four_resolutions():
-    # Hidden O(h) terms (the earlier stabilisation bracket and upwind
-    # reconstruction) only showed beyond n = 64, so check
-    # every pair of four resolutions up to n = 96 on an unrelaxed mesh with
-    # centroid unknowns
-    def mesh(n):
-        return us.UnstructuredPoloidalGrid.slab(
-            n,
-            n,
-            1.0,
-            1.0,
-            jitter=0.2,
-            jitter_dirs="rz",
-            periodic_R=True,
-            periodic_Z=True,
-            seed=5 + n,
-            relax=False,
-        ).use_centroid_dofs()
-
-    errs = np.array([_plane_laplacian_error(mesh(n)) for n in (12, 24, 48, 96)])
-    orders = np.log2(errs[:-1] / errs[1:])
-    assert np.all(orders > 1.9), orders
 
 
 def test_grid_generation_memory():
@@ -1119,7 +666,8 @@ def test_lsq_blocks_and_repeated_targets_identical():
     for i in range(5):
         assert np.array_equal(ref[i], blocked[i])
         assert np.array_equal(ref[i], np.concatenate([s[i] for s in single]))
-    assert ref[5] == blocked[5]
+    # fallback and snapped
+    assert ref[5:] == blocked[5:]
 
 
 def test_parallel_planes_identical():
@@ -1135,232 +683,19 @@ def test_parallel_planes_identical():
     results = []
     for processes in (1, 3):
         _, data, _ = us.make_unstructured_grid(
-            None, planes, field, ny=4, Ly=1.0, processes=processes, k2=True,
+            None,
+            planes,
+            field,
+            ny=4,
+            Ly=1.0,
+            processes=processes,
+            k2=True,
             dirichlet_walls=False,
         )
         results.append(data)
     assert results[0].keys() == results[1].keys()
     for key in results[0]:
         assert np.array_equal(np.asarray(results[0][key]), np.asarray(results[1][key]))
-
-
-# ----------------------------------------------------------------------
-# K2: flux-reconstructed conservative parallel half-divergences
-
-
-def _csr_from(data, name, shape):
-    from scipy.sparse import csr_matrix
-
-    return csr_matrix(
-        (data[f"{name}_weights"], data[f"{name}_columns"], data[f"{name}_rows"]),
-        shape=shape,
-    )
-
-
-def _support_half_divergences(data):
-    """Div_minus and Div_plus of BOUT++'s PetscOperators::getParallel,
-    rebuilt from the grid variables (unit leg weights)."""
-    from scipy.sparse import csr_matrix, diags
-
-    nc = int(data["total_cells"])
-    cn = data["cell_number"][..., 0]
-    dl_f = (data["dy"] * np.sqrt(data["g_22"]))[..., 0]
-    dV_f = (data["dy"] * data["dagp_us_volume"])[..., 0]
-    dl, dV = np.zeros(nc), np.zeros(nc)
-    for numbers in (cn, data["forward_cell_number"][..., 0]):
-        m = numbers >= 0
-        dl[numbers[m]], dV[numbers[m]] = dl_f[m], dV_f[m]
-    m = data["backward_cell_number"][..., 0] >= 0
-    dl[data["backward_cell_number"][..., 0][m]] = dl_f[m]
-    dV[data["backward_cell_number"][..., 0][m]] = dV_f[m]
-    out = {}
-    for name, sign in (("forward", 1), ("backward", -1)):
-        nl = int(data[f"n_{name}_legs"])
-        F = _csr_from(data, name, (nl, nc))
-        rows, cols = [], []
-        for kind in ("interior", "boundary"):
-            legs = data[f"{name}_leg_{kind}_number"][..., 0]
-            m = (legs >= 0) & (cn >= 0)
-            rows.append(legs[m])
-            cols.append(cn[m])
-        inj = csr_matrix(
-            (np.ones(nl), (np.concatenate(rows), np.concatenate(cols))), shape=(nl, nc)
-        )
-        interp = 0.5 * (F + inj)
-        grad = diags(sign / (interp @ dl)) @ (F - inj)
-        out[name] = (diags(-1 / dV) @ grad.T @ diags(interp @ dV)).tocsr()
-    return out, dV
-
-
-def test_k2_overlap_partition_and_moments():
-    # The pieces of the dual cells with the pulled-back destination cells
-    # (another mesh, sheared) tile both planes exactly, and the polygon
-    # moments integrate quadratics exactly
-    def plane(n, seed):
-        return us.UnstructuredPoloidalGrid.slab(
-            n,
-            n + 2,
-            1.0,
-            1.0,
-            jitter=0.2,
-            jitter_dirs="rz",
-            seed=seed,
-            periodic_R=False,
-            periodic_Z=True,
-            r_on_walls=True,
-        )
-
-    src, dst = plane(10, 3), plane(11, 4)
-    td, od = us._dual_triangles(dst)
-    td = td.copy()
-    td[..., 1] -= 0.13 + 0.3 * td[..., 0]  # affine, area-preserving shear
-    o, k, mom, contains, pulled = us._k2_pieces(src, td, od)
-    A_src = us._k2_cell_moments(src)[:, 0]
-    assert np.allclose(np.bincount(o, mom[:, 0]), A_src, rtol=1e-12, atol=0)
-    assert np.allclose(np.bincount(k, mom[:, 0]), dst.dual_volumes(), rtol=1e-12)
-    assert np.allclose(pulled, dst.dual_volumes(), rtol=1e-12)
-    # Every source dof lies in (at least) one of its pieces
-    assert np.all(np.bincount(o, contains) >= 1)
-    # Moments against a 3-point (degree-2 exact) rule on random triangles
-    rng = np.random.default_rng(0)
-    T = rng.standard_normal((50, 3, 2))
-    T[us._tri_area_signed(T) < 0] = T[us._tri_area_signed(T) < 0][:, ::-1]
-    P = np.concatenate([T, np.repeat(T[:, :1], 6, axis=1)], axis=1)
-    m = us._poly_moments(P)
-    A = us._tri_area_signed(T)
-    q = 0.5 * (T + np.roll(T, -1, axis=1))  # edge midpoints
-    x, y = q[..., 0], q[..., 1]
-    for col, f in enumerate((x**0, x, y, x * x, x * y, y * y)):
-        assert np.allclose(m[:, col], A * f.mean(axis=1), rtol=1e-12, atol=1e-14)
-
-
-def test_k2_reconstruction_exact():
-    # Quadratic (linear) flux reconstructions reproduce quadratic (linear)
-    # densities; cells without an interior leg are excluded from every stencil
-    pol = strip(nR=8, nZ=24)
-    cand = np.ones(pol.n_nodes, dtype=bool)
-    cand[pol.R < pol.R.min() + 1e-9] = False
-    for order in (1, 2):
-        nb, P, used = us._k2_reconstruction(pol, cand, order)
-        assert np.all(used[cand] == order) and np.all(used[~cand] == -1)
-        assert np.all(cand[nb[cand]])
-        assert us._k2_check_reconstruction(pol, nb, P, used) < 1e-12
-
-
-def test_k2_order0_equals_support_operator():
-    # Convention check: with a straight field (injection maps, identity
-    # pull-back) the constant reconstruction gives exactly BOUT++'s
-    # Div_minus / Div_plus, including the boundary legs of a y-bounded grid
-    pol = strip(nR=8, nZ=8)
-    field = zbfield.Slab(By=1.0, Bz=0.0, Bzprime=0.0)
-    _, data, stats = us.make_unstructured_grid(
-        None, pol, field, ny=4, Ly=10.0, yperiodic=False, k2_order=0, k2=True,
-        dirichlet_walls=False,
-    )
-    assert stats["k2"]["order"] == 0
-    so, _ = _support_half_divergences(data)
-    nc = int(data["total_cells"])
-    for name in ("forward", "backward"):
-        nl = int(data[f"n_{name}_legs"])
-        assert np.any(data[f"{name}_leg_boundary_number"] >= 0)
-        D = _csr_from(data, f"k2_{name}", (nc, nl))
-        diff = abs(D - so[name]).max()
-        assert diff <= 1e-13 * abs(so[name]).max(), name
-
-
-def test_k2_reference_matrices():
-    # Order-2 matrices against reference matrices from an independent
-    # vectorised implementation of the same scheme (exact analytic maps),
-    # fingerprinted as D v for a fixed random vector
-    # (zoidberg/test_data/k2_reference.npz); zoidberg traces the
-    # field lines, which agree with the analytic maps to round-off here
-    ref = np.load(Path(__file__).parent / "test_data" / "k2_reference.npz")
-    for family in ("bout_mms", "bout_mms_cyl_sheared"):
-        _, data, stats = us.make_test_grid(family, 16, k2_refine=0, k2=True)
-        assert stats["k2"]["tube_volume"] == "dV"
-        nc = int(data["total_cells"])
-        cn = data["cell_number"][..., 0]
-        v = np.random.default_rng(0).standard_normal(nc)
-        for name in ("forward", "backward"):
-            nl = int(data[f"n_{name}_legs"])
-            legs = data[f"{name}_leg_interior_number"][..., 0]
-            assert np.all((legs >= 0) == (cn >= 0))
-            v_leg = np.zeros(nl)
-            v_leg[legs[legs >= 0]] = v[cn[legs >= 0]]
-            Dv = _csr_from(data, f"k2_{name}", (nc, nl)) @ v_leg
-            r = ref[f"{family}_{name}"]
-            assert np.max(np.abs(Dv - r)) <= 1e-12 * np.max(np.abs(r)), family
-
-
-def test_k2_gmsh_walls():
-    # Independently meshed gmsh planes with curved Dirichlet walls and a
-    # sheared field whose lines cross the walls (boundary legs, tubes that
-    # partly leave the mesh, curved images): every column of dV D sums to
-    # zero, boundary-leg columns are those of Div_minus / Div_plus, most
-    # pair reconstructions are quadratic, and the matrices have one row per
-    # cell
-    pytest.importorskip("gmsh")
-    shapes = [_curved_annulus(shift) for shift in (0.0, 0.03, -0.02)]
-    planes = us.gmsh_planes(
-        [o for o, _ in shapes], [i for _, i in shapes], mesh_size=1 / 12
-    )
-    field = us.ShearedCylinderField(0.2, 0.3, 2.0)
-    _, data, stats = us.make_unstructured_grid(
-        None, planes, field, ny=3, Ly=0.6, dirichlet_walls=True
-    )
-    st = stats["k2"]
-    assert st["refine"] == 1 and st["unique_pairs"] == 6
-    assert st["n_deficit_src"] > 0 and st["n_deficit_dst"] > 0
-    assert st["order_counts"].get(2, 0) > 0.9 * sum(st["order_counts"].values())
-    so, dV = _support_half_divergences(data)
-    nc = int(data["total_cells"])
-    for name in ("forward", "backward"):
-        nl = int(data[f"n_{name}_legs"])
-        D = _csr_from(data, f"k2_{name}", (nc, nl))
-        colsum = dV @ D
-        assert np.max(np.abs(colsum)) <= 1e-12 * np.max(abs(D).T @ dV)
-        bnd = data[f"{name}_leg_boundary_number"][..., 0]
-        bnd = bnd[bnd >= 0]
-        assert len(bnd) > 10
-        assert abs(D[:, bnd] - so[name][:, bnd]).max() <= 1e-14 * abs(D).max()
-        # Rows only for cells (evolving, Dirichlet wall, boundary virtual)
-        assert D.shape[0] == nc
-
-
-def test_k2_variables_in_grid_file(tmp_path):
-    pol = strip(nR=8, nZ=8)
-    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
-    us.make_unstructured_grid(
-        str(tmp_path / "g.nc"), pol, field, ny=4, Ly=10.0, k2=True,
-        dirichlet_walls=False,
-    )
-    us.make_unstructured_grid(
-        str(tmp_path / "n.nc"), pol, field, ny=4, Ly=10.0, k2=False,
-        dirichlet_walls=False,
-    )
-    # Default: K2 only with centroid unknowns (not on this strip)
-    us.make_unstructured_grid(
-        str(tmp_path / "a.nc"), pol, field, ny=4, Ly=10.0,
-        dirichlet_walls=False,
-    )
-    from boututils.datafile import DataFile
-
-    with DataFile(str(tmp_path / "g.nc")) as f:
-        assert int(f["k2_order"]) == 2
-        assert int(f["k2_version"]) == us.K2_VERSION
-        nc, nl = int(f["total_cells"]), int(f["n_forward_legs"])
-        for name in ("forward", "backward"):
-            rows = f[f"k2_{name}_rows"]
-            cols = f[f"k2_{name}_columns"]
-            assert len(rows) == nc + 1 and rows[-1] == len(cols)
-            assert len(f[f"k2_{name}_weights"]) == len(cols)
-            assert cols.min() >= 0 and cols.max() < nl
-            for r in range(nc):
-                c = cols[rows[r] : rows[r + 1]]
-                assert len(np.unique(c)) == len(c)
-    for name in ("n.nc", "a.nc"):
-        with DataFile(str(tmp_path / name)) as f:
-            assert not any(k.startswith("k2_") for k in f.list())
 
 
 def test_add_k2_to_file(tmp_path):
@@ -1386,40 +721,6 @@ def test_add_k2_to_file(tmp_path):
         us.add_k2_to_file(path, other, field)
 
 
-def test_k2_tiny_grids():
-    # Regression (BOUT-dev test-petsc-operators-unstructured, 5 x 4 nodes,
-    # periodic in Z): the nearest points include further periodic images of
-    # one node; the stencils must use distinct nodes, and planes with too few
-    # nodes for the quadratic fit fall back to smaller stencils or the
-    # linear reconstruction
-    field = zbfield.Slab(By=1.0, Bz=0.3, Bzprime=0.0)
-    for (nR, nZ), order, kw in (
-        ((5, 4), 2, {}),
-        ((3, 4), 2, {"map_order": 1, "dagp_order": 1, "strict": False}),
-        ((2, 4), 1, {"map_order": 1, "dagp_order": 1, "strict": False}),
-    ):
-        pol = us.UnstructuredPoloidalGrid.slab(
-            nR, nZ, 1.0, 1.0, R0=1.5, jitter=0.2, jitter_dirs="z", seed=7
-        )
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            _, data, stats = us.make_unstructured_grid(
-                None,
-                pol,
-                field,
-                ny=16,
-                Ly=10.0,
-                walls_y=True,
-                k2=True,
-                dirichlet_walls=False,
-                **kw,
-            )
-        st = stats["k2"]
-        assert list(st["order_counts"]) == [order], (nR, nZ, st["order_counts"])
-        assert st["reconstruction_error"] < 1e-12
-        assert "k2_forward_weights" in data
-
-
 def test_same_plane_twice_gives_the_same_grid():
     """Building the perpendicular operator scales the plane isotropically
     for a while; the plane's search trees must not keep that scaling, or a
@@ -1432,7 +733,12 @@ def test_same_plane_twice_gives_the_same_grid():
     results = []
     for _ in range(2):
         _, data, stats = us.make_unstructured_grid(
-            None, pol, field, ny=4, Ly=10.0, k2=False,
+            None,
+            pol,
+            field,
+            ny=4,
+            Ly=10.0,
+            k2=False,
             dirichlet_walls=False,
         )
         results.append(
@@ -1442,110 +748,15 @@ def test_same_plane_twice_gives_the_same_grid():
     assert pol.in_domain(pol.points).all()
 
 
-def test_wall_options_keep_wall_nodes_out_of_the_maps():
-    # Field lines that cross the walls (constant B_R): map_walls=False keeps
-    # the Dirichlet wall nodes out of the parallel-map stencils and the K2
-    # deposits, perp_walls=False makes the walls insulating, and
-    # near_wall_hits=True makes end points between the last plasma nodes and
-    # the wall hits
-    class Tilted(zbfield.Slab):
-        def __init__(self):
-            super().__init__(By=1.0, Bz=0.05, Bzprime=0.0)
-
-        def Bxfunc(self, x, z, phi):
-            return np.full(np.shape(x), 0.4)
-
-    pol = us.UnstructuredPoloidalGrid.slab(
-        9,
-        8,
-        1.0,
-        1.0,
-        R0=1.5,
-        jitter=0.2,
-        jitter_dirs="z",
-        periodic_R=False,
-        periodic_Z=True,
-        seed=3,
-        r_on_walls=True,
-    )
-    pol.walls = (
-        np.flatnonzero(np.isclose(pol.R, 1.5)),
-        np.flatnonzero(np.isclose(pol.R, 2.5)),
-    )
-    ny = 6
-    grid = us.UnstructuredGrid(
-        pol,
-        np.linspace(0, 2 * np.pi, ny, endpoint=False),
-        2 * np.pi,
-        dirichlet_walls=True,
-    )
-    field = Tilted()
-    maps = us.trace_maps(grid, field)
-    near = us.trace_maps(grid, field, near_wall_hits=True)
-    # Triangles without a wall node (Z periodic: unwrapped at vertex 0)
-    on_wall = np.zeros(pol.n_nodes, dtype=bool)
-    on_wall[np.concatenate(pol.walls)] = True
-    tri = pol.points[pol.triangles]
-    tri = tri[:, :1] + pol.minimum_image(tri - tri[:, :1])
-    tri = tri[~on_wall[pol.triangles].any(axis=1)]
-    for name in ("forward", "backward"):
-        hit, hit_near = maps[f"{name}_hit"] != 0, near[f"{name}_hit"] != 0
-        assert np.all(hit_near[hit]) and hit_near.sum() > hit.sum()
-        # Interior end points lie in a triangle without a wall node, all
-        # others are wall hits
-        pos = np.column_stack((near[f"{name}_R"].ravel(), near[f"{name}_Z"].ravel()))
-        v = pol.minimum_image(pos[:, None] - tri[None, :, 0])
-        e1, e2 = tri[None, :, 1] - tri[None, :, 0], tri[None, :, 2] - tri[None, :, 0]
-        det = e1[..., 0] * e2[..., 1] - e1[..., 1] * e2[..., 0]
-        l1 = (v[..., 0] * e2[..., 1] - v[..., 1] * e2[..., 0]) / det
-        l2 = (e1[..., 0] * v[..., 1] - e1[..., 1] * v[..., 0]) / det
-        tol = 1e-8
-        in_plasma = ((l1 >= -tol) & (l2 >= -tol) & (l1 + l2 <= 1 + tol)).any(axis=1)
-        assert np.array_equal(~hit_near.ravel(), in_plasma)
-    # Wall cells are numbered after the evolving cells
-    n_evolving = int(np.sum(grid.interior)) * ny
-    n_wall = (pol.n_nodes - int(np.sum(grid.interior))) * ny
-    for map_walls in (True, False):
-        som, _ = us.som_weights(grid, near, map_walls=map_walls)
-        cols = np.concatenate([som["forward_columns"], som["backward_columns"]])
-        in_wall = (cols >= n_evolving) & (cols < n_evolving + n_wall)
-        assert in_wall.any() == map_walls
-        # The K2 tubes deposit into the wall-node rows only with map_walls
-        data, _ = us.build_grid_data(
-            grid,
-            field,
-            map_walls=map_walls,
-            near_wall_hits=True,
-            perp_walls=map_walls,
-            k2=True,
-        )
-        for name in ("k2_forward", "k2_backward"):
-            rows = data[f"{name}_rows"]
-            weights = data[f"{name}_weights"]
-            in_wall = np.zeros(len(weights), dtype=bool)
-            in_wall[rows[n_evolving] : rows[n_evolving + n_wall]] = True
-            assert np.any(weights[in_wall] != 0) == map_walls
-        # Perpendicular fluxes leave the evolving cells only with perp_walls
-        dV = np.zeros(int(data["total_cells"]))
-        dV[data["cell_number"].ravel()] = data["dagp_us_volume"].ravel()
-        rows = np.repeat(
-            np.arange(len(data["dagp_us_div_rows"]) - 1),
-            np.diff(data["dagp_us_div_rows"]),
-        )
-        out = np.bincount(
-            data["dagp_us_div_columns"],
-            weights=data["dagp_us_div_weights"] * dV[rows],
-        )
-        assert (np.max(np.abs(out)) > 1e-10) == map_walls
-
-
 def test_field_attributes_in_grid_data():
     # Attributes of the magnetic field (e.g. psi of a GEQDSK equilibrium) are
     # written at the unknowns, as for structured grids
     field = zbfield.Slab(By=1.0, Bz=0.1, Bzprime=0.0)
     field.attributes = {"psi": lambda R, Z, phi: R**2 + Z + phi}
     grid = us.UnstructuredGrid(
-        strip(nR=8, nZ=8), np.linspace(0, 1, 4), 4 / 3,
+        strip(nR=8, nZ=8),
+        np.linspace(0, 1, 4),
+        4 / 3,
         dirichlet_walls=False,
     )
     data, _ = us.build_grid_data(grid, field, k2=False)
@@ -1612,12 +823,18 @@ def test_dirichlet_walls_warning_via_make_unstructured_grid(monkeypatch):
         raise Stop
 
     monkeypatch.setattr(us, "build_grid_data", stop)  # stop after the grid
-    with pytest.warns(UserWarning, match="gmsh_planes\\(dirichlet_walls=True\\)"):
-        with pytest.raises(Stop):
-            us.make_unstructured_grid(
-                None, planes, zbfield.Slab(Bz=0.05, Bzprime=0.1), 2, 2.0,
-                dirichlet_walls=False,
-            )
+    with (
+        pytest.warns(UserWarning, match="gmsh_planes\\(dirichlet_walls=True\\)"),
+        pytest.raises(Stop),
+    ):
+        us.make_unstructured_grid(
+            None,
+            planes,
+            zbfield.Slab(Bz=0.05, Bzprime=0.1),
+            2,
+            2.0,
+            dirichlet_walls=False,
+        )
 
 
 def test_planes_not_from_gmsh_planes_are_silent():
@@ -1641,57 +858,26 @@ def test_dirichlet_walls_match_is_silent(walls):
         us.UnstructuredGrid(planes, np.arange(2.0), 2.0, dirichlet_walls=walls)
 
 
-class _TiltedSlab(zbfield.Slab):
-    # Constant B_R: field lines cross the walls, also those of the wall nodes
-    def __init__(self):
-        super().__init__(By=1.0, Bz=0.05, Bzprime=0.0)
-
-    def Bxfunc(self, x, z, phi):
-        return np.full(np.shape(x), 0.4)
+def test_grid_interior_is_deprecated_alias_of_evolving():
+    grid = _layout_grid()
+    assert not grid.evolving.all() and grid.n_interior == grid.evolving.sum()
+    with pytest.warns(DeprecationWarning, match="use UnstructuredGrid.evolving"):
+        assert grid.interior is grid.evolving
 
 
-def _layout_grid(multiple_of=4, dirichlet_walls=True, **kwargs):
-    # 9 x 8 nodes, Dirichlet walls at R = 1.5 (8 nodes) and R = 2.5 (8 nodes)
-    pol = us.UnstructuredPoloidalGrid.slab(
-        9,
-        8,
-        1.0,
-        1.0,
-        R0=1.5,
-        jitter=0.2,
-        jitter_dirs="z",
-        periodic_R=False,
-        periodic_Z=True,
-        seed=3,
-        r_on_walls=True,
-    )
-    pol.walls = (
-        np.flatnonzero(np.isclose(pol.R, 1.5)),
-        np.flatnonzero(np.isclose(pol.R, 2.5)),
-    )
-    return us.UnstructuredGrid(
-        pol,
-        np.linspace(0, 2 * np.pi, 4, endpoint=False),
-        2 * np.pi,
-        dirichlet_walls=dirichlet_walls,
-        multiple_of=multiple_of,
-        **kwargs,
-    )
-
-
-def test_wall_layout_contract():
+@pytest.mark.parametrize("placement", ["spread", "ends"])
+def test_wall_layout_contract(placement):
     # wall_layout = 1, the only layout: all nodes inside the x range
-    # (MXG = 1), walls at the two ends, wall_node and the version key
-    # written, walls numbered after the evolving cells, never parallel
-    # boundary points. (That the matrices are those of the removed layout 0
-    # was checked bitwise against 91eef01 when layout 0 was removed, T-103.)
+    # (MXG = 1), walls spread over x (or at the two ends), wall_node and the
+    # version key written, walls numbered after the evolving cells, never
+    # parallel boundary points.
     field = _TiltedSlab()
-    g1 = _layout_grid()
+    g1 = _layout_grid(wall_placement=placement)
     d1, _ = us.build_grid_data(g1, field, k2=True)
     pol = g1.plane(0)
     n_in, n_out = len(pol.walls[0]), len(pol.walls[1])
     assert n_in == n_out == 8
-    assert g1.wall_layout == 1 and g1.MXG == d1["MXG"] == 1
+    assert g1.MXG == d1["MXG"] == 1
     assert g1.nx == pol.n_nodes + 2 and g1.n_interior == pol.n_nodes - 16
     assert d1["wall_layout"] == 1
     assert any(k.startswith("k2_") for k in d1)
@@ -1704,19 +890,26 @@ def test_wall_layout_contract():
     assert np.all(wn[1:-1] >= 0) and np.all(cn[1:-1] >= 0)
     assert np.all(wn[g1.node_x[pol.walls[0]]] == 1)
     assert np.all(wn[g1.node_x[pol.walls[1]]] == 2)
-    assert np.all(wn[g1.node_x[g1.interior]] == 0)
+    assert np.all(wn[g1.node_x[g1.evolving]] == 0)
     n_evolving = g1.n_interior * ny
     assert np.array_equal(wn[1:-1] > 0, cn[1:-1] >= n_evolving)
     # Every cell exactly once
     assert np.array_equal(np.sort(cn[1:-1].ravel()), np.arange(pol.n_nodes * ny))
-    # Walls at the two ends of the x order
-    assert np.all(wn[1 : 1 + n_in] == 1) and np.all(wn[-1 - n_out : -1] == 2)
+    if placement == "ends":
+        # Walls at the two ends of the x order
+        assert np.all(wn[1 : 1 + n_in] == 1) and np.all(wn[-1 - n_out : -1] == 2)
+    else:
+        # Walls between the evolving nodes, inner and outer mixed
+        kinds = wn[1:-1, 0]
+        assert kinds[0] == 0 and kinds[-1] == 0
+        assert np.any(kinds[: len(kinds) // 2] == 2)
+        assert np.any(kinds[len(kinds) // 2 :] == 1)
 
     # xt_prime sentinels: evolving nodes by their traced hits, wall nodes at
     # their own index although their field lines hit the walls too (never
     # parallel-boundary points)
     maps = us.trace_maps(g1, field)
-    walls = ~g1.interior
+    walls = ~g1.evolving
     for name in ("forward", "backward"):
         hit = maps[f"{name}_hit"]
         x1 = d1[f"{name}_xt_prime"][g1.node_x, :, 0]
@@ -1741,38 +934,45 @@ def test_wall_layout_node_count_hints():
     assert "multiple_of=7" in msg
 
 
-def test_unknown_wall_layout_refused():
-    with pytest.raises(ValueError, match="Unknown wall_layout"):
-        _layout_grid(wall_layout=2)
-
-
-def test_wall_layout_0_removed():
-    # Layout 0 (walls in the x guard cells) was removed: every entry point
-    # that takes wall_layout refuses 0 with a clear message
-    match = "wall_layout = 0 .* was removed"
-    for walls in (True, False):
-        with pytest.raises(ValueError, match=match):
-            _layout_grid(wall_layout=0, dirichlet_walls=walls)
+def test_removed_keywords_refused():
+    # wall_layout, MXG and MYG are not arguments (there is one layout, with
+    # one guard cell): passing them is an error at every entry point
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
+    for name in ("wall_layout", "MXG", "MYG"):
+        with pytest.raises(TypeError, match=name):
+            us.UnstructuredGrid(pol, np.array([0.0]), 1.0, **{name: 1})
+    # The options after walls_y are keyword-only: the former positions of
+    # MXG and MYG are not taken as multiple_of and dirichlet_walls
+    with pytest.raises(TypeError, match="positional"):
+        us.UnstructuredGrid(pol, np.array([0.0]), 1.0, True, False, 1, 1)
+    with pytest.raises(TypeError, match="wall_layout"):
+        us.make_unstructured_grid(None, pol, field, 2, 2.0, wall_layout=1)
+    with pytest.raises(TypeError, match="wall_layout"):
+        us.gmsh_planes([None], mesh_size=0.1, wall_layout=1)  # before meshing
+    match = "Unknown test-grid family parameters"
     with pytest.raises(ValueError, match=match):
-        us.make_unstructured_grid(None, pol, field, 2, 2.0, wall_layout=0)
+        us.make_test_grid("bout_mms_cyl", 8, wall_layout=1, k2=False)
     with pytest.raises(ValueError, match=match):
-        us.make_test_grid("bout_mms_cyl", 8, wall_layout=0, k2=False)
-    with pytest.raises(ValueError, match=match):
-        us.family_grid("bout_mms_cyl", 8, wall_layout=0)
-    with pytest.raises(ValueError, match=match):
-        us.gmsh_planes([None], mesh_size=0.1, wall_layout=0)  # before meshing
-    for f in (us.make_unstructured_grid, us.gmsh_planes, us.family_grid):
-        assert inspect.signature(f).parameters["wall_layout"].default == 1
-    fields = {f.name: f for f in dataclasses.fields(us.UnstructuredGrid)}
-    assert fields["wall_layout"].default == 1
+        us.family_grid("bout_mms_cyl", 8, wall_layout=1)
+    for f in (
+        us.UnstructuredGrid,
+        us.make_unstructured_grid,
+        us.build_grid_data,
+        us.gmsh_planes,
+        us.make_test_grid,
+        us.family_grid,
+    ):
+        assert not {"wall_layout", "MXG", "MYG"} & set(inspect.signature(f).parameters)
+    fields = {f.name for f in dataclasses.fields(us.UnstructuredGrid)}
+    assert not {"wall_layout", "MXG", "MYG"} & fields
+    assert us.UnstructuredGrid.MXG == us.UnstructuredGrid.MYG == 1
 
 
 @pytest.mark.parametrize("dirichlet_walls", [True, False])
 def test_wall_layout_written_to_file(tmp_path, dirichlet_walls):
-    # Every grid, also one without walls, gets wall_layout = 1, MXG = 1 and
-    # wall_node (all 0 in the x range without walls)
+    # Every grid, also one without walls, gets wall_layout = 1, MXG = 1,
+    # MYG = 1 and wall_node (all 0 in the x range without walls)
     from boututils.datafile import DataFile
 
     field = _TiltedSlab()
@@ -1781,7 +981,7 @@ def test_wall_layout_written_to_file(tmp_path, dirichlet_walls):
     us.write_unstructured(str(tmp_path / "g.nc"), grid, data)
     with DataFile(str(tmp_path / "g.nc")) as f:
         assert int(f["wall_layout"]) == 1
-        assert int(f["MXG"]) == 1
+        assert int(f["MXG"]) == 1 and int(f["MYG"]) == 1
         assert int(f["nx"]) == grid.n_nodes + 2
         wn = np.asarray(f["wall_node"])
         assert np.array_equal(wn, data["wall_node"])
@@ -1817,48 +1017,411 @@ def test_gmsh_planes_node_count_wall_layout():
         )
 
 
-def test_test_grid_families_wall_layout():
-    # make_test_grid and family_grid build layout 1 (by default and with
-    # wall_layout=1); unknown family parameters are refused instead of
-    # being ignored
-    grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, wall_layout=1, k2=False)
-    assert grid.wall_layout == 1 and data["wall_layout"] == 1 and data["MXG"] == 1
-    grid0, data0, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
-    assert grid0.wall_layout == 1 and data0["wall_layout"] == 1
-    assert data0["MXG"] == 1
-    assert np.array_equal(data["cell_number"], data0["cell_number"])
+def test_test_grid_families_layout_1_and_unknown_parameters():
+    # make_test_grid and family_grid build layout 1; unknown family
+    # parameters are refused instead of being ignored
+    grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
+    assert data["wall_layout"] == 1 and data["MXG"] == 1 and grid.MXG == 1
     grid, _ = us.family_grid("bout_mms_cyl", 8)
-    assert grid.wall_layout == 1 and grid.MXG == 1
+    assert grid.MXG == 1
     with pytest.raises(ValueError, match="Unknown test-grid family parameters"):
         us.make_test_grid("bout_mms", 8, wall_layuot=1, k2=False)
 
 
-def test_wall_layout_needs_mxg_1():
-    pol = strip(nR=8, nZ=8)
-    for kw in ({}, {"wall_layout": 1}):
-        with pytest.raises(ValueError, match="MXG = 1"):
-            us.UnstructuredGrid(
-                pol, np.array([0.0]), 1.0, MXG=2, dirichlet_walls=False, **kw
-            )
-
-
 def test_add_k2_to_file_wall_layout(tmp_path):
-    # A file without the version key (the removed layout 0) is refused; a
+    # A file without the version key, or with another value, is refused; a
     # layout-1 file gets its k2 variables
     path = str(tmp_path / "g.nc")
     grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
     old = {k: v for k, v in data.items() if k not in ("wall_layout", "wall_node")}
     path0 = str(tmp_path / "g0.nc")
-    us.write_unstructured(path0, grid, old)
     grid1, field = us.family_grid("bout_mms_cyl", 8)
-    with pytest.raises(ValueError, match="wall_layout 0: only wall_layout 1"):
-        us.add_k2_to_file(path0, grid1, field)
+    for layout, found in (
+        (None, "wall_layout is missing"),
+        (0, "found wall_layout = 0"),
+        (2, "found wall_layout = 2"),
+    ):
+        us.write_unstructured(
+            path0, grid, old if layout is None else old | {"wall_layout": layout}
+        )
+        match = rf"must have wall_layout = 1 \({found}\); regenerate the file"
+        with pytest.raises(ValueError, match=match):
+            us.add_k2_to_file(path0, grid1, field)
     us.write_unstructured(path, grid, data)
     us.add_k2_to_file(path, grid1, field)
     from boututils.datafile import DataFile
 
     with DataFile(path) as f:
-        assert int(f["wall_layout"]) == 1 and "k2_forward_rows" in f.keys()
+        assert int(f["wall_layout"]) == 1 and "k2_forward_rows" in f.list()
+
+
+# Wall placement: "spread" (default) puts the Dirichlet wall
+# nodes at evenly spaced x slots, sorted by their anchor (nearest evolving
+# node); "ends" keeps them at the two x ends. Only the x
+# positions differ: per node everything is identical.
+
+
+def _spread_reference(grid):
+    """node_x of the "spread" placement, by brute force (independent of the
+    KD-tree of the implementation), the anchors of the wall nodes in each
+    plane, and the number of wall nodes whose nearest evolving node is tied
+    (within the relative tolerance 1e-9)"""
+    n = grid.n_nodes
+    ev = np.flatnonzero(grid.evolving)
+    w = np.flatnonzero(~grid.evolving)
+    anchors, ties = [], 0
+    for j in range(grid.ny):
+        p = grid.plane(j).dof
+        d = np.hypot(
+            p[w, 0][:, None] - p[ev, 0][None, :], p[w, 1][:, None] - p[ev, 1][None, :]
+        )
+        near = d <= d.min(axis=1, keepdims=True) * (1 + 1e-9)
+        ties += int(np.sum(near.sum(axis=1) > 1))
+        anchors.append(np.argmax(near, axis=1))  # lowest evolving index
+    anchor = np.sort(np.array(anchors), axis=0)[(grid.ny - 1) // 2]  # lower median
+    order = w[np.lexsort((w, grid.wall_kind[w], anchor))]
+    slots = np.floor((np.arange(len(w)) + 0.5) * n / len(w)).astype(int)
+    node_x = np.empty(n, dtype=int)
+    node_x[order] = grid.MXG + slots
+    node_x[ev] = grid.MXG + np.setdiff1d(np.arange(n), slots)
+    return node_x, np.array(anchors), ties
+
+
+# Index arrays whose padding cells are -1 (not copies of a node)
+_PADDING_MINUS_ONE = (
+    "cell_number",
+    "wall_node",
+    "forward_cell_number",
+    "backward_cell_number",
+    "forward_leg_interior_number",
+    "backward_leg_interior_number",
+    "forward_leg_boundary_number",
+    "backward_leg_boundary_number",
+)
+
+
+def _assert_padding(grid, data):
+    # Padding cells (x = 0, nx - 1): index arrays -1, every other array a
+    # copy of the neighbouring node (x = 1, nx - 2); all finite
+    nx = grid.nx
+    for name, a in data.items():
+        a = np.asarray(a)
+        if a.ndim != 3 or a.shape[0] != nx:
+            continue
+        for pad, node in ((0, 1), (nx - 1, nx - 2)):
+            if name in _PADDING_MINUS_ONE:
+                assert np.all(a[pad] == -1), name
+            else:
+                assert np.array_equal(a[pad], a[node]), name
+                assert np.all(np.isfinite(a[pad])), name
+
+
+def _assert_same_per_node(grid_a, A, grid_b, B):
+    """A and B differ only by the x positions of the nodes: every array not
+    indexed by x byte-identical, every x-indexed array identical per node
+    (``*_xt_prime``: own x index, or the same sentinel), padding as
+    specified. Returns the numbers of byte-identical and per-node arrays."""
+    assert set(A) == set(B)
+    nx = grid_a.nx
+    assert grid_b.nx == nx
+    # Per-node mapping, checked against the positions of the unknowns
+    xa, xb = grid_a.node_x, grid_b.node_x
+    for g, D in ((grid_a, A), (grid_b, B)):
+        for j in range(g.ny):
+            assert np.array_equal(D["R"][g.node_x, j, 0], g.plane(j).dof[:, 0])
+            assert np.array_equal(D["Z"][g.node_x, j, 0], g.plane(j).dof[:, 1])
+    exact = per_node = 0
+    for name in sorted(A):
+        if name == "wall_placement":
+            continue
+        a, b = np.asarray(A[name]), np.asarray(B[name])
+        assert a.dtype == b.dtype and a.shape == b.shape, name
+        if a.ndim == 3 and a.shape[0] == nx:
+            if name.endswith("xt_prime"):
+                own_a = a[xa] == xa[:, None, None]
+                own_b = b[xb] == xb[:, None, None]
+                assert np.array_equal(own_a, own_b), name
+                assert np.array_equal(a[xa][~own_a], b[xb][~own_b]), name
+            else:
+                assert np.array_equal(a[xa], b[xb], equal_nan=True), name
+            per_node += 1
+        else:
+            assert a.tobytes() == b.tobytes(), name
+            exact += 1
+    _assert_padding(grid_a, A)
+    _assert_padding(grid_b, B)
+    return exact, per_node
+
+
+def _gmsh_wall_planes(mesh_size=1 / 12):
+    # Three distinct planes (curved annulus, shifted walls)
+    shapes = [_curved_annulus(shift) for shift in (0.0, 0.03, -0.02)]
+    return us.gmsh_planes(
+        [o for o, _ in shapes], [i for _, i in shapes], mesh_size=mesh_size
+    )
+
+
+def _assert_spread(grid):
+    ref, _, _ = _spread_reference(grid)
+    assert grid.walls_spread
+    assert np.array_equal(grid.node_x, ref)
+    wn = np.zeros(grid.nx, dtype=int)
+    wn[grid.node_x] = grid.wall_kind
+    n_walls = int(np.sum(~grid.evolving))
+    if 2 * n_walls < grid.n_nodes:
+        # Not at the two ends; the padding copies evolving nodes
+        assert wn[1] == 0 and wn[-2] == 0
+
+
+def test_wall_placement_slab_same_per_node():
+    field = _TiltedSlab()
+    g_e = _layout_grid(wall_placement="ends")
+    g_s = _layout_grid()
+    assert g_s.wall_placement == "spread" and g_e.wall_placement == "ends"
+    assert not np.array_equal(g_e.node_x, g_s.node_x)
+    _assert_spread(g_s)
+    d_e, _ = us.build_grid_data(g_e, field, k2=True)
+    d_s, _ = us.build_grid_data(g_s, field, k2=True)
+    assert d_e["wall_placement"] == 0 and d_s["wall_placement"] == 1
+    assert any(k.startswith("k2_") for k in d_s)
+    exact, per_node = _assert_same_per_node(g_e, d_e, g_s, d_s)
+    assert exact > 40 and per_node > 40
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"map_walls": False, "near_wall_hits": True},
+        {"perp_walls": False},
+    ],
+)
+def test_wall_placement_gmsh_same_per_node(options):
+    # Three distinct planes (anchor = lower median over the planes), K2, the
+    # wall options
+    pytest.importorskip("gmsh")
+    planes = _gmsh_wall_planes()
+    field = us.ShearedCylinderField(0.2, 0.3, 2.0)
+    out = {}
+    for placement in ("ends", "spread"):
+        grid, data, stats = us.make_unstructured_grid(
+            None, planes, field, ny=3, Ly=0.6, wall_placement=placement, **options
+        )
+        assert stats["k2"] is not None
+        out[placement] = grid, data
+    _assert_spread(out["spread"][0])
+    # The planes differ, so the anchors may differ between the planes
+    exact, per_node = _assert_same_per_node(*out["ends"], *out["spread"])
+    assert exact > 40 and per_node > 40
+
+
+def test_wall_placement_without_dirichlet_walls():
+    # Without Dirichlet walls the placement changes nothing: nothing is
+    # spread, so also the integer is 0
+    field = _TiltedSlab()
+    g_e = _layout_grid(dirichlet_walls=False, wall_placement="ends")
+    g_s = _layout_grid(dirichlet_walls=False)
+    assert not g_e.walls_spread and not g_s.walls_spread
+    d_e, _ = us.build_grid_data(g_e, field, k2=True)
+    d_s, _ = us.build_grid_data(g_s, field, k2=True)
+    assert d_e["wall_placement"] == 0 and d_s["wall_placement"] == 0
+    assert set(d_e) == set(d_s)
+    for k in d_e:
+        a, b = np.asarray(d_e[k]), np.asarray(d_s[k])
+        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), k
+
+
+def test_wall_placement_balance():
+    # Every valid NXPE (divisor of n_nodes): the evolving nodes and the wall
+    # nodes per x-chunk differ by at most 1, and no chunk holds only walls
+    # (as long as there is at least one evolving node per chunk on average)
+    pytest.importorskip("gmsh")
+    planes = _gmsh_wall_planes(1 / 16)
+    grids = {
+        p: us.UnstructuredGrid(
+            planes, np.arange(3.0) * 0.2, 0.6, wall_placement=p, multiple_of=1
+        )
+        for p in ("ends", "spread")
+    }
+    n = grids["spread"].n_nodes
+    n_ev = grids["spread"].n_interior
+    assert 0 < n - n_ev < n_ev
+    checked = 0
+    for placement, grid in grids.items():
+        wn = np.zeros(n, dtype=int)
+        wn[grid.node_x - grid.MXG] = grid.wall_kind
+        for nxpe in [d for d in range(2, n + 1) if n % d == 0]:
+            ev = np.sum(wn.reshape(nxpe, -1) == 0, axis=1)
+            wall = np.sum(wn.reshape(nxpe, -1) > 0, axis=1)
+            if placement == "ends":
+                if nxpe == 4:
+                    # The reference: today's placement is unbalanced
+                    assert ev.max() - ev.min() > 1
+                continue
+            assert ev.max() - ev.min() <= 1, nxpe
+            assert wall.max() - wall.min() <= 1, nxpe
+            if n_ev >= nxpe:
+                assert ev.min() >= 1, nxpe
+            checked += 1
+    assert checked >= 4
+
+
+def test_wall_anchor_tie_break():
+    # The anchor is the lowest evolving index among the evolving nodes
+    # within d_min (1 + 1e-9), whatever the KD-tree returns first
+    ev = np.array([[1.0 + 1e-12, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, 3.0]])
+    walls = np.array([[0.0, 0.0], [0.0, 0.5], [0.0, 2.0], [5.0, 0.0]])
+    # (0, 2): equidistant to nodes 1 and 3
+    assert list(us._wall_anchors(ev, walls)) == [0, 1, 1, 0]
+    # Outside the tolerance the nearest node wins
+    ev2 = np.array([[1.0 + 1e-6, 0.0], [0.0, 1.0]])
+    assert list(us._wall_anchors(ev2, walls[:1])) == [1]
+
+
+def test_wall_placement_ties_on_slab():
+    # Wall nodes shifted by half a Z spacing are equidistant (to round-off)
+    # from two evolving nodes: the placement follows the tie-break (with
+    # scipy 1.18 a plain nearest-neighbour query picks other anchors for 7
+    # of them); it is deterministic
+    pol = us.UnstructuredPoloidalGrid.slab(
+        8, 12, 1.0, 1.0, R0=1.5, jitter=0.0, relax=False, r_on_walls=True
+    )
+    on_wall = np.isclose(pol.R, 1.5) | np.isclose(pol.R, 2.5)
+    pol.Z[on_wall] += 0.5 / 12
+    pol._check_orientation()
+    grid = us.UnstructuredGrid(pol, np.arange(2.0), 2.0)
+    _, anchors, ties = _spread_reference(grid)
+    assert ties > 0
+    ev, w = pol.dof[grid.evolving], pol.dof[~grid.evolving]
+    assert np.array_equal(us._wall_anchors(ev, w), anchors[0])
+    _assert_spread(grid)
+    again = us.UnstructuredGrid(pol, np.arange(2.0), 2.0)
+    assert np.array_equal(grid.node_x, again.node_x)
+
+
+def test_wall_placement_median_of_even_planes():
+    # Four distinct planes: the anchor is the lower of the two middle anchors
+    pytest.importorskip("gmsh")
+    shapes = [_curved_annulus(shift) for shift in (0.0, 0.03, -0.02, 0.015)]
+    planes = us.gmsh_planes(
+        [o for o, _ in shapes], [i for _, i in shapes], mesh_size=1 / 12
+    )
+    grid = us.UnstructuredGrid(planes, np.arange(4.0) * 0.2, 0.8)
+    _, anchors, _ = _spread_reference(grid)
+    lower = np.sort(anchors, axis=0)[1]
+    upper = np.sort(anchors, axis=0)[2]
+    assert np.any(lower != upper)
+    _assert_spread(grid)
+
+
+def test_wall_placement_kind_before_node_index():
+    # Three R columns: every wall node of a Z row has the same anchor (the
+    # evolving node between them). The walls marked as inner (kind 1) are
+    # the R = max line here, so some inner-wall nodes have a higher node
+    # index than the outer-wall node of the same anchor: the sort key
+    # (anchor, kind, node index) puts the inner one first
+    pol = us.UnstructuredPoloidalGrid.slab(
+        3, 8, 1.0, 1.0, R0=1.5, jitter=0.0, relax=False, r_on_walls=True
+    )
+    inner = np.flatnonzero(np.isclose(pol.R, 2.5))
+    outer = np.flatnonzero(np.isclose(pol.R, 1.5))
+    pol.walls = (inner, outer)
+    grid = us.UnstructuredGrid(pol, np.arange(2.0), 2.0, multiple_of=1)
+    _, anchors, _ = _spread_reference(grid)
+    w = np.flatnonzero(~grid.evolving)
+    anchor = dict(zip(w, anchors[0]))
+    assert any(anchor[i] == anchor[o] and i > o for i in inner for o in outer)
+    _assert_spread(grid)
+
+
+def test_wall_placement_stale_dofs(tmp_path):
+    # use_centroid_dofs after building the grid moves the unknowns that the
+    # anchors were taken from: refused with a clear message
+    def planes():
+        return us.UnstructuredPoloidalGrid.slab(
+            9,
+            8,
+            1.0,
+            1.0,
+            R0=1.5,
+            jitter=0.2,
+            periodic_R=False,
+            seed=3,
+            r_on_walls=True,
+        )
+
+    field = _TiltedSlab()
+    pol = planes()
+    stale = us.UnstructuredGrid(pol, np.arange(2.0), 2.0)
+    pol.use_centroid_dofs()
+    with pytest.raises(ValueError, match="wall placement is stale"):
+        us.build_grid_data(stale, field, k2=False)
+    good = planes().use_centroid_dofs()
+    grid, data, _ = us.make_unstructured_grid(None, good, field, 2, 2.0, k2=False)
+    path = str(tmp_path / "g.nc")
+    us.write_unstructured(path, grid, data)
+    with pytest.raises(ValueError, match="wall placement is stale"):
+        us.add_k2_to_file(path, stale, field)
+
+
+def test_wall_placement_option(tmp_path):
+    from boututils.datafile import DataFile
+
+    for f in (us.make_unstructured_grid, us.family_grid):
+        assert inspect.signature(f).parameters["wall_placement"].default == "spread"
+    fields = {f.name: f for f in dataclasses.fields(us.UnstructuredGrid)}
+    assert fields["wall_placement"].default == "spread"
+    with pytest.raises(ValueError, match="wall_placement"):
+        _layout_grid(wall_placement="middle")
+    # Written to every grid file: 1 spread, 0 ends (and 0 without walls, see
+    # test_wall_placement_without_dirichlet_walls)
+    for placement, value in (("spread", 1), ("ends", 0)):
+        path = str(tmp_path / f"{placement}.nc")
+        grid, data, _ = us.make_test_grid(
+            "bout_mms_cyl", 8, wall_placement=placement, k2=False
+        )
+        assert grid.wall_placement == placement
+        assert grid.walls_spread == (value == 1)
+        us.write_unstructured(path, grid, data)
+        with DataFile(path) as f:
+            assert int(f["wall_placement"]) == value
+    grid, _ = us.family_grid("bout_mms_cyl", 8, wall_placement="ends")
+    assert grid.wall_placement == "ends"
+
+
+def test_add_k2_to_file_wall_placement(tmp_path):
+    # add_k2_to_file builds the grid with the file's placement (absent:
+    # walls at the ends), whatever the placement of the given grid
+    import netCDF4
+
+    grid, field = us.family_grid("bout_mms_cyl", 8)  # spread
+    assert grid.wall_placement == "spread"
+    for placement, keep in (("spread", True), ("ends", True), ("ends", False)):
+        g, data, _ = us.make_test_grid(
+            "bout_mms_cyl", 8, wall_placement=placement, k2=True
+        )
+        k2 = {k: v for k, v in data.items() if k.startswith("k2_")}
+        assert k2
+        old = {
+            k: v
+            for k, v in data.items()
+            if not k.startswith("k2_") and (keep or k != "wall_placement")
+        }
+        path = str(tmp_path / f"{placement}{keep}.nc")
+        us.write_unstructured(path, g, old)
+        us.add_k2_to_file(path, grid, field)
+        with netCDF4.Dataset(path) as f:
+            assert ("wall_placement" in f.variables) == keep
+            for k, v in k2.items():
+                assert np.array_equal(np.asarray(f[k][...]), v), k
+    assert grid.wall_placement == "spread"  # the caller's grid is unchanged
+    # An unknown placement in the file is refused
+    g, data, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
+    data["wall_placement"] = 2
+    path = str(tmp_path / "bad.nc")
+    us.write_unstructured(path, g, data)
+    with pytest.raises(ValueError, match="wall_placement 2"):
+        us.add_k2_to_file(path, grid, field)
 
 
 def test_dirichlet_walls_defaults_are_true():
@@ -1897,7 +1460,7 @@ def _write_meshio_square(path):
 
 
 def test_from_meshio_warns_without_walls(tmp_path):
-    # P-165: no walls= -> warn about the min/max R fallback
+    # No walls= -> warn about the min/max R fallback
     path = tmp_path / "square.vtk"
     _write_meshio_square(path)
     with pytest.warns(UserWarning, match="no walls= given"):
@@ -1912,7 +1475,7 @@ def test_from_meshio_warns_without_walls(tmp_path):
 
 
 def test_from_meshio_periodic_in_R_does_not_warn(tmp_path):
-    # P-165: a mesh periodic in R has no walls, so no warning about them;
+    # A mesh periodic in R has no walls, so no warning about them;
     # periodic in Z only, the min/max R walls still apply and it warns
     path = tmp_path / "square.vtk"
     _write_meshio_square(path)
@@ -1925,7 +1488,7 @@ def test_from_meshio_periodic_in_R_does_not_warn(tmp_path):
 
 
 def test_in_domain_skinny_triangles():
-    # P-306: a point in a long skinny triangle whose centroid is not among
+    # A point in a long skinny triangle whose centroid is not among
     # the 12 nearest must still be inside. Reference: scipy's Delaunay.
     from scipy.spatial import Delaunay
 
@@ -1944,7 +1507,7 @@ def test_in_domain_skinny_triangles():
 
 
 def test_add_k2_to_file_grid_id_tmp_and_tolerance(tmp_path, monkeypatch):
-    # P-315: new grid_id, unique temporary file removed on error, end-point
+    # New grid_id, unique temporary file removed on error, end-point
     # tolerance relative to the node spacing
     import os
 
@@ -1993,44 +1556,8 @@ def test_add_k2_to_file_grid_id_tmp_and_tolerance(tmp_path, monkeypatch):
         us.add_k2_to_file(path, grid, field)
 
 
-class _RadialDriftField(zbfield.MagneticField):
-    """Cylindrical field with B_R = 0.01 (field lines move in R) and
-    B_phi = 1 or B_phi = R."""
-
-    def __init__(self, By_is_R):
-        self.By_is_R = By_is_R
-        self.attributes = {}
-
-    def Bxfunc(self, x, z, phi):
-        return np.full(np.shape(x), 0.01)
-
-    def Byfunc(self, x, z, phi):
-        x = np.asarray(x, dtype=float)
-        return x.copy() if self.By_is_R else np.ones(np.shape(x))
-
-    def Bzfunc(self, x, z, phi):
-        return np.full(np.shape(x), 0.1)
-
-    def Rfunc(self, x, z, phi):
-        return np.asarray(x, dtype=float)
-
-
-@pytest.mark.parametrize("By_is_R, expected", [(False, "B"), (True, "dV")])
-def test_k2_auto_tube_volume_uses_By_over_R(By_is_R, expected):
-    # P-312: integral(ds/|B|) = integral(dphi R/B_phi), so "auto" must test
-    # B_phi/R, not B_phi: B_phi = 1 varies as B_phi/R along a field line that
-    # moves in R ("B"); B_phi = R gives a constant B_phi/R ("dV")
-    pol, _, layout = us.family_spec("bout_mms_cyl_sheared", 8)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        _, _, stats = us.make_unstructured_grid(
-            None, pol, _RadialDriftField(By_is_R), **layout, k2=True
-        )
-    assert stats["k2"]["tube_volume"] == expected
-
-
 def test_in_domain_graded_mesh_and_far_node():
-    # P-306: the exact fallback searches each triangle size class within its
+    # The exact fallback searches each triangle size class within its
     # own radius; graded meshes and a far node stay exact
     from scipy.spatial import Delaunay
 
@@ -2094,16 +1621,17 @@ def _wall_run(kind, **options):
 
 def _wall_warnings(kind, **options):
     _, w = _wall_run(kind, **options)
-    mine = [x for x in w if "has no effect" in str(x.message)
-            or "near_wall_hits=True" in str(x.message)]
+    mine = [
+        x
+        for x in w
+        if "has no effect" in str(x.message) or "near_wall_hits=True" in str(x.message)
+    ]
     return mine
 
 
 def _same_data(a, b):
     assert a.keys() == b.keys()
-    return all(
-        np.array_equal(np.asarray(a[k]), np.asarray(b[k])) for k in a
-    )
+    return all(np.array_equal(np.asarray(a[k]), np.asarray(b[k])) for k in a)
 
 
 # option -> kinds in which it changes the output
@@ -2147,7 +1675,9 @@ def test_wall_options_silent_when_effective(options):
 def test_tcv_x21_wall_options_silent():
     # Hermes-3 TCV-X21: Dirichlet walls, planes with marked walls,
     # map_walls=False and near_wall_hits=True
-    assert _wall_warnings("dirichlet_marked", map_walls=False, near_wall_hits=True) == []
+    assert (
+        _wall_warnings("dirichlet_marked", map_walls=False, near_wall_hits=True) == []
+    )
 
 
 @pytest.mark.parametrize("kind", list(_WALL_KINDS))
@@ -2175,7 +1705,88 @@ def test_make_unstructured_grid_wall_warning_points_at_caller():
     grid, field = _wall_option_grid(True, marked=True)
     with pytest.warns(UserWarning, match="near_wall_hits=True") as rec:
         us.make_unstructured_grid(
-            None, grid.poloidal if hasattr(grid, "poloidal") else grid.planes[0],
-            field, 2, 1.0, k2=False, map_walls=False,
+            None,
+            grid.poloidal if hasattr(grid, "poloidal") else grid.planes[0],
+            field,
+            2,
+            1.0,
+            k2=False,
+            map_walls=False,
         )
     assert rec[0].filename == __file__
+
+
+@pytest.mark.parametrize("order", [0, -1])
+def test_lsq_weights_order_below_one_refused(order):
+    # There is no order-0 fit (it would give all-zero weights)
+    pol = periodic_slab()
+    with pytest.raises(ValueError, match="order must be at least 1"):
+        pol.lsq_weights(np.array([[0.31, 0.47]]), order=order)
+    # ... also through the grid options that are passed to lsq_weights
+    grid = us.UnstructuredGrid(pol, np.array([0.0, 0.5]), 1.0, dirichlet_walls=False)
+    field = zbfield.Slab(Bz=0.05, Bzprime=0.0)
+    for option in ("map_order", "dagp_order", "value_order"):
+        with pytest.raises(ValueError, match="order must be at least 1"):
+            us.build_grid_data(grid, field, k2=False, **{option: order})
+
+
+def test_lsq_weights_order_one_still_works():
+    # The lowest allowed order: exact for linear functions
+    pol = periodic_slab()
+    target = np.array([[0.31, 0.47]])
+    fit = pol.lsq_weights(target, order=1)
+    inds, w = fit.inds, fit.value
+    offsets = pol.minimum_image(pol.dof[inds[0]] - target[0])
+    assert np.isclose(w.sum(), 1.0)
+    assert np.allclose(w[0] @ offsets, 0.0, atol=1e-13)
+
+
+def test_moved_names_are_not_reexported():
+    # The operator code lives in unstructured_parallel and unstructured_perp.
+    # Of the names defined there, zoidberg.unstructured has only the public
+    # ones (the same objects), so that a test that patches a private name on
+    # zoidberg.unstructured fails instead of patching a binding that the
+    # operator code never reads
+    import ast
+
+    from . import unstructured_common as us_common
+
+    def defined(mod):
+        names = set()
+        for node in ast.parse(inspect.getsource(mod)).body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                # Also annotated assignments and tuple or list targets
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                names |= {
+                    n.id
+                    for t in targets
+                    for n in ast.walk(t)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                }
+        return names
+
+    for mod in (us_par, us_perp):
+        names = defined(mod)
+        assert names
+        public = names & set(us.__all__)
+        assert public
+        for name in public:
+            assert getattr(us, name) is getattr(mod, name)
+        assert sorted(n for n in names - public if hasattr(us, n)) == []
+    # The shared helpers are bound in every module that imports them, so a
+    # patch of one binding reaches only the callers in that module (see
+    # unstructured_common). These are the ones bound in zoidberg.unstructured
+    shared = {
+        n for n in defined(us_common) if getattr(us, n, None) is getattr(us_common, n)
+    }
+    assert shared == {
+        "StencilFallbackWarning",
+        "_drop_trees",
+        "_pinv_from_svd",
+        "is_cylindrical",
+        "num_coefs",
+    }
