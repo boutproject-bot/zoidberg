@@ -2179,7 +2179,7 @@ def test_wall_layout_contract(placement):
     pol = g1.plane(0)
     n_in, n_out = len(pol.walls[0]), len(pol.walls[1])
     assert n_in == n_out == 8
-    assert g1.wall_layout == 1 and g1.MXG == d1["MXG"] == 1
+    assert g1.MXG == d1["MXG"] == 1
     assert g1.nx == pol.n_nodes + 2 and g1.n_interior == pol.n_nodes - 16
     assert d1["wall_layout"] == 1
     assert any(k.startswith("k2_") for k in d1)
@@ -2236,32 +2236,33 @@ def test_wall_layout_node_count_hints():
     assert "multiple_of=7" in msg
 
 
-def test_unknown_wall_layout_refused():
-    with pytest.raises(ValueError, match="Unknown wall_layout"):
-        _layout_grid(wall_layout=2)
-
-
-def test_wall_layout_0_removed():
-    # Layout 0 (walls in the x guard cells) was removed: every entry point
-    # that takes wall_layout refuses 0 with a clear message
-    match = "wall_layout = 0 .* was removed"
-    for walls in (True, False):
-        with pytest.raises(ValueError, match=match):
-            _layout_grid(wall_layout=0, dirichlet_walls=walls)
+def test_removed_keywords_refused():
+    # wall_layout is not an argument (there is one layout): passing it is an
+    # error at every entry point
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
+    with pytest.raises(TypeError, match="wall_layout"):
+        us.UnstructuredGrid(pol, np.array([0.0]), 1.0, wall_layout=1)
+    with pytest.raises(TypeError, match="wall_layout"):
+        us.make_unstructured_grid(None, pol, field, 2, 2.0, wall_layout=1)
+    with pytest.raises(TypeError, match="wall_layout"):
+        us.gmsh_planes([None], mesh_size=0.1, wall_layout=1)  # before meshing
+    match = "Unknown test-grid family parameters"
     with pytest.raises(ValueError, match=match):
-        us.make_unstructured_grid(None, pol, field, 2, 2.0, wall_layout=0)
+        us.make_test_grid("bout_mms_cyl", 8, wall_layout=1, k2=False)
     with pytest.raises(ValueError, match=match):
-        us.make_test_grid("bout_mms_cyl", 8, wall_layout=0, k2=False)
-    with pytest.raises(ValueError, match=match):
-        us.family_grid("bout_mms_cyl", 8, wall_layout=0)
-    with pytest.raises(ValueError, match=match):
-        us.gmsh_planes([None], mesh_size=0.1, wall_layout=0)  # before meshing
-    for f in (us.make_unstructured_grid, us.gmsh_planes, us.family_grid):
-        assert inspect.signature(f).parameters["wall_layout"].default == 1
-    fields = {f.name: f for f in dataclasses.fields(us.UnstructuredGrid)}
-    assert fields["wall_layout"].default == 1
+        us.family_grid("bout_mms_cyl", 8, wall_layout=1)
+    for f in (
+        us.UnstructuredGrid,
+        us.make_unstructured_grid,
+        us.build_grid_data,
+        us.gmsh_planes,
+        us.make_test_grid,
+        us.family_grid,
+    ):
+        assert "wall_layout" not in inspect.signature(f).parameters
+    fields = [f.name for f in dataclasses.fields(us.UnstructuredGrid)]
+    assert "wall_layout" not in fields
 
 
 @pytest.mark.parametrize("dirichlet_walls", [True, False])
@@ -2313,28 +2314,20 @@ def test_gmsh_planes_node_count_wall_layout():
 
 
 def test_test_grid_families_wall_layout():
-    # make_test_grid and family_grid build layout 1 (by default and with
-    # wall_layout=1); unknown family parameters are refused instead of
-    # being ignored
-    grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, wall_layout=1, k2=False)
-    assert grid.wall_layout == 1 and data["wall_layout"] == 1 and data["MXG"] == 1
-    grid0, data0, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
-    assert grid0.wall_layout == 1 and data0["wall_layout"] == 1
-    assert data0["MXG"] == 1
-    assert np.array_equal(data["cell_number"], data0["cell_number"])
+    # make_test_grid and family_grid build layout 1; unknown family
+    # parameters are refused instead of being ignored
+    grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
+    assert data["wall_layout"] == 1 and data["MXG"] == 1 and grid.MXG == 1
     grid, _ = us.family_grid("bout_mms_cyl", 8)
-    assert grid.wall_layout == 1 and grid.MXG == 1
+    assert grid.MXG == 1
     with pytest.raises(ValueError, match="Unknown test-grid family parameters"):
         us.make_test_grid("bout_mms", 8, wall_layuot=1, k2=False)
 
 
 def test_wall_layout_needs_mxg_1():
     pol = strip(nR=8, nZ=8)
-    for kw in ({}, {"wall_layout": 1}):
-        with pytest.raises(ValueError, match="MXG = 1"):
-            us.UnstructuredGrid(
-                pol, np.array([0.0]), 1.0, MXG=2, dirichlet_walls=False, **kw
-            )
+    with pytest.raises(ValueError, match="MXG = 1"):
+        us.UnstructuredGrid(pol, np.array([0.0]), 1.0, MXG=2, dirichlet_walls=False)
 
 
 def test_add_k2_to_file_wall_layout(tmp_path):

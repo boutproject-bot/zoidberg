@@ -1499,18 +1499,6 @@ class UnstructuredPoloidalGrid:
         return (l0 >= -eps) & (l1 >= -eps) & (l2 >= -eps)
 
 
-def _check_wall_layout(wall_layout):
-    """Only ``wall_layout = 1`` (all nodes inside the x range) is supported."""
-    if wall_layout == 0:
-        raise ValueError(
-            "wall_layout = 0 (Dirichlet wall nodes in the x guard cells) was "
-            "removed: grids always use wall_layout = 1 (wall nodes inside the "
-            "x range, MXG = 1); omit wall_layout or pass 1"
-        )
-    if wall_layout != 1:
-        raise ValueError(f"Unknown wall_layout {wall_layout} (only 1 is supported)")
-
-
 # Values of the grid integer ``wall_placement`` (absent in the file: 0) for
 # the option ``wall_placement`` of UnstructuredGrid: Dirichlet wall nodes at
 # the two x ends, or spread evenly between the evolving nodes along x
@@ -1566,8 +1554,6 @@ class UnstructuredGrid:
         divide the number of nodes)
     dirichlet_walls : bool
         The wall nodes of the planes are Dirichlet nodes (not evolved)
-    wall_layout : int
-        Must be 1, the only layout
     wall_placement : str
         ``"spread"`` (default) spreads the Dirichlet wall nodes evenly over
         the x range (see :meth:`_layout`), so that every x-processor gets
@@ -1601,15 +1587,13 @@ class UnstructuredGrid:
     MYG: int = 1
     multiple_of: int = 4
     dirichlet_walls: bool = True
-    wall_layout: int = 1
     wall_placement: str = "spread"
     _planes: list = dc_field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self):
-        _check_wall_layout(self.wall_layout)
         _check_wall_placement(self.wall_placement)
         if self.MXG != 1:
-            raise ValueError("Unstructured grids need MXG = 1 (wall_layout = 1)")
+            raise ValueError("Unstructured grids need MXG = 1")
         self.ycoords = np.asarray(self.ycoords, dtype=float)
         ny = len(self.ycoords)
         if ny > 1:
@@ -4606,7 +4590,6 @@ def make_unstructured_grid(
     multiple_of=4,
     dirichlet_walls=True,
     domain_tol=1e-9,
-    wall_layout=1,
     wall_placement="spread",
     **grid_options,
 ):
@@ -4624,8 +4607,8 @@ def make_unstructured_grid(
         Number of planes, uniformly spaced in y from 0
     Ly : float
         Length of the domain in y
-    yperiodic, walls_y, multiple_of, dirichlet_walls, wall_layout, wall_placement
-        See :class:`UnstructuredGrid` (``wall_layout`` must be 1)
+    yperiodic, walls_y, multiple_of, dirichlet_walls, wall_placement
+        See :class:`UnstructuredGrid`
     map_order, dagp_order, strict, domain_tol
         See :func:`build_grid_data`
     **grid_options
@@ -4651,7 +4634,6 @@ def make_unstructured_grid(
         walls_y=walls_y,
         multiple_of=multiple_of,
         dirichlet_walls=dirichlet_walls,
-        wall_layout=wall_layout,
         wall_placement=wall_placement,
     )
     data, stats = build_grid_data(
@@ -4680,7 +4662,6 @@ def gmsh_planes(
     wall_size=None,
     wall_distance=None,
     polygon=False,
-    wall_layout=1,
 ):
     """Mesh every poloidal cross-section independently with gmsh.
 
@@ -4710,8 +4691,6 @@ def gmsh_planes(
         or the reverse)
     relax, centroid_dofs, wall_size, wall_distance, polygon
         See :meth:`UnstructuredPoloidalGrid.from_gmsh`
-    wall_layout : int
-        Must be 1
 
     Returns
     -------
@@ -4719,7 +4698,6 @@ def gmsh_planes(
         One plane per curve, all with the same number of nodes and of wall
         nodes
     """
-    _check_wall_layout(wall_layout)
     ny = len(outers)
     if inners is None:
         inners = [None] * ny

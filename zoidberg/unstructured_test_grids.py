@@ -227,11 +227,10 @@ def make_test_grid(family, n, filename=None, **kwargs):
         Grid file to write (``None``: no file)
     **kwargs
         Options of :func:`zoidberg.unstructured.build_grid_data` (e.g.
-        ``k2=False``, ``processes``) are passed to it, ``wall_layout``
-        (must be 1) and ``wall_placement`` to the grid (see
-        :class:`zoidberg.unstructured.UnstructuredGrid`); the others
-        override the family parameters (``seed``, ``jitter``, ...; unknown
-        ones are refused)
+        ``k2=False``, ``processes``) are passed to it, ``wall_placement``
+        to the grid (see :class:`zoidberg.unstructured.UnstructuredGrid`);
+        the others override the family parameters (``seed``, ``jitter``,
+        ...; unknown ones are refused)
 
     Returns
     -------
@@ -246,7 +245,6 @@ def make_test_grid(family, n, filename=None, **kwargs):
         "field",
     }
     build = {k: kwargs.pop(k) for k in list(kwargs) if k in build_keys}
-    wall_layout = kwargs.pop("wall_layout", 1)
     wall_placement = kwargs.pop("wall_placement", "spread")
     pol, field, layout = family_spec(family, n, **kwargs)
     return us.make_unstructured_grid(
@@ -254,13 +252,12 @@ def make_test_grid(family, n, filename=None, **kwargs):
         pol,
         field,
         **layout,
-        wall_layout=wall_layout,
         wall_placement=wall_placement,
         **build,
     )
 
 
-def family_grid(family, n, wall_layout=1, wall_placement="spread", **kwargs):
+def family_grid(family, n, wall_placement="spread", **kwargs):
     """The grid and field of a test-grid family, without computing the grid
     data (e.g. for :func:`zoidberg.unstructured.add_k2_to_file`).
 
@@ -268,7 +265,7 @@ def family_grid(family, n, wall_layout=1, wall_placement="spread", **kwargs):
     ----------
     family, n, **kwargs
         As for :func:`family_spec`
-    wall_layout, wall_placement
+    wall_placement
         See :class:`zoidberg.unstructured.UnstructuredGrid`
 
     Returns
@@ -284,7 +281,6 @@ def family_grid(family, n, wall_layout=1, wall_placement="spread", **kwargs):
         layout["Ly"],
         yperiodic=layout["yperiodic"],
         dirichlet_walls=layout["dirichlet_walls"],
-        wall_layout=wall_layout,
         wall_placement=wall_placement,
     )
     return grid, field
