@@ -987,7 +987,7 @@ def test_gmsh_planes_node_count_wall_layout():
         )
 
 
-def test_test_grid_families_wall_layout():
+def test_test_grid_families_layout_1_and_unknown_parameters():
     # make_test_grid and family_grid build layout 1; unknown family
     # parameters are refused instead of being ignored
     grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)

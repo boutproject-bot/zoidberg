@@ -1520,12 +1520,12 @@ class UnstructuredGrid:
     walls_y : bool
         All field lines from the last plane (forward) and from the first
         (backward) hit the outer wall
-    multiple_of : int
+    multiple_of : int, keyword-only
         Warn if the number of nodes is not a multiple of this (``NXPE`` must
         divide the number of nodes)
-    dirichlet_walls : bool
+    dirichlet_walls : bool, keyword-only
         The wall nodes of the planes are Dirichlet nodes (not evolved)
-    wall_placement : str
+    wall_placement : str, keyword-only
         ``"spread"`` (default) spreads the Dirichlet wall nodes evenly over
         the x range (see :meth:`_layout`), so that every x-processor gets
         the same share of them; ``"ends"`` puts the inner-wall nodes at the
