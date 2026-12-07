@@ -23,7 +23,9 @@ marked as walls for the classification of the field lines. A field line is
 a wall hit only where it leaves the mesh (``near_wall_hits=False``), so the
 field lines crossing the divertor target are hits, while the flux-surface
 parts of the lines (core and outer flux surface) get no artificial hits
-from the first layer of cells. Hits on the inner line (``xt_prime = -1``,
+from the first layer of cells. They are not free of hits: boundary nodes
+whose start point lies on a line can still hit that line (a few % of the
+boundary nodes; their share of the volume falls with the mesh size). Hits on the inner line (``xt_prime = -1``,
 core side) are in Hermes-3's ``YBoundary`` only with ``mesh:inner_x =
 true``, hits on the outer line (``xt_prime = nx``) with ``mesh:outer_x =
 true`` (the default).
@@ -35,8 +37,9 @@ true`` (the default).
 The physical parameters default to those of ``HaGrids.py`` and can be
 changed with the options below. ``HaGrids.py`` is loaded from ``--hagrids``
 (default: next to this file); it must have its script part under
-``if __name__ == "__main__":`` (not yet in PR #100: apply the guard patch
-``HaGrids_main_guard.patch`` first). ``flag_type_A_fun = 1`` in the script
+``if __name__ == "__main__":``: everything from the ``#%% Poincare plot``
+parameter block on, indented under that line (PR #100 will contain this
+guard). ``flag_type_A_fun = 1`` in the script
 part of ``HaGrids.py`` is not passed to ``Markarov_grid`` there, so the
 field uses 0; this example does the same and has no option for it.
 Requires zoidberg with
@@ -104,8 +107,9 @@ def load_hagrids(path):
     if not has_main_guard(path.read_text()):
         raise RuntimeError(
             f"{path} has no 'if __name__ == \"__main__\":' guard, so loading it "
-            "would run its whole script. Apply the guard patch for zoidberg "
-            "PR #100 (HaGrids_main_guard.patch) first"
+            "would run its whole script. Put its script part (everything from "
+            "the '#%% Poincare plot' parameter block on) inside "
+            "'if __name__ == \"__main__\":', as PR #100 will"
         )
     spec = importlib.util.spec_from_file_location("HaGrids", path)
     module = importlib.util.module_from_spec(spec)
