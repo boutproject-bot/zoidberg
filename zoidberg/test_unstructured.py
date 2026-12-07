@@ -2237,12 +2237,17 @@ def test_wall_layout_node_count_hints():
 
 
 def test_removed_keywords_refused():
-    # wall_layout is not an argument (there is one layout): passing it is an
-    # error at every entry point
+    # wall_layout, MXG and MYG are not arguments (there is one layout, with
+    # one guard cell): passing them is an error at every entry point
     pol = strip(nR=8, nZ=8)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
-    with pytest.raises(TypeError, match="wall_layout"):
-        us.UnstructuredGrid(pol, np.array([0.0]), 1.0, wall_layout=1)
+    for name in ("wall_layout", "MXG", "MYG"):
+        with pytest.raises(TypeError, match=name):
+            us.UnstructuredGrid(pol, np.array([0.0]), 1.0, **{name: 1})
+    # The options after walls_y are keyword-only: the former positions of
+    # MXG and MYG are not taken as multiple_of and dirichlet_walls
+    with pytest.raises(TypeError, match="positional"):
+        us.UnstructuredGrid(pol, np.array([0.0]), 1.0, True, False, 1, 1)
     with pytest.raises(TypeError, match="wall_layout"):
         us.make_unstructured_grid(None, pol, field, 2, 2.0, wall_layout=1)
     with pytest.raises(TypeError, match="wall_layout"):
@@ -2260,15 +2265,16 @@ def test_removed_keywords_refused():
         us.make_test_grid,
         us.family_grid,
     ):
-        assert "wall_layout" not in inspect.signature(f).parameters
-    fields = [f.name for f in dataclasses.fields(us.UnstructuredGrid)]
-    assert "wall_layout" not in fields
+        assert not {"wall_layout", "MXG", "MYG"} & set(inspect.signature(f).parameters)
+    fields = {f.name for f in dataclasses.fields(us.UnstructuredGrid)}
+    assert not {"wall_layout", "MXG", "MYG"} & fields
+    assert us.UnstructuredGrid.MXG == us.UnstructuredGrid.MYG == 1
 
 
 @pytest.mark.parametrize("dirichlet_walls", [True, False])
 def test_wall_layout_written_to_file(tmp_path, dirichlet_walls):
-    # Every grid, also one without walls, gets wall_layout = 1, MXG = 1 and
-    # wall_node (all 0 in the x range without walls)
+    # Every grid, also one without walls, gets wall_layout = 1, MXG = 1,
+    # MYG = 1 and wall_node (all 0 in the x range without walls)
     from boututils.datafile import DataFile
 
     field = _TiltedSlab()
@@ -2277,7 +2283,7 @@ def test_wall_layout_written_to_file(tmp_path, dirichlet_walls):
     us.write_unstructured(str(tmp_path / "g.nc"), grid, data)
     with DataFile(str(tmp_path / "g.nc")) as f:
         assert int(f["wall_layout"]) == 1
-        assert int(f["MXG"]) == 1
+        assert int(f["MXG"]) == 1 and int(f["MYG"]) == 1
         assert int(f["nx"]) == grid.n_nodes + 2
         wn = np.asarray(f["wall_node"])
         assert np.array_equal(wn, data["wall_node"])
@@ -2322,12 +2328,6 @@ def test_test_grid_families_wall_layout():
     assert grid.MXG == 1
     with pytest.raises(ValueError, match="Unknown test-grid family parameters"):
         us.make_test_grid("bout_mms", 8, wall_layuot=1, k2=False)
-
-
-def test_wall_layout_needs_mxg_1():
-    pol = strip(nR=8, nZ=8)
-    with pytest.raises(ValueError, match="MXG = 1"):
-        us.UnstructuredGrid(pol, np.array([0.0]), 1.0, MXG=2, dirichlet_walls=False)
 
 
 def test_add_k2_to_file_wall_layout(tmp_path):

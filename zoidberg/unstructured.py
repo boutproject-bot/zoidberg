@@ -242,10 +242,10 @@ import itertools
 import time
 import warnings
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from dataclasses import field as dc_field
 from dataclasses import replace as dc_replace
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import numpy as np
 from scipy.spatial import KDTree
@@ -1547,8 +1547,6 @@ class UnstructuredGrid:
     walls_y : bool
         All field lines from the last plane (forward) and from the first
         (backward) hit the outer wall
-    MXG, MYG : int
-        Guard cells in x and y; must be 1
     multiple_of : int
         Warn if the number of nodes is not a multiple of this (``NXPE`` must
         divide the number of nodes)
@@ -1565,6 +1563,8 @@ class UnstructuredGrid:
 
     Attributes
     ----------
+    MXG, MYG : int
+        Guard cells in x and y, always 1; written to the file
     n_nodes : int
         Nodes per plane
     node_x : ndarray of int, shape (n_nodes,)
@@ -1583,17 +1583,16 @@ class UnstructuredGrid:
     Ly: float
     yperiodic: bool = True
     walls_y: bool = False
-    MXG: int = 1
-    MYG: int = 1
+    _: KW_ONLY
     multiple_of: int = 4
     dirichlet_walls: bool = True
     wall_placement: str = "spread"
     _planes: list = dc_field(default_factory=list, init=False, repr=False)
+    MXG: ClassVar[int] = 1
+    MYG: ClassVar[int] = 1
 
     def __post_init__(self):
         _check_wall_placement(self.wall_placement)
-        if self.MXG != 1:
-            raise ValueError("Unstructured grids need MXG = 1")
         self.ycoords = np.asarray(self.ycoords, dtype=float)
         ny = len(self.ycoords)
         if ny > 1:
@@ -1643,8 +1642,6 @@ class UnstructuredGrid:
                 f"gmsh_planes(..., multiple_of={self.multiple_of})",
                 stacklevel=2,
             )
-        if self.MYG != 1:
-            raise ValueError("Only MYG = 1 is supported for unstructured grids")
 
     @property
     def ny(self):
