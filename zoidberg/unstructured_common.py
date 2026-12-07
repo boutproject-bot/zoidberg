@@ -8,6 +8,8 @@ For example, ``_fork_pool``, ``_csr`` and ``_csr_vars`` are bound in both
 :mod:`zoidberg.unstructured_parallel` and :mod:`zoidberg.unstructured_perp`.
 """
 
+import functools
+
 import numpy as np
 
 try:
@@ -32,13 +34,21 @@ class _NoBar:
         self.close()
 
 
+@functools.cache
+def _without_monitor(base):
+    """``base`` (tqdm) without its monitor thread: a running thread when the
+    worker processes are forked gives "multi-threaded fork" warnings (and
+    deadlock risk)."""
+    return type("_Bar", (base,), {"monitor_interval": 0})
+
+
 def _progress(total, desc, enabled=True):
     """A progress bar of ``total`` steps with a short description on stderr
     (``tqdm``, if installed, ``enabled`` and ``total > 0``), else an object
     with the same ``update``/``close`` that does nothing. Use as a context
     manager. It never changes results."""
     if enabled and tqdm is not None and total > 0:
-        return tqdm(total=total, desc=desc, leave=False)
+        return _without_monitor(tqdm)(total=total, desc=desc, leave=False)
     return _NoBar()
 
 

@@ -105,3 +105,21 @@ def test_gmsh_planes_progress(monkeypatch):
     for p, q in zip(on, off):
         np.testing.assert_array_equal(p.R, q.R)
         np.testing.assert_array_equal(p.triangles, q.triangles)
+
+
+def test_suite_has_no_bars_by_default():
+    # conftest.py: tqdm is replaced by None, also if it is installed
+    assert isinstance(us_common._progress(3, "x"), us_common._NoBar)
+
+
+def test_real_tqdm_no_monitor_thread_no_fork_warning(monkeypatch):
+    import threading
+    import warnings
+
+    tqdm = pytest.importorskip("tqdm.auto").tqdm
+    monkeypatch.setattr(us_common, "tqdm", tqdm)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)  # multi-threaded fork
+        on = _build(progress=True, processes=2)
+    assert not any(t.name == "TqdmMonitor" for t in threading.enumerate())
+    _assert_same(on, _build(progress=False))

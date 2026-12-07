@@ -1130,30 +1130,29 @@ def _k2_pull_back(
             traced = [
                 end for (end,) in _trace_in_pool(tasks, spans, trace, processes, bar)
             ]
-    bar = _progress(0 if pooled else len(pairs), "K2 tracing", progress)
-    for it, p in enumerate(pairs):
-        dst = grid.plane(p.jd)
-        td, od, verts, inv = _k2_dest_triangles(dst, levels, cache)
-        end = traced[it]
-        traced[it] = None  # (not needed again: not kept for the pair stage)
-        if end is None and pullback is not None:
-            end = np.column_stack(pullback(verts[:, 0], verts[:, 1], p.j, p.sign))
-        elif end is None:
-            y0 = grid.ycoords[p.j] + p.sign * dy[p.j]
-            (end,) = _trace_task(verts, [y0, grid.ycoords[p.j]], trace)
-        disp = end - verts
-        tdp = td + disp[inv].reshape(td.shape)
-        if refine == "auto":
-            # Affine test: traced midpoints of the first refinement against
-            # the midpoints of the traced vertices
-            a, b, c = np.moveaxis(_parent_triangles(tdp), 1, 0)
-            mid = tdp[3 * (len(td) // 4) :]
-            lin = np.stack([0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)], 1)
-            dev = np.max(np.abs(mid - lin) / dst.h)
-            max_dev = max(max_dev, float(dev))
-        pulled.append((tdp, od))
-        bar.update()
-    bar.close()
+    with _progress(0 if pooled else len(pairs), "K2 tracing", progress) as bar:
+        for it, p in enumerate(pairs):
+            dst = grid.plane(p.jd)
+            td, od, verts, inv = _k2_dest_triangles(dst, levels, cache)
+            end = traced[it]
+            traced[it] = None  # (not needed again: not kept for the pair stage)
+            if end is None and pullback is not None:
+                end = np.column_stack(pullback(verts[:, 0], verts[:, 1], p.j, p.sign))
+            elif end is None:
+                y0 = grid.ycoords[p.j] + p.sign * dy[p.j]
+                (end,) = _trace_task(verts, [y0, grid.ycoords[p.j]], trace)
+            disp = end - verts
+            tdp = td + disp[inv].reshape(td.shape)
+            if refine == "auto":
+                # Affine test: traced midpoints of the first refinement against
+                # the midpoints of the traced vertices
+                a, b, c = np.moveaxis(_parent_triangles(tdp), 1, 0)
+                mid = tdp[3 * (len(td) // 4) :]
+                lin = np.stack([0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)], 1)
+                dev = np.max(np.abs(mid - lin) / dst.h)
+                max_dev = max(max_dev, float(dev))
+            pulled.append((tdp, od))
+            bar.update()
     if refine == "auto":
         levels = 0 if max_dev < refine_tol else 1
         if levels == 0:
