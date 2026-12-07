@@ -354,6 +354,7 @@ def _gmsh_mesh(
     wall_size=None,
     wall_distance=None,
     polygon=False,
+    algorithm=5,
 ):
     """Triangulate the region bounded by closed curves with gmsh.
 
@@ -417,7 +418,9 @@ def _gmsh_mesh(
             big = 10.0 * max(np.ptp(np.vstack(loops), axis=0))
             gmsh.option.setNumber("Mesh.MeshSizeMin", big)
             gmsh.option.setNumber("Mesh.MeshSizeMax", big)
-        gmsh.option.setNumber("Mesh.Algorithm", 5)  # Delaunay
+        # 5: Delaunay; 3: initial mesh only (boundary and embedded nodes, no
+        # refinement)
+        gmsh.option.setNumber("Mesh.Algorithm", algorithm)
         gmsh.model.mesh.generate(2)
         _, conn = gmsh.model.mesh.getElementsByType(2, surface)
         tags, coords, _ = gmsh.model.mesh.getNodes()
@@ -646,6 +649,19 @@ class UnstructuredPoloidalGrid:
             pts, tri, wall_nodes = _gmsh_mesh(
                 loops, counts, mesh_size, embed=embed, polygon=polygon
             )
+            if len(pts) != n_nodes:
+                # The Delaunay algorithm still refines triangles with three
+                # wall nodes (narrow parts of the domain), so it can insert
+                # nodes. The initial mesh (boundary recovery and embedded
+                # nodes only) has exactly the given nodes.
+                pts, tri, wall_nodes = _gmsh_mesh(
+                    loops,
+                    counts,
+                    mesh_size,
+                    embed=embed,
+                    polygon=polygon,
+                    algorithm=3,
+                )
             if len(pts) != n_nodes:
                 raise RuntimeError(
                     f"gmsh re-triangulation gave {len(pts)} nodes, expected {n_nodes}"
