@@ -156,3 +156,53 @@ def test_double_null_refused(tmp_path):
     write_single_null(tmp_path / "structured.nc", jyseps2_1=5, jyseps1_2=6)
     with pytest.raises(NotImplementedError, match="single null"):
         shiftedmap.recast(tmp_path / "structured.nc", tmp_path / "recast.nc")
+
+
+def test_two_guard_cells(tmp_path):
+    """myg = 2: the same cells in two rows, with the metric two steps along"""
+    variables = write_single_null(tmp_path / "structured.nc")
+    grids = {}
+    for myg in (1, 2):
+        xs, ys = shiftedmap.recast(
+            tmp_path / "structured.nc",
+            tmp_path / f"rows{myg}.nc",
+            mxg=MXG,
+            seed=4,
+            myg=myg,
+        )
+        with Dataset(tmp_path / f"rows{myg}.nc") as d:
+            grids[myg] = {
+                name: np.asarray(var[...]) for name, var in d.variables.items()
+            }
+    one, two = grids[1], grids[2]
+    ncells = len(xs)
+    assert two["nx"] == ncells // 2 and two["ny"] == 2
+    flat = {
+        name: v.reshape((ncells, 1) + v.shape[2:])
+        for name, v in two.items()
+        if v.ndim >= 2
+    }
+    for name in ("forward", "backward"):
+        # The neighbour's number in the list, from its place in the two rows
+        target = flat[f"pmap_{name}_x"][:, 0] == ncells // 2
+        number = 2 * flat[f"pmap_{name}_x"][:, 0] + flat[f"pmap_{name}_y"][:, 0]
+        assert np.array_equal(target, one[f"pmap_{name}_x"][:, 0] == ncells)
+        assert np.array_equal(number[~target], one[f"pmap_{name}_x"][:, 0][~target])
+        # The metric two steps along: at the neighbour's neighbour, or at the
+        # last cell before a target
+        nxt = np.where(target, np.arange(ncells), number).astype(int)
+        ends = target[nxt]
+        second = np.where(ends, nxt, number[nxt]).astype(int)
+        for component in ("dy", "g_22", "g22", "Bxy"):
+            there = variables[component][xs[second], ys[second]]
+            assert np.array_equal(flat[f"{name}_{component}_2"][:, 0], there), component
+            assert f"{name}_{component}_2" not in one
+    # Everything else is the same list
+    for name, value in one.items():
+        if np.ndim(value) >= 2 and not name.startswith("pmap_"):
+            assert np.array_equal(flat[name], value), name
+
+    with pytest.raises(ValueError, match="myg must be 1 or 2"):
+        shiftedmap.recast(
+            tmp_path / "structured.nc", tmp_path / "bad.nc", mxg=MXG, myg=3
+        )

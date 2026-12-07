@@ -14,7 +14,7 @@ Grid variables written, for ``<dir>`` in ``forward`` and ``backward``:
 
 ``pmap_<dir>_x``, ``pmap_<dir>_y``
     Global x index of the neighbour in the new grid (which has no x guard
-    cells: run with ``MXG = 0``) and its y index (0). At a target
+    cells: run with ``MXG = 0``) and its y index. At a target
     ``pmap_<dir>_x = nx`` (an outer boundary, which the default y boundary
     iterator visits).
 ``pmap_<dir>_dzeta``
@@ -23,7 +23,9 @@ Grid variables written, for ``<dir>`` in ``forward`` and ``backward``:
     field line crosses the core's branch cut.
 ``<dir>_<component>``
     The metric at the neighbour (the cell's own at a target), for the
-    components BOUT++ reads in the parallel slices with 3D metrics.
+    components BOUT++ reads in the parallel slices with 3D metrics. With
+    ``myg = 2`` also ``<dir>_<component>_2``, the metric two steps along
+    the field (at the last cell before a target).
 ``g_22_cell_ylow``, ``g_22_cell_yhigh``, ``By``, ``By_cell_ylow``, ``By_cell_yhigh``
     The y faces, which BOUT++ reads from the grid on FCI-like meshes: g_22
     there, and By at the cell (``By``, or ``Bxy``) and at the faces, chosen
@@ -36,6 +38,11 @@ Every other 2D (x, y) variable is written for each cell; ``d2x`` is zero
 grid has it; ``ShiftAngle`` is zero (the twist is part of the angles).
 The x guard cells of the structured grid are left out. Only single null
 (and limiter or closed) grids without y boundary cells are supported.
+
+BOUT++ needs at least as many cells in y as y guard cells. For runs with
+two y guard cells (``MYG = 2``, two parallel slices in each direction)
+``recast(..., myg=2)`` stores the cells in two rows: cell number ``u`` of the
+list is at ``(x, y) = (u // 2, u % 2)``.
 """
 
 import numpy as np
@@ -79,7 +86,7 @@ def single_null_neighbours(topology, zshift, shift_angle, step):
     return neighbour, np.where(target, 0.0, dzeta)
 
 
-def recast(source, target, mxg=2, seed=None):
+def recast(source, target, mxg=2, seed=None, myg=1):
     """Write the grid ``source`` as cells along x for shiftedmap to ``target``.
 
     Parameters
@@ -91,6 +98,10 @@ def recast(source, target, mxg=2, seed=None):
     seed : int, optional
         If given, store the cells in a random order from this seed (the
         result must not depend on the order)
+    myg : int
+        Number of y guard cells the grid will be run with (1 or 2): the
+        number of rows the cells are stored in, and of steps along the field
+        for which the metric is written
 
     Returns
     -------
@@ -145,6 +156,10 @@ def recast(source, target, mxg=2, seed=None):
         order = np.random.default_rng(seed).permutation(len(xs))
         xs, ys = xs[order], ys[order]
     ncells = len(xs)
+    if myg not in (1, 2):
+        raise ValueError(f"myg must be 1 or 2, not {myg}")
+    if ncells % myg != 0:
+        raise ValueError(f"{ncells} cells cannot be stored in {myg} rows")
     position = np.full((nx, ny), -1)
     position[xs, ys] = np.arange(ncells)
 
@@ -159,20 +174,30 @@ def recast(source, target, mxg=2, seed=None):
         by = cell_values.get("By", cell_values.get("Bxy", np.ones(g_22.shape)))
         values["By"] = by[xs, ys][:, None]
     for name, step, face in (("forward", 1, "yhigh"), ("backward", -1, "ylow")):
-        neighbour, dzeta = single_null_neighbours(topology, zshift, shift_angle, step)
-        neighbour, dzeta = neighbour[xs, ys], dzeta[xs, ys]
+        along, dzeta = single_null_neighbours(topology, zshift, shift_angle, step)
+        neighbour, dzeta = along[xs, ys], dzeta[xs, ys]
         at_target = neighbour < 0
         other = position[xs, np.maximum(neighbour, 0)]
-        values[f"pmap_{name}_x"] = np.where(at_target, ncells, other)[:, None]
-        values[f"pmap_{name}_y"] = np.zeros((ncells, 1))
+        # Cell number u of the list is stored at (u // myg, u % myg)
+        values[f"pmap_{name}_x"] = np.where(at_target, ncells // myg, other // myg)[
+            :, None
+        ]
+        values[f"pmap_{name}_y"] = np.where(at_target, 0, other % myg)[:, None]
         values[f"pmap_{name}_dzeta"] = dzeta[:, None]
         # y of the neighbour, the cell's own at a target
         there = np.where(at_target, ys, neighbour)
+        # y two steps along the field, the last cell reached before a target
+        second = along[xs, there]
+        second = np.where(at_target | (second < 0), there, second)
         for component in SLICED:
             if component in cell_values:
                 values[f"{name}_{component}"] = cell_values[component][xs, there][
                     :, None
                 ]
+                if myg == 2:
+                    values[f"{name}_{component}_2"] = cell_values[component][
+                        xs, second
+                    ][:, None]
         if faces:
             # The y faces as BOUT++ takes them on a field-aligned mesh: g_22
             # from the mean of sqrt(g_22), and the area J / sqrt(g_22) dx dz
@@ -184,20 +209,25 @@ def recast(source, target, mxg=2, seed=None):
             mean = 0.5 * (jxz[xs, ys] + jxz[xs, there])
             values[f"By_cell_{face}"] = (by[xs, ys] * jxz[xs, ys] / mean)[:, None]
 
+    rows = ncells // myg
+    values = {
+        name: np.reshape(value, (rows, myg) + np.shape(value)[2:])
+        for name, value in values.items()
+    }
     with Dataset(target, "w") as d:
-        d.createDimension("x", ncells)
-        d.createDimension("y", 1)
+        d.createDimension("x", rows)
+        d.createDimension("y", myg)
         for name, size in extra_dims.items():
             if name not in ("x", "y"):
                 d.createDimension(name, size)
         attributes["parallel_transform"] = "shiftedmap"
         for name, value in attributes.items():
             d.setncattr(name, value)
-        for name, value in (("nx", ncells), ("ny", 1)):
+        for name, value in (("nx", rows), ("ny", myg)):
             d.createVariable(name, "i4")[...] = value
         for name, value in scalars.items():
             d.createVariable(name, np.asarray(value).dtype)[...] = value
-        d.createVariable("ShiftAngle", "f8", ("x",))[...] = np.zeros(ncells)
+        d.createVariable("ShiftAngle", "f8", ("x",))[...] = np.zeros(rows)
         for name, value in values.items():
             dims = ("x", "y") + tuple(
                 dim for dim in extra_dims if dim not in ("x", "y")
