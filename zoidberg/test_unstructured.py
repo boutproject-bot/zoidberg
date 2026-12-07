@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from . import field as zbfield
+from . import fieldtracer
 from . import unstructured as us
+from . import unstructured_parallel as us_par
 from . import unstructured_perp as us_perp
 
 
@@ -1388,11 +1390,11 @@ def test_k2_overlap_partition_and_moments():
         )
 
     src, dst = plane(10, 3), plane(11, 4)
-    td, od = us._dual_triangles(dst)
+    td, od = us_par._dual_triangles(dst)
     td = td.copy()
     td[..., 1] -= 0.13 + 0.3 * td[..., 0]  # affine, area-preserving shear
-    o, k, mom, contains, pulled = us._k2_pieces(src, td, od)
-    A_src = us._k2_cell_moments(src)[:, 0]
+    o, k, mom, contains, pulled = us_par._k2_pieces(src, td, od)
+    A_src = us_par._k2_cell_moments(src)[:, 0]
     assert np.allclose(np.bincount(o, mom[:, 0]), A_src, rtol=1e-12, atol=0)
     assert np.allclose(np.bincount(k, mom[:, 0]), dst.dual_volumes(), rtol=1e-12)
     assert np.allclose(pulled, dst.dual_volumes(), rtol=1e-12)
@@ -1401,10 +1403,10 @@ def test_k2_overlap_partition_and_moments():
     # Moments against a 3-point (degree-2 exact) rule on random triangles
     rng = np.random.default_rng(0)
     T = rng.standard_normal((50, 3, 2))
-    T[us._tri_area_signed(T) < 0] = T[us._tri_area_signed(T) < 0][:, ::-1]
+    T[us_par._tri_area_signed(T) < 0] = T[us_par._tri_area_signed(T) < 0][:, ::-1]
     P = np.concatenate([T, np.repeat(T[:, :1], 6, axis=1)], axis=1)
-    m = us._poly_moments(P)
-    A = us._tri_area_signed(T)
+    m = us_par._poly_moments(P)
+    A = us_par._tri_area_signed(T)
     q = 0.5 * (T + np.roll(T, -1, axis=1))  # edge midpoints
     x, y = q[..., 0], q[..., 1]
     for col, f in enumerate((x**0, x, y, x * x, x * y, y * y)):
@@ -1418,10 +1420,10 @@ def test_k2_reconstruction_exact():
     cand = np.ones(pol.n_nodes, dtype=bool)
     cand[pol.R < pol.R.min() + 1e-9] = False
     for order in (1, 2):
-        nb, P, used = us._k2_reconstruction(pol, cand, order)
+        nb, P, used = us_par._k2_reconstruction(pol, cand, order)
         assert np.all(used[cand] == order) and np.all(used[~cand] == -1)
         assert np.all(cand[nb[cand]])
-        assert us._k2_check_reconstruction(pol, nb, P, used) < 1e-12
+        assert us_par._k2_check_reconstruction(pol, nb, P, used) < 1e-12
 
 
 def test_k2_order0_equals_support_operator():
@@ -1829,7 +1831,7 @@ def test_k2_variables_in_grid_file(tmp_path):
 
     with DataFile(str(tmp_path / "g.nc")) as f:
         assert int(f["k2_order"]) == 2
-        assert int(f["k2_version"]) == us.K2_VERSION
+        assert int(f["k2_version"]) == us_par.K2_VERSION
         nc, nl = int(f["total_cells"]), int(f["n_forward_legs"])
         for name in ("forward", "backward"):
             rows = f[f"k2_{name}_rows"]
@@ -3590,7 +3592,7 @@ class _Swirl(zbfield.MagneticField):
         return 0.2 * np.cos(2 * x - phi) + 0.1 * x
 
 
-class _SubTracer(us.fieldtracer.FieldTracer):
+class _SubTracer(fieldtracer.FieldTracer):
     pass
 
 
@@ -3599,8 +3601,8 @@ def test_trace_spans_are_the_tracer_chunks(n, monkeypatch):
     # The spans are the chunks that FieldTracer.follow_field_lines
     # integrates with one odeint call each (pinned here by recording the
     # odeint calls), and a call with the points of one span is one odeint call
-    tracer = us.fieldtracer.FieldTracer(_Swirl())
-    spans = us._trace_spans(tracer, n)
+    tracer = fieldtracer.FieldTracer(_Swirl())
+    spans = us_par._trace_spans(tracer, n)
     assert spans[0][0] == 0 and spans[-1][1] == n
     assert all(lo < hi for lo, hi in spans)
     assert [lo for lo, _ in spans[1:]] == [hi for _, hi in spans[:-1]]
@@ -3611,7 +3613,7 @@ def test_trace_spans_are_the_tracer_chunks(n, monkeypatch):
         sizes.append(len(position) // 2)
         return np.tile(position, (len(y_values), 1))
 
-    monkeypatch.setattr(us.fieldtracer, "odeint", odeint)
+    monkeypatch.setattr(fieldtracer, "odeint", odeint)
     x = np.linspace(1.0, 2.0, n)
     tracer.follow_field_lines(x, x, [0.0, 0.1])
     assert sizes == [hi - lo for lo, hi in spans]
@@ -3621,19 +3623,19 @@ def test_trace_spans_are_the_tracer_chunks(n, monkeypatch):
         assert sizes == [hi - lo]
     # Other tracers (also subclasses) are called once with all points
     for other in (_SubTracer(_Swirl()), _SpiralTracer()):
-        assert us._trace_spans(other, n) == [(0, n)]
+        assert us_par._trace_spans(other, n) == [(0, n)]
 
 
 def test_trace_spans_same_bits():
     # Traced span by span: the bits of one call with all points
-    tracer = us.fieldtracer.FieldTracer(_Swirl())
+    tracer = fieldtracer.FieldTracer(_Swirl())
     rng = np.random.default_rng(7)
     points = rng.uniform(1.0, 2.0, (2345, 2))
     ys = [0.0, 0.2, 0.4]
-    spans = us._trace_spans(tracer, len(points))
+    spans = us_par._trace_spans(tracer, len(points))
     assert len(spans) == 2
-    whole = us._trace_task(points, ys, (tracer, 1e-10))
-    parts = [us._trace_task(points[lo:hi], ys, (tracer, 1e-10)) for lo, hi in spans]
+    whole = us_par._trace_task(points, ys, (tracer, 1e-10))
+    parts = [us_par._trace_task(points[lo:hi], ys, (tracer, 1e-10)) for lo, hi in spans]
     assert np.concatenate(parts, axis=1).tobytes() == whole.tobytes()
 
 
@@ -3664,9 +3666,9 @@ def test_trace_maps_chunks_in_processes(pool_sizes, monkeypatch):
     one = us.trace_maps(grid, field)
     assert pool_sizes == []
     n_tasks = []
-    spans = us._trace_spans
+    spans = us_par._trace_spans
     monkeypatch.setattr(
-        us, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
+        us_par, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
     )
     three = us.trace_maps(grid, field, processes=3)
     assert pool_sizes == [3] and n_tasks == [2, 2]
@@ -3698,9 +3700,9 @@ def test_trace_processes(pool_sizes, monkeypatch):
     ref = _trace_processes_grid()
     assert pool_sizes == []
     n_tasks = []
-    spans = us._trace_spans
+    spans = us_par._trace_spans
     monkeypatch.setattr(
-        us, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
+        us_par, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
     )
     for kwargs, expected in (
         ({"trace_processes": 3}, [3, 3]),  # maps, K2 traces
@@ -3730,9 +3732,9 @@ def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
     _, ref, _ = us.make_test_grid("bout_mms", 8, k2=True)
     assert pool_sizes == []
     n_tasks = []
-    spans = us._trace_spans
+    spans = us_par._trace_spans
     monkeypatch.setattr(
-        us, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
+        us_par, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
     )
     _, forked, _ = _spiral_grid(field_tracer=_SpiralTracer(), trace_processes=2)
     assert pool_sizes == [2] and n_tasks == [1] * (2 * _SPIRAL_NY)
@@ -3764,9 +3766,9 @@ def test_trace_processes_many_chunks(monkeypatch):
     options = {"ny": 2, "Ly": 1.0, "k2": True, "dirichlet_walls": False}
     _, ref, _ = us.make_unstructured_grid(None, planes, field, **options)
     n_tasks = []
-    spans = us._trace_spans
+    spans = us_par._trace_spans
     monkeypatch.setattr(
-        us, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
+        us_par, "_trace_spans", lambda *a: n_tasks.append(len(spans(*a))) or spans(*a)
     )
     _, data, _ = us.make_unstructured_grid(
         None, planes, field, trace_processes=3, **options
@@ -3796,7 +3798,7 @@ def test_concatenated_results_releases_tasks():
             f.set_result(a)
             futures[-1].append(f)
     del a, f
-    out = us._concatenated_results(futures, axis=1)
+    out = us_par._concatenated_results(futures, axis=1)
     assert futures == [] and all(r() is None for r in alive)
     assert [o.shape for o in out] == [(2, 7, 2)] * 3
     for item, o in enumerate(out):
@@ -3810,14 +3812,14 @@ def test_k2_pullback_is_not_traced_in_workers(pool_sizes):
     data, _ = us.build_grid_data(grid, field, k2=False)
     maps = us.trace_maps(grid, field)
     ref, _ = us.k2_divergence(grid, field, maps, data)
-    tracer = us.fieldtracer.FieldTracer(field)
+    tracer = fieldtracer.FieldTracer(field)
     dy = grid.dy()
     calls = []
 
     def pullback(R, Z, j, sign):
         calls.append((j, sign))
         y0 = grid.ycoords[j] + sign * dy[j]
-        (end,) = us._trace_task(
+        (end,) = us_par._trace_task(
             np.column_stack([R, Z]), [y0, grid.ycoords[j]], (tracer, 1e-10)
         )
         return end[:, 0], end[:, 1]
