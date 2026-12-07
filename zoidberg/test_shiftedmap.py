@@ -275,3 +275,292 @@ def test_radial_neighbours(tmp_path):
         shiftedmap.recast(
             tmp_path / "structured.nc", tmp_path / "bad.nc", mxg=0, radial=True
         )
+
+
+# A mesh given by faces: NR flux tubes of NP cells each between two targets.
+# The field runs along p. Tube 0 is at the core boundary. Stored as a
+# flat-cell grid file: the cells, then one ghost cell per boundary face.
+NR, NP = 3, 4
+
+
+def write_faces(path, shuffle=None, extra_wall=0.0, branch=False):
+    """Returns the variables written, and the cell numbers [r, p]"""
+    rng = np.random.default_rng(7)
+    ncells = NR * NP
+    order = np.arange(ncells) if shuffle is None else shuffle
+    cells = order.reshape(NR, NP)
+    faces = []  # L, R, kind, flux, kpar, tperp, tiso
+    ghosts = []
+
+    def ghost(kind):
+        ghosts.append(kind)
+        return ncells + len(ghosts) - 1
+
+    for r in range(NR):
+        for p in range(NP):
+            c = cells[r, p]
+            flux = 0.3 + 0.1 * r  # the same along a tube
+            if p + 1 < NP:
+                # Along the field; the faces are not normal to the flux
+                # surfaces, so they also carry flow across the field
+                faces.append(
+                    (
+                        c,
+                        cells[r, p + 1],
+                        0,
+                        flux,
+                        2.0 + r + p,
+                        0.15 + 0.05 * p,
+                        0.4 + 0.1 * p,
+                    )
+                )
+            else:
+                faces.append((c, ghost(2), 2, flux, 0.0, 0.0, 0.0))
+            if p == 0:
+                # The field enters through this wall face: negative flux from L to R
+                faces.append((c, ghost(2), 2, -flux, 0.0, 0.0, 0.0))
+            if r + 1 < NR:
+                t = 1.0 + 0.2 * r + 0.3 * p
+                faces.append((cells[r + 1, p], c, 0, 0.0, 0.0, t, 1.5 * t))
+            if r == 0:
+                faces.append((c, ghost(1), 1, 0.0, 0.0, 0.7 + 0.1 * p, 0.9 + 0.1 * p))
+    if extra_wall > 0.0:
+        # Cell [1, 1] also touches the wall on the side the field leaves through
+        faces.append((cells[1, 1], ghost(2), 2, extra_wall, 0.0, 0.0, 0.0))
+    if branch:
+        # A second cell on the outer side of cell [0, 2]
+        faces.append((cells[0, 2], cells[2, 2], 0, 0.0, 0.0, 1.0, 1.0))
+    nall = ncells + len(ghosts)
+    r_of = np.zeros(nall, int)
+    r_of[cells.ravel()] = np.repeat(np.arange(NR), NP)
+    v = {
+        "us_kind": np.concatenate([np.zeros(ncells, int), ghosts]),
+        "us_vol": np.concatenate([0.5 + rng.random(ncells), np.zeros(len(ghosts))]),
+        "us_B": 1.5 + rng.random(nall),
+        "us_Bt": 1.2 + 0.2 * rng.random(nall),
+        "us_R": 0.8 + 0.3 * rng.random(nall),
+        "us_Z": rng.random(nall),
+        "us_psi": 0.1 * r_of + 0.01 * rng.random(nall),
+    }
+    names = ("L", "R", "kind", "flux", "kpar", "tperp", "tiso")
+    for k, name in enumerate(names):
+        v[f"us_face_{name}"] = np.array([f[k] for f in faces])
+    v["us_face_B"] = 1.5 + rng.random(len(faces))
+    with Dataset(path, "w") as d:
+        d.createDimension("us_cell", nall)
+        d.createDimension("us_face", len(faces))
+        for name, value in v.items():
+            dim = "us_face" if name.startswith("us_face") else "us_cell"
+            kind = "i4" if value.dtype.kind == "i" else "f8"
+            d.createVariable(name, kind, (dim,))[...] = value
+    return v, cells
+
+
+def read_faces_grid(path):
+    with Dataset(path) as d:
+        assert d.getncattr("parallel_transform") == "shiftedmap"
+        grid = {name: np.asarray(var[...]) for name, var in d.variables.items()}
+    ncolumns = int(grid["nx"])
+    assert grid["ny"] == 2
+    flat = {n: g.reshape(2 * ncolumns) for n, g in grid.items() if g.ndim == 2}
+    return flat, ncolumns
+
+
+def number(flat, name, kind="pmap"):
+    """Stored cell number of the neighbour ``name`` of each stored cell"""
+    return (2 * flat[f"{kind}_{name}_x"] + flat[f"{kind}_{name}_y"]).astype(int)
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_faces_neighbours(tmp_path, shuffled):
+    """Cells, boundary cells and padding; neighbours along and across the field"""
+    shuffle = np.random.default_rng(3).permutation(NR * NP) if shuffled else None
+    v, cells = write_faces(tmp_path / "flat.nc", shuffle)
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    flat, ncolumns = read_faces_grid(tmp_path / "list.nc")
+    source, boundary = out["cells"], out["boundary"]
+    # 12 cells and 4 boundary cells at the core: 8 columns, no padding
+    assert len(source) == NR * NP + NP == 2 * ncolumns
+    assert np.array_equal(boundary, flat["xmap_boundary"].astype(int))
+    assert out["wall_flux_left_out"] == 0.0
+    where = {int(s): u for u, s in enumerate(source) if boundary[u] == 0}
+    assert sorted(where) == list(range(NR * NP))
+    forward, backward = number(flat, "forward"), number(flat, "backward")
+    inner, outer = number(flat, "inner", "xmap"), number(flat, "outer", "xmap")
+    for r in range(NR):
+        for p in range(NP):
+            u = where[cells[r, p]]
+            for nb, there in ((forward, p + 1), (backward, p - 1)):
+                if 0 <= there < NP:
+                    assert nb[u] == where[cells[r, there]], (r, p)
+                else:  # a target
+                    assert nb[u] // 2 == ncolumns, (r, p)
+            if r + 1 < NR:
+                assert outer[u] == where[cells[r + 1, p]]
+            else:
+                assert flat["xmap_outer_x"][u] == -1
+            if r > 0:
+                assert inner[u] == where[cells[r - 1, p]]
+            else:
+                # The boundary cell is stored above the cell, and sees only it
+                assert u % 2 == 0 and inner[u] == u + 1 and boundary[u + 1] == 1
+                assert source[u + 1] == cells[r, p] and outer[u + 1] == u
+                assert flat["xmap_inner_x"][u + 1] == -1
+                assert forward[u + 1] // 2 == ncolumns == backward[u + 1] // 2
+            c = cells[r, p]
+            assert flat["J"][u] == v["us_vol"][c]
+            assert flat["core_layer"][u] == (r == 0)
+            # The binormal direction through the toroidal angle
+            bp2 = v["us_B"][c] ** 2 - v["us_Bt"][c] ** 2
+            g33 = v["us_B"][c] ** 2 / (bp2 * v["us_R"][c] ** 2)
+            assert np.isclose(flat["g33"][u], g33, rtol=1e-13)
+            assert np.isclose(flat["g_33"][u], v["us_R"][c] ** 2, rtol=1e-13)
+            if p + 1 == NP:  # at a target the slice has the cell's own metric
+                assert np.isclose(flat["forward_g33"][u], g33, rtol=1e-13)
+                assert np.isclose(flat["forward_g33_2"][u], g33, rtol=1e-13)
+
+
+def test_faces_geometry(tmp_path):
+    """Both cells at a face along the field give it the same area and the
+    same distance, which are those of the source"""
+    v, _ = write_faces(tmp_path / "flat.nc")
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    flat, _ = read_faces_grid(tmp_path / "list.nc")
+    where = {int(s): u for u, s in enumerate(out["cells"]) if out["boundary"][u] == 0}
+    area = np.abs(v["us_face_flux"]) / v["us_face_B"]
+    checked = 0
+    for f in np.where(np.abs(v["us_face_flux"]) > 0)[0]:
+        left, right = v["us_face_L"][f], v["us_face_R"][f]
+        # The field goes from L to R if the flux is positive
+        sides = [(left, "yhigh"), (right, "ylow")]
+        if v["us_face_flux"][f] < 0:
+            sides = [(left, "ylow"), (right, "yhigh")]
+        for c, side in sides:
+            if c not in where:
+                continue
+            u = where[c]
+            # BOUT++: area of a face = J * By_cell / sqrt(g_22) / By, with By = 1
+            got = flat["J"][u] / np.sqrt(flat["g_22"][u]) / flat[f"By_cell_{side}"][u]
+            assert np.isclose(got, area[f], rtol=1e-13)
+            step = np.sqrt(flat[f"g_22_cell_{side}"][u])
+            if v["us_face_kind"][f] == 0:
+                assert np.isclose(step, area[f] / v["us_face_kpar"][f], rtol=1e-13)
+            checked += 1
+    assert checked == 2 * NR * (NP - 1) + 2 * NR
+
+
+def diffusion_from_faces(v, f, coefficient):
+    """Sum over the faces of the source of coefficient * (f_R - f_L), per volume"""
+    result = np.zeros(len(v["us_kind"]))
+    for k, (left, right) in enumerate(zip(v["us_face_L"], v["us_face_R"])):
+        flow = v[coefficient][k] * (f[right] - f[left])
+        result[left] += flow
+        result[right] -= flow
+    real = v["us_kind"] == 0
+    return np.where(real, result / np.where(real, v["us_vol"], 1.0), 0.0)
+
+
+@pytest.mark.parametrize("radial_only", [False, True])
+def test_faces_diffusion(tmp_path, radial_only):
+    """The coefficients of the list give the diffusion of the source's faces,
+    with the value of a boundary cell taken on the core face"""
+    v, _ = write_faces(tmp_path / "flat.nc")
+    out = shiftedmap.recast_faces(
+        tmp_path / "flat.nc", tmp_path / "list.nc", radial_only=radial_only
+    )
+    flat, ncolumns = read_faces_grid(tmp_path / "list.nc")
+    source, boundary = out["cells"], out["boundary"]
+    rng = np.random.default_rng(11)
+    f = rng.random(len(v["us_kind"]))  # ghost cells hold the value on their face
+    expected = diffusion_from_faces(
+        v, f, "us_face_tperp" if radial_only else "us_face_tiso"
+    )
+
+    stored = f[source]
+    for u in np.where(boundary == 1)[0]:
+        # Dirichlet as BOUT++ sets it on a guard cell: the mean of the cell
+        # and its boundary cell is the value on the face
+        face = [
+            k
+            for k in range(len(v["us_face_L"]))
+            if v["us_face_kind"][k] == 1 and v["us_face_L"][k] == source[u]
+        ]
+        assert len(face) == 1
+        stored[u] = 2 * f[v["us_face_R"][face[0]]] - f[source[u]]
+    result = np.zeros(len(source))
+    for kind, name in (
+        ("xmap", "inner"),
+        ("xmap", "outer"),
+        ("pmap", "forward"),
+        ("pmap", "backward"),
+    ):
+        nb = number(flat, name, kind)
+        has = (flat[f"{kind}_{name}_x"] >= 0) & (flat[f"{kind}_{name}_x"] < ncolumns)
+        coefficient = flat[f"xmap_{name}_coef"]
+        assert np.all(coefficient[~has] == 0.0)
+        result[has] += coefficient[has] * (stored[nb[has]] - stored[has])
+    result /= flat["J"]
+    domain = boundary == 0
+    assert np.allclose(result[domain], expected[source[domain]], rtol=1e-13, atol=1e-14)
+    # Along the field, the part across the flux surfaces is kept separately
+    for name in ("forward", "backward"):
+        nb = number(flat, name)
+        has = (flat[f"pmap_{name}_x"] < ncolumns) & domain
+        radial_part = np.zeros(len(source))
+        for u in np.where(has)[0]:
+            pair = {int(source[u]), int(source[nb[u]])}
+            face = [
+                k
+                for k in range(len(v["us_face_L"]))
+                if {int(v["us_face_L"][k]), int(v["us_face_R"][k])} == pair
+            ]
+            assert len(face) == 1
+            radial_part[u] = v["us_face_tperp"][face[0]]
+        assert np.array_equal(flat[f"xmap_{name}_radial_coef"], radial_part)
+    # The two coefficients differ in this mesh, so the choice matters
+    other = diffusion_from_faces(
+        v, f, "us_face_tiso" if radial_only else "us_face_tperp"
+    )
+    assert not np.allclose(result[domain], other[source[domain]], rtol=1e-3)
+
+
+def test_faces_padding_and_grazing(tmp_path):
+    """An odd number of stored cells gets a padding cell. A cell with a wall
+    face beside a cell face keeps the cell; the wall flux left out is reported"""
+    _, cells = write_faces(tmp_path / "flat.nc", extra_wall=0.05)
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    flat, ncolumns = read_faces_grid(tmp_path / "list.nc")
+    total = 2 * sum(0.3 + 0.1 * r for r in range(NR)) + 0.05
+    assert np.isclose(out["wall_flux_left_out"], 0.05 / total, rtol=1e-13)
+    where = {int(s): u for u, s in enumerate(out["cells"]) if out["boundary"][u] == 0}
+    assert number(flat, "forward")[where[cells[1, 1]]] == where[cells[1, 2]]
+
+    # Without the core boundary: 12 cells -> 6 columns; with 3 of the 4 core
+    # faces: 15 stored cells and one padding cell
+    with Dataset(tmp_path / "flat.nc", "a") as d:
+        kind = d["us_face_kind"][...]
+        core = np.where(kind == 1)[0]
+        tiso = d["us_face_tiso"][...]
+        # Turn one core face into a face with no flow (a closed boundary)
+        kind[core[0]] = 2
+        tiso[core[0]] = 0.0
+        d["us_face_kind"][...] = kind
+        d["us_face_tiso"][...] = tiso
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list2.nc")
+    flat, ncolumns = read_faces_grid(tmp_path / "list2.nc")
+    assert ncolumns == 8 and list(out["boundary"]).count(1) == 3
+    assert out["boundary"][-1] == 4 and out["cells"][-1] == -1
+    padding = len(out["cells"]) - 1
+    for kind, name in (("xmap", "inner"), ("xmap", "outer")):
+        assert flat[f"{kind}_{name}_x"][padding] == -1
+        assert not np.any(number(flat, name, kind)[:padding] == padding)
+    assert np.isfinite(flat["J"][padding]) and flat["J"][padding] > 0
+
+
+def test_faces_refusals(tmp_path):
+    write_faces(tmp_path / "flat.nc", branch=True)
+    with pytest.raises(ValueError, match="two cells on one side across"):
+        shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    write_faces(tmp_path / "flat.nc")
+    with pytest.raises(ValueError, match="myg must be 1 or 2"):
+        shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc", myg=3)

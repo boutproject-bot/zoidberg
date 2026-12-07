@@ -303,3 +303,323 @@ def recast(source, target, mxg=2, seed=None, myg=1, radial=False):
             # BOUT++ reads grid fields as doubles (also the neighbour indices)
             d.createVariable(name, "f8", dims)[...] = value
     return xs, ys
+
+
+def recast_faces(source, target, myg=2, radial_only=False):
+    """Write a mesh of flux-tube cells given by a list of faces as cells for
+    BOUT++'s shiftedmap transform.
+
+    ``source`` is a flat-cell grid file as written for Hermes-3's flat-cell
+    operators (variables ``us_*``): cells of any shape in the poloidal plane
+    whose faces either lie on a flux surface or are crossed by the magnetic
+    field, for example the wall-conforming meshes of GOAT. Read from it:
+
+    - per cell: ``us_kind`` (0 for the cells of the domain), ``us_vol``
+      (volume per radian), ``us_B``, ``us_Bt``, ``us_R``, ``us_Z``, ``us_psi``;
+    - per face: the two cells ``us_face_L``, ``us_face_R``, ``us_face_kind``
+      (0 between cells, 1 core boundary, 2 wall), ``us_face_flux`` (poloidal
+      flux from L to R per radian, zero on a flux surface), ``us_face_B``,
+      ``us_face_kpar`` (flux-tube area over parallel distance, per radian) and
+      the transmissibility across the field, per radian: ``us_face_tiso``
+      (whole gradient perpendicular to the field, as the structured
+      operators have it) or, with ``radial_only``, ``us_face_tperp`` (only
+      the part across the flux surfaces).
+
+    Cells do not have a metric tensor, so the grid gives BOUT++ what its
+    operators take from one: with ``dx = dy = 1`` the Jacobian is the volume
+    per radian, ``g_22`` is the square of the distance along the field between
+    a cell's neighbours, ``g33 = (B / (Bp R))^2`` as on a field-aligned
+    tokamak grid (a step in toroidal angle at a fixed place on the field line
+    is a step across the field within the flux surface), and ``By_cell_ylow/yhigh`` and
+    ``g_22_cell_ylow/yhigh`` give each face along the field its flux-tube
+    area (flux / B) and the distance to the neighbour (area / kpar). Across
+    the field every face has its own coefficient:
+
+    ``xmap_inner_coef``, ``xmap_outer_coef``, ``xmap_forward_coef``, ``xmap_backward_coef``
+        Transmissibility [m, per radian] of the face towards the inner
+        and outer radial neighbour and towards the neighbours along the
+        field (whose faces are in general not normal to the flux surfaces):
+        the diffusive flow into the cell is ``D * coef * (f_neighbour - f)``.
+
+    ``xmap_forward_radial_coef``, ``xmap_backward_radial_coef``
+        The part of the two coefficients along the field that belongs to the
+        gradient across the flux surfaces (``us_face_tperp``), for fields
+        that vary in z: there the direction within the flux surface is the z
+        direction (see ``g33``).
+
+    The cells at the core boundary get a boundary cell each (``xmap_boundary``
+    = 1), stored above them, with half the coefficient of the boundary face,
+    so that a Dirichlet condition on the boundary cell puts its value on the
+    face. The cells are stored in two rows; with an odd number of cells a
+    padding cell (``xmap_boundary`` = 4) completes the last column. Wall
+    faces crossed by the field are targets.
+
+    Not yet handled: a cell with a wall face and a cell on the same side
+    along the field keeps the cell as its neighbour, and the flow through
+    that part of the wall is left out; the fraction of the wall flux this
+    leaves out is returned. Faces across the field are treated with two
+    points (no correction for skewed faces).
+
+    Returns
+    -------
+    dict with ``cells`` (the source cell number of each stored cell, -1 for
+    padding, and for a boundary cell the number of the cell it bounds),
+    ``boundary`` (xmap_boundary of each stored cell) and
+    ``wall_flux_left_out`` (fraction).
+    """
+    from netCDF4 import Dataset
+
+    if myg not in (1, 2):
+        raise ValueError(f"myg must be 1 or 2, not {myg}")
+    with Dataset(source) as d:
+        v = {
+            name: np.asarray(d[name][...])
+            for name in d.variables
+            if name.startswith("us_")
+        }
+    kind = v["us_kind"]
+    left, right = v["us_face_L"], v["us_face_R"]
+    fkind, flux = v["us_face_kind"], v["us_face_flux"]
+    area = np.abs(flux) / v["us_face_B"]  # of the flux tube, per radian
+    crossed = np.abs(flux) > 1e-9 * np.abs(flux).max()
+    psi, vol = v["us_psi"], v["us_vol"]
+    across = v["us_face_tperp" if radial_only else "us_face_tiso"]
+    ncell = len(kind)
+    real = kind == 0
+
+    # Neighbours of each cell: along the field (the face the field leaves
+    # through, and the one it enters through) and on the flux surfaces
+    forward = np.full(ncell, -1)  # face
+    backward = np.full(ncell, -1)
+    inner = np.full(ncell, -1)
+    outer = np.full(ncell, -1)
+    core_face = np.full(ncell, -1)
+    wall_total = wall_left_out = 0.0
+
+    def other(f, c):
+        return right[f] if left[f] == c else left[f]
+
+    def better(f, old):
+        """Between two faces on one side: a cell rather than the wall, then the larger flux"""
+        if old < 0:
+            return True
+        if (fkind[f] == 0) != (fkind[old] == 0):
+            return fkind[f] == 0
+        return abs(flux[f]) > abs(flux[old])
+
+    faces_of = [[] for _ in range(ncell)]
+    for f in range(len(left)):
+        for c in (left[f], right[f]):
+            if real[c]:
+                faces_of[c].append(f)
+    for c in np.where(real)[0]:
+        for f in faces_of[c]:
+            if crossed[f]:
+                out = (flux[f] > 0) == (left[f] == c)
+                side = forward if out else backward
+                if better(f, side[c]):
+                    side[c] = f
+            elif fkind[f] == 1:
+                core_face[c] = f
+            elif fkind[f] == 0:
+                side = inner if psi[other(f, c)] < psi[c] else outer
+                if side[c] >= 0:
+                    raise ValueError(
+                        f"cell {c}: two cells on one side across the flux surfaces"
+                    )
+                side[c] = f
+        for f in faces_of[c]:
+            if crossed[f] and fkind[f] == 2:
+                wall_total += abs(flux[f])
+                if f not in (forward[c], backward[c]):
+                    wall_left_out += abs(flux[f])
+        if forward[c] < 0 or backward[c] < 0:
+            raise ValueError(f"cell {c}: the field does not pass through it")
+
+    # Stored order: each cell at the core boundary followed by its boundary
+    # cell (they share a column of the two rows), then the other cells
+    at_core = np.where(real & (core_face >= 0))[0]
+    others = np.where(real & (core_face < 0))[0]
+    source_cell = np.concatenate([np.repeat(at_core, 2), others])
+    boundary = np.concatenate(
+        [np.tile([0, 1], len(at_core)), np.zeros(len(others), int)]
+    )
+    if len(source_cell) % 2:
+        source_cell = np.append(source_cell, -1)
+        boundary = np.append(boundary, 4)
+    n = len(source_cell)
+    columns = n // 2
+    domain = boundary == 0
+    position = np.full(ncell, -1)
+    position[source_cell[domain]] = np.where(domain)[0]
+    guard = np.full(ncell, -1)  # the boundary cell of each cell at the core
+    guard[source_cell[boundary == 1]] = np.where(boundary == 1)[0]
+    cell = np.where(
+        source_cell < 0, source_cell[0], source_cell
+    )  # geometry of padding: any cell
+
+    def of_face(face, quantity, default):
+        return np.where(face >= 0, quantity[np.maximum(face, 0)], default)
+
+    # Distance along the field to the neighbour through each face: to a cell
+    # area / kpar, to a target twice the distance to the wall face
+    kpar = v["us_face_kpar"]
+    step = {}
+    for name, face in (("forward", forward), ("backward", backward)):
+        to_cell = area[face] / np.where(kpar[face] > 0, kpar[face], np.nan)
+        fallback = vol / np.maximum(area[face], 1e-300)
+        step[name] = np.where(np.isfinite(to_cell), to_cell, fallback)
+        step[name] = np.where(fkind[face] == 2, 2 * step[name], step[name])
+        step[name] = np.where(real, step[name], 1.0)
+    length = 0.5 * (step["forward"] + step["backward"])
+
+    ones, zeros = np.ones((n, 1)), np.zeros((n, 1))
+    values = {"dx": ones, "dy": ones, "d2x": zeros, "d2y": zeros, "By": ones}
+    values |= {"J": vol[cell][:, None], "Bxy": v["us_B"][cell][:, None]}
+    g_22 = (length**2)[cell][:, None]
+    radius = v["us_R"][cell][:, None]
+    values |= {"g_11": ones, "g11": ones, "g_22": g_22, "g22": 1 / g_22}
+    # Across the field within a flux surface, a step in toroidal angle at a
+    # fixed place on the field line: g33 = (B / (Bp R))^2, as on a
+    # field-aligned tokamak grid
+    with np.errstate(divide="ignore", invalid="ignore"):  # ghost cells: no geometry
+        binormal = v["us_B"] ** 2 / (
+            (v["us_B"] ** 2 - v["us_Bt"] ** 2) * v["us_R"] ** 2
+        )
+        own_metric = {
+            "J": vol,
+            "Bxy": v["us_B"],
+            "g_22": length**2,
+            "g22": 1 / length**2,
+            "g_33": v["us_R"] ** 2,
+            "g33": binormal,
+        }
+    values |= {"g_33": radius**2, "g33": binormal[cell][:, None]}
+    for name in ("g_12", "g_13", "g_23", "g12", "g13", "g23", "zShift"):
+        values[name] = zeros
+    values |= {
+        "Rxy": radius,
+        "Zxy": v["us_Z"][cell][:, None],
+        "psi": psi[cell][:, None],
+    }
+    values["core_layer"] = ((core_face[cell] >= 0) & domain)[:, None].astype(float)
+    values["xmap_boundary"] = boundary[:, None].astype(float)
+    jxz = (vol / length)[cell]
+
+    def stored(neighbour):
+        """(x, y) in the two rows of the stored position of each source cell, -1 if none"""
+        return np.where(neighbour < 0, -1, neighbour // 2), np.where(
+            neighbour < 0, 0, neighbour % 2
+        )
+
+    for name, face, low in (
+        ("forward", forward, "yhigh"),
+        ("backward", backward, "ylow"),
+    ):
+        f = face[cell]
+        neighbour = np.where(
+            fkind[f] == 0, position[np.where(left[f] == cell, right[f], left[f])], -1
+        )
+        neighbour = np.where(domain, neighbour, -1)
+        # Targets are marked as the outer boundary, which BOUT++'s default y
+        # boundary iterator visits
+        x, y = stored(neighbour)
+        values[f"pmap_{name}_x"] = np.where(neighbour < 0, columns, x)[:, None]
+        values[f"pmap_{name}_y"] = y[:, None]
+        # Toroidal angle along the field line to the neighbour
+        there = np.where(neighbour >= 0, source_cell[np.maximum(neighbour, 0)], cell)
+        pitch = 0.5 * (
+            v["us_Bt"][cell] / (v["us_B"][cell] * v["us_R"][cell])
+            + v["us_Bt"][there] / (v["us_B"][there] * v["us_R"][there])
+        )
+        sign = 1.0 if name == "forward" else -1.0
+        values[f"pmap_{name}_dzeta"] = np.where(
+            neighbour >= 0, sign * step[name][cell] * pitch, 0.0
+        )[:, None]
+        values[f"By_cell_{low}"] = (jxz / area[f])[:, None]
+        values[f"g_22_cell_{low}"] = (step[name][cell] ** 2)[:, None]
+        # The metric in the parallel slices: the neighbour's, the cell's own at a target
+        second_face = face[there]
+        second = np.where(
+            fkind[second_face] == 0,
+            np.where(left[second_face] == there, right[second_face], left[second_face]),
+            there,
+        )
+        second = np.where(neighbour >= 0, second, there)
+        for component in SLICED:
+            if component in values:
+                # The cell's own value where it varies, else the stored field
+                for suffix, at in (("", there), ("_2", second)):
+                    if suffix and myg != 2:
+                        continue
+                    values[f"{name}_{component}{suffix}"] = (
+                        own_metric[component][at][:, None]
+                        if component in own_metric
+                        else values[component]
+                    )
+        values[f"xmap_{name}_coef"] = np.where(neighbour >= 0, across[f], 0.0)[:, None]
+        # Its part across the flux surfaces: what remains for a field that
+        # varies in z, where the direction within the flux surface is z
+        values[f"xmap_{name}_radial_coef"] = np.where(
+            (neighbour >= 0) & domain, v["us_face_tperp"][f], 0.0
+        )[:, None]
+
+    for name, face in (("inner", inner), ("outer", outer)):
+        f = face[cell]
+        neighbour = np.where(
+            f >= 0,
+            position[
+                np.where(
+                    left[np.maximum(f, 0)] == cell,
+                    right[np.maximum(f, 0)],
+                    left[np.maximum(f, 0)],
+                )
+            ],
+            -1,
+        )
+        coefficient = of_face(f, across, 0.0)
+        if name == "inner":
+            # The boundary cell beyond the core face: a guard cell, so half
+            # the coefficient of the face puts a Dirichlet value on the face
+            at_boundary = (core_face[cell] >= 0) & domain
+            neighbour = np.where(at_boundary, guard[cell], neighbour)
+            coefficient = np.where(
+                at_boundary, 0.5 * of_face(core_face[cell], across, 0.0), coefficient
+            )
+        else:
+            # A boundary cell sees the cell it bounds
+            is_guard = boundary == 1
+            neighbour = np.where(is_guard, position[cell], neighbour)
+            coefficient = np.where(
+                is_guard, 0.5 * of_face(core_face[cell], across, 0.0), coefficient
+            )
+        neighbour = np.where(
+            domain | ((boundary == 1) & (name == "outer")), neighbour, -1
+        )
+        x, y = stored(neighbour)
+        values[f"xmap_{name}_x"], values[f"xmap_{name}_y"] = x[:, None], y[:, None]
+        values[f"xmap_{name}_coef"] = np.where(neighbour >= 0, coefficient, 0.0)[
+            :, None
+        ]
+    for name in ("forward", "backward"):
+        values[f"xmap_{name}_coef"] = np.where(
+            domain[:, None], values[f"xmap_{name}_coef"], 0.0
+        )
+
+    with Dataset(target, "w") as d:
+        d.createDimension("x", columns)
+        d.createDimension("y", 2)
+        d.setncattr("parallel_transform", "shiftedmap")
+        for name, value in (("nx", columns), ("ny", 2)):
+            d.createVariable(name, "i4")[...] = value
+        d.createVariable("ShiftAngle", "f8", ("x",))[...] = np.zeros(columns)
+        for name, value in values.items():
+            # BOUT++ reads grid fields as doubles (also the neighbour indices)
+            d.createVariable(name, "f8", ("x", "y"))[...] = np.asarray(
+                value, float
+            ).reshape(columns, 2)
+    return {
+        "cells": np.where(source_cell < 0, -1, source_cell),
+        "boundary": boundary,
+        "wall_flux_left_out": wall_left_out / wall_total if wall_total > 0 else 0.0,
+    }
