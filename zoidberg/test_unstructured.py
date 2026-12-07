@@ -8,6 +8,7 @@ import pytest
 
 from . import field as zbfield
 from . import unstructured as us
+from . import unstructured_perp as us_perp
 
 
 def periodic_slab(n=12, jitter=0.2, seed=3):
@@ -368,7 +369,7 @@ def test_stability_check_without_converged_eigenvalues(monkeypatch):
     monkeypatch.setattr(sla, "eigs", no_convergence)
     L = scipy.sparse.identity(8, format="csr")
     with pytest.warns(UserWarning, match="not verified"):
-        assert np.isnan(us._max_real_eigenvalue(L, dense_limit=0))
+        assert np.isnan(us_perp._max_real_eigenvalue(L, dense_limit=0))
 
 
 @pytest.mark.parametrize("perp_walls", [True, False])
@@ -421,10 +422,12 @@ def test_stability_check_without_evolving_nodes():
     # A plane without evolving nodes has nothing to check: warn, keep beta,
     # and give the same gradient weights as an unchanged beta
     pol = periodic_slab(n=12)
-    ref = us._plane_dagp(pol, order=4)
+    ref = us_perp._plane_dagp(pol, order=4)
     assert ref["beta"] == 1.0
     with pytest.warns(UserWarning, match="evolving nodes; stability check skipped"):
-        b = us._plane_dagp(pol, order=4, evolving=np.zeros(pol.n_nodes, dtype=bool))
+        b = us_perp._plane_dagp(
+            pol, order=4, evolving=np.zeros(pol.n_nodes, dtype=bool)
+        )
     assert b["beta"] == 1.0 and b["max_re"] is None
     assert np.array_equal(b["w_grad"], ref["w_grad"])
 
@@ -439,8 +442,8 @@ def test_stability_check_without_kept_faces():
     evolving[0] = True
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert us._max_real_eigenvalue(csr_matrix((3, 3))) == 0.0
-        b = us._plane_dagp(pol, order=4, evolving=evolving, perp_walls=False)
+        assert us_perp._max_real_eigenvalue(csr_matrix((3, 3))) == 0.0
+        b = us_perp._plane_dagp(pol, order=4, evolving=evolving, perp_walls=False)
     assert b["beta"] == 1.0 and b["max_re"] == 0.0
 
 
@@ -840,7 +843,7 @@ def test_node_count_not_multiple_only_warns():
 def _plane_laplacian_error(pol):
     from scipy.sparse import csr_matrix
 
-    blk = us._plane_dagp(pol, order=4)
+    blk = us_perp._plane_dagp(pol, order=4)
     n, nfp = pol.n_nodes, blk["n_fp"]
     rows = np.repeat(np.arange(nfp), blk["inds"].shape[1])
     G = csr_matrix((blk["w_grad"].ravel(), (rows, blk["inds"].ravel())), shape=(nfp, n))
@@ -1173,8 +1176,8 @@ def test_dagp_row_blocks_identical(monkeypatch):
     ]
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     results = []
-    for block in (10**9, us.DAGP_ROW_BLOCK, 7, 1):
-        monkeypatch.setattr(us, "DAGP_ROW_BLOCK", block)
+    for block in (10**9, us_perp.DAGP_ROW_BLOCK, 7, 1):
+        monkeypatch.setattr(us_perp, "DAGP_ROW_BLOCK", block)
         _, data, _ = us.make_unstructured_grid(
             None, planes, field, ny=2, Ly=1.0, k2=False, dirichlet_walls=False
         )
@@ -1196,11 +1199,11 @@ def test_same_plane_only_for_identical_data():
         )
 
     a = slab()
-    assert us._same_plane(a, a)
+    assert us_perp._same_plane(a, a)
     b = copy.deepcopy(a)
     b._faces = None  # (caches do not matter)
     assert a._faces is not None
-    assert us._same_plane(a, b) and us._same_plane(b, a)
+    assert us_perp._same_plane(a, b) and us_perp._same_plane(b, a)
     # One bit in one coordinate, the sign of a zero, the order of the nodes
     # of a triangle, the scaling, the walls, the kind of unknowns, the class
     changes = {
@@ -1217,29 +1220,29 @@ def test_same_plane_only_for_identical_data():
     for name, change in changes.items():
         c = copy.deepcopy(a)
         change(c)
-        assert not us._same_plane(a, c) and not us._same_plane(c, a), name
+        assert not us_perp._same_plane(a, c) and not us_perp._same_plane(c, a), name
     assert a.origin[0] == 0.0  # (only the sign of the zero was changed)
     walls = copy.deepcopy(a)
     walls.walls = (np.array([0]), np.array([5]))
-    assert us._same_plane(walls, copy.deepcopy(walls))
+    assert us_perp._same_plane(walls, copy.deepcopy(walls))
     other = copy.deepcopy(walls)
     other.walls = (np.array([0]), np.array([6]))
-    assert not us._same_plane(walls, other)
+    assert not us_perp._same_plane(walls, other)
     other.walls = (np.array([0], dtype=np.int32), np.array([5], dtype=np.int32))
-    assert not us._same_plane(walls, other)
+    assert not us_perp._same_plane(walls, other)
 
     class Sub(us.UnstructuredPoloidalGrid):
         pass
 
     sub = copy.deepcopy(a)
     sub.__class__ = Sub
-    assert not us._same_plane(a, sub)
+    assert not us_perp._same_plane(a, sub)
     # Data of unknown kind never count as the same
-    assert us._same_data([1, (2.0, "a", None)], [1, (2.0, "a", None)])
-    assert not us._same_data(1, 1.0) and not us._same_data(True, 1)
-    assert not us._same_data({"a": 1}, {"a": 1})
+    assert us_perp._same_data([1, (2.0, "a", None)], [1, (2.0, "a", None)])
+    assert not us_perp._same_data(1, 1.0) and not us_perp._same_data(True, 1)
+    assert not us_perp._same_data({"a": 1}, {"a": 1})
     nan = np.array([np.nan, 1.0])
-    assert us._same_data(nan, nan.copy())
+    assert us_perp._same_data(nan, nan.copy())
 
 
 @pytest.mark.parametrize("processes", [1, 2])
@@ -1262,14 +1265,14 @@ def test_dagp_once_for_identical_planes(monkeypatch, processes):
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     options = {"ny": 6, "Ly": 1.0, "k2": False, "dirichlet_walls": False}
     computed = []
-    plane_dagp = us._plane_dagp
+    plane_dagp = us_perp._plane_dagp
 
     def recording(pol, **kwargs):
         computed.append(pol)
         return plane_dagp(pol, **kwargs)
 
     if processes == 1:  # (the calls of worker processes are not seen here)
-        monkeypatch.setattr(us, "_plane_dagp", recording)
+        monkeypatch.setattr(us_perp, "_plane_dagp", recording)
     _, data, stats = us.make_unstructured_grid(
         None, planes, field, processes=processes, **options
     )
@@ -1278,7 +1281,7 @@ def test_dagp_once_for_identical_planes(monkeypatch, processes):
         assert [id(p) for p in computed] == [id(a), id(c), id(d)]
     # Every object on its own (as before planes with the same data were found)
     computed.clear()
-    monkeypatch.setattr(us, "_same_plane", lambda p, q: p is q)
+    monkeypatch.setattr(us_perp, "_same_plane", lambda p, q: p is q)
     _, ref, ref_stats = us.make_unstructured_grid(
         None, planes, field, processes=processes, **options
     )
@@ -1305,7 +1308,7 @@ def test_plane_dagp_block_is_compact(value_order):
     # processes > 1): int32 stencils, and the value weights of the gradient
     # fit only without a separate value fit
     pol = us.UnstructuredPoloidalGrid.slab(8, 8, 1.0, 1.0, jitter=0.2, seed=3)
-    b = us._plane_dagp(pol, order=4, value_order=value_order)
+    b = us_perp._plane_dagp(pol, order=4, value_order=value_order)
     for key in ("inds", "left_inds", "right_inds"):
         assert b[key].dtype == np.int32, key
         assert b[key].min() >= 0 and b[key].max() < pol.n_nodes
@@ -3173,7 +3176,7 @@ def _fixed_beta(pol, beta, **options):
     beta itself); growing-mode warnings are expected"""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return us._plane_dagp(pol, stabilisation=beta, max_stabilisation=beta, **options)
+        return us_perp._plane_dagp(pol, stabilisation=beta, max_stabilisation=beta, **options)
 
 
 def test_stabilisation_beta_doubles_until_stable():
@@ -3200,7 +3203,7 @@ def test_stabilisation_beta_doubles_until_stable():
     assert np.all(max_re[:first] > 1e-3) and np.all(np.abs(max_re[first:]) < 1e-12)
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # stable in the end: no warning
-        block = us._plane_dagp(pol, stabilisation=start, **options)
+        block = us_perp._plane_dagp(pol, stabilisation=start, **options)
     assert block["beta"] == sequence[first]
     assert block["max_re"] <= tol
     assert _max_re_dense(block, n) <= tol
@@ -3212,7 +3215,7 @@ def test_stabilisation_beta_doubles_until_stable():
     # max_stabilisation, with a warning if that operator still grows
     cap = 1.5 * sequence[first - 1]  # allows first - 1, not first
     with pytest.warns(UserWarning, match="still has growing modes"):
-        capped = us._plane_dagp(
+        capped = us_perp._plane_dagp(
             pol, stabilisation=start, max_stabilisation=cap, **options
         )
     assert capped["beta"] == sequence[first - 1]
@@ -3222,7 +3225,7 @@ def test_stabilisation_beta_doubles_until_stable():
     # max_stabilisation itself)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        at_cap = us._plane_dagp(
+        at_cap = us_perp._plane_dagp(
             pol, stabilisation=start, max_stabilisation=sequence[first], **options
         )
     assert at_cap["beta"] == sequence[first]
@@ -3236,7 +3239,7 @@ def test_stabilisation_beta_doubles_until_stable():
     assert max_re[first_loose - 1] > 1.2 * loose and max_re[first_loose] < 0.5 * loose
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        tolerant = us._plane_dagp(
+        tolerant = us_perp._plane_dagp(
             pol, stabilisation=start, stability_tol=loose, **options
         )
     assert tolerant["beta"] == sequence[first_loose]
@@ -3259,7 +3262,7 @@ def test_stabilisation_two_point_weights(cylindrical, centroid_dofs):
     )
     if centroid_dofs:
         pol.use_centroid_dofs()
-    block = us._plane_dagp(pol, order=4, cylindrical=cylindrical)
+    block = us_perp._plane_dagp(pol, order=4, cylindrical=cylindrical)
     faces = pol.faces()
     i, j = faces["i"], faces["j"]
     n_faces = len(i)

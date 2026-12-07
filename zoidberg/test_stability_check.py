@@ -12,6 +12,7 @@ import pytest
 import scipy.sparse as sp
 
 import zoidberg.unstructured as us
+import zoidberg.unstructured_perp as us_perp
 
 TOL = 1e-10  # default stability_tol of _plane_dagp
 
@@ -35,17 +36,17 @@ def real_operator():
     )
     grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
     seen = []
-    orig = us._max_real_eigenvalue
+    orig = us_perp._max_real_eigenvalue
 
     def capture(L, *args, **kwargs):
         seen.append(L.tocsr())
         return orig(L, *args, **kwargs)
 
-    us._max_real_eigenvalue = capture
+    us_perp._max_real_eigenvalue = capture
     try:
-        b = us._plane_dagp(pol, order=4, evolving=grid.evolving)
+        b = us_perp._plane_dagp(pol, order=4, evolving=grid.evolving)
     finally:
-        us._max_real_eigenvalue = orig
+        us_perp._max_real_eigenvalue = orig
     assert b["beta"] == 1.0 and len(seen) == 1
     L0 = seen[0]
     assert L0.shape[0] > 512
@@ -101,7 +102,7 @@ def _dense(L):
 
 
 def _full(L):
-    return us._max_real_eigenvalue(L)
+    return us_perp._max_real_eigenvalue(L)
 
 
 def test_cases_are_discriminating(real_operator):
@@ -161,13 +162,13 @@ def test_full_never_calls_arpack(real_operator, no_arpack):
     mats.update({name: _crowded(*a) for name, a in CROWDED_MISSED.items()})
     for name, L in mats.items():
         assert _full(L) == _dense(L), name
-        assert us._max_real_eigenvalue(L) == _dense(L), name
+        assert us_perp._max_real_eigenvalue(L) == _dense(L), name
     # also through _plane_dagp on a plane with > 512 evolving rows
     pol = us.UnstructuredPoloidalGrid.slab(
         24, 24, 1.0, 1.0, R0=0.0, jitter=0.2, jitter_dirs="rz", seed=3
     )
     assert pol.n_nodes > 512
-    b = us._plane_dagp(pol, order=4)
+    b = us_perp._plane_dagp(pol, order=4)
     assert b["beta"] == 1.0 and np.isfinite(b["max_re"])
 
 
@@ -224,7 +225,7 @@ def _two_wall_slabs(seed):
 
 
 def _large(L, **kwargs):
-    return us._max_real_eigenvalue(L, dense_limit=0, **kwargs)
+    return us_perp._max_real_eigenvalue(L, dense_limit=0, **kwargs)
 
 
 @pytest.fixture
@@ -273,7 +274,7 @@ def test_large_converged_value_is_arpacks(real_operator, eigs_spy):
     got = _large(L)
     assert len(eigs_spy.calls) == 1
     c = eigs_spy.calls[0]
-    assert c["maxiter"] == us._arpack_maxiter(L.shape[0]) and c["ncv"] is None
+    assert c["maxiter"] == us_perp._arpack_maxiter(L.shape[0]) and c["ncv"] is None
     ref = eigs(L, k=6, which="LR", v0=c["v0"], return_eigenvectors=False)
     assert got == ref.real.max() / _scale(L)
     assert abs(got - _dense(L)) <= 1e-9
@@ -292,7 +293,7 @@ def test_large_partial_values_never_used(real_operator, eigs_spy):
         got = _large(real_operator)
     assert np.isnan(got)
     assert len(eigs_spy.calls) == 2
-    assert eigs_spy.calls[1]["ncv"] == us.ARPACK_RETRY_NCV > 20
+    assert eigs_spy.calls[1]["ncv"] == us_perp.ARPACK_RETRY_NCV > 20
     assert not np.array_equal(eigs_spy.calls[0]["v0"], eigs_spy.calls[1]["v0"])
 
 
@@ -304,7 +305,7 @@ def test_large_partial_run_retried(real_operator, eigs_spy, recwarn):
     got = _large(real_operator)
     assert not [w for w in recwarn if "not verified" in str(w.message)]
     assert len(eigs_spy.calls) == 2
-    assert eigs_spy.calls[1]["ncv"] == us.ARPACK_RETRY_NCV
+    assert eigs_spy.calls[1]["ncv"] == us_perp.ARPACK_RETRY_NCV
     assert abs(got - _dense(real_operator)) <= 1e-9
 
 
@@ -334,12 +335,12 @@ def test_large_not_converging_is_bounded(eigs_spy):
     with pytest.warns(UserWarning, match="not verified"):
         assert np.isnan(_large(L))
     assert len(eigs_spy.calls) == 2
-    cap = us._arpack_maxiter(n)
+    cap = us_perp._arpack_maxiter(n)
     assert cap == 500
     for c in eigs_spy.calls:
         assert 0 <= cap * 14 - c["maxiter"] * ((c["ncv"] or 20) - 6) < 40
     # one restart per 10 rows above 5000 rows
-    assert us._arpack_maxiter(18708) == 1870
+    assert us_perp._arpack_maxiter(18708) == 1870
 
 
 def test_large_not_verified_stops_beta(monkeypatch):
@@ -347,10 +348,10 @@ def test_large_not_verified_stops_beta(monkeypatch):
     # plane; the "still has growing modes" warning is not given
     pol = _wall_slab(3)
     grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=True)
-    monkeypatch.setattr(us, "_max_real_eigenvalue", lambda *a, **k: np.nan)
+    monkeypatch.setattr(us_perp, "_max_real_eigenvalue", lambda *a, **k: np.nan)
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
-        b = us._plane_dagp(pol, order=4, evolving=grid.evolving)
+        b = us_perp._plane_dagp(pol, order=4, evolving=grid.evolving)
     assert b["beta"] == 1.0 and np.isnan(b["max_re"])
     assert not [w for w in rec if "growing modes" in str(w.message)]
 
@@ -367,9 +368,9 @@ def test_unverified_planes_reported_in_stats(monkeypatch, processes):
         raise ArpackNoConvergence("forced", np.array([]), np.zeros((0, 0)))
 
     monkeypatch.setattr(scipy.sparse.linalg, "eigs", fail)
-    orig = us._max_real_eigenvalue
+    orig = us_perp._max_real_eigenvalue
     monkeypatch.setattr(
-        us, "_max_real_eigenvalue", lambda L, **kw: orig(L, dense_limit=0, **kw)
+        us_perp, "_max_real_eigenvalue", lambda L, **kw: orig(L, dense_limit=0, **kw)
     )
     pols = _two_wall_slabs(5)
     grid = us.UnstructuredGrid(pols, np.array([0.0, 0.5]), 1.0, dirichlet_walls=True)
