@@ -3832,3 +3832,45 @@ def test_k2_pullback_is_not_traced_in_workers(pool_sizes):
     assert k2.keys() == ref.keys()
     for key in ref:
         np.testing.assert_array_equal(np.asarray(k2[key]), np.asarray(ref[key]))
+
+
+def test_moved_names_are_not_reexported():
+    # The operator code lives in unstructured_parallel and unstructured_perp.
+    # Of the names defined there, zoidberg.unstructured has only the public
+    # ones (the same objects), so that a test that patches a private name on
+    # zoidberg.unstructured fails instead of patching a binding that the
+    # operator code never reads
+    import ast
+
+    from . import unstructured_common as us_common
+
+    def defined(mod):
+        names = set()
+        for node in ast.parse(inspect.getsource(mod)).body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Assign):
+                names |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+        return names
+
+    for mod in (us_par, us_perp):
+        names = defined(mod)
+        assert names
+        public = names & set(us.__all__)
+        assert public
+        for name in public:
+            assert getattr(us, name) is getattr(mod, name)
+        assert sorted(n for n in names - public if hasattr(us, n)) == []
+    # The shared helpers are bound in every module that imports them, so a
+    # patch of one binding reaches only the callers in that module (see
+    # unstructured_common). These are the ones bound in zoidberg.unstructured
+    shared = {
+        n for n in defined(us_common) if getattr(us, n, None) is getattr(us_common, n)
+    }
+    assert shared == {
+        "StencilFallbackWarning",
+        "_drop_trees",
+        "_pinv_from_svd",
+        "is_cylindrical",
+        "num_coefs",
+    }
