@@ -251,16 +251,22 @@ import numpy as np
 from scipy.spatial import KDTree
 
 from . import fieldtracer
+from .unstructured_common import (
+    StencilFallbackWarning,
+    _csr,
+    _csr_vars,
+    _drop_trees,
+    _fork_pool,
+    _pinv_from_svd,
+    is_cylindrical,
+    num_coefs,
+)
 
 # Two-point Gauss-Legendre rule on [0, 1]: (positions, weights)
 _GAUSS2 = (
     np.array([0.5 - 0.5 / np.sqrt(3.0), 0.5 + 0.5 / np.sqrt(3.0)]),
     np.array([0.5, 0.5]),
 )
-
-
-class StencilFallbackWarning(UserWarning):
-    """Raised when a least-squares stencil has to drop to a lower order."""
 
 
 class Stencil(NamedTuple):
@@ -274,11 +280,6 @@ class Stencil(NamedTuple):
     at_offsets: np.ndarray | None  # (m, q, kmax) values at the eval_offsets
     fallback: int  # number of targets fitted with a lower order
     snapped: int  # number of targets that coincide with a node
-
-
-def num_coefs(order):
-    """Number of 2D monomials of total degree <= order."""
-    return (order + 1) * (order + 2) // 2
 
 
 def _monomials(u, v, order):
@@ -297,19 +298,6 @@ def _monomials(u, v, order):
             np.multiply(pu[degree - j], pv[j], out=out[..., col])
             col += 1
     return out
-
-
-def _pinv_from_svd(u, s, vt):
-    """Pseudo-inverses of stacked matrices from their (reduced) SVD, exactly
-    as :func:`numpy.linalg.pinv` computes them with its default tolerance
-    (singular values below 1e-15 times the largest are dropped)."""
-    cutoff = np.asarray(1e-15)[..., None] * np.amax(s, axis=-1, keepdims=True)
-    large = s > cutoff
-    s = np.divide(1, s, where=large, out=s.copy())
-    s[~large] = 0
-    return np.matmul(
-        np.swapaxes(vt, -1, -2), np.multiply(s[..., None], np.swapaxes(u, -1, -2))
-    )
 
 
 def _morton_order(R, Z, bits=16):
@@ -463,16 +451,6 @@ def _gmsh_mesh(
         if len(w) != n:
             raise RuntimeError(f"Wall has {len(w)} nodes, expected {n}")
     return points, index, walls
-
-
-def _drop_trees(pol):
-    """Drop the search trees of the plane ``pol`` (of its unknowns and of
-    its triangle centroids), which depend on the positions of the unknowns,
-    the triangles and the scaling ``pol.h``."""
-    pol._kdtree = None
-    for attr in ("_centroid_tree", "_centroids", "_centroid_buckets"):
-        if hasattr(pol, attr):
-            delattr(pol, attr)
 
 
 class UnstructuredPoloidalGrid:
@@ -1828,18 +1806,6 @@ class UnstructuredGrid:
 _TRACE = None  # (tracer, rtol) inherited by the trace workers
 
 
-def _fork_pool(processes):
-    """A pool of ``processes`` forked worker processes. They inherit the
-    data of this process as it is when the first task is submitted, so
-    that e.g. a field-line tracer need not be pickled."""
-    import multiprocessing
-    from concurrent.futures import ProcessPoolExecutor
-
-    return ProcessPoolExecutor(
-        max_workers=processes, mp_context=multiprocessing.get_context("fork")
-    )
-
-
 def _trace_spans(tracer, n):
     """Index ranges ``(lo, hi)`` of ``n`` start points that can be traced by
     separate calls of ``tracer.follow_field_lines`` with the same results as
@@ -2721,46 +2687,6 @@ def _plane_dagp(
     }
 
 
-def _csr(n_rows, row_idx, col_idx, vals):
-    """CSR arrays ``(ptr, cols, vals)`` of the entries ``vals`` at
-    ``(row_idx, col_idx)``, with sorted, unique columns in each row.
-
-    Duplicate (row, column) entries are summed, in the order given: BOUT++
-    inserts the entries into PETSc with INSERT_VALUES, which would keep
-    only one of them.
-    """
-    row_idx, col_idx = np.asarray(row_idx), np.asarray(col_idx)
-    if len(row_idx):
-        if row_idx.min() < 0 or col_idx.min() < 0:
-            raise ValueError("_csr: negative row or column index")
-        # One stable sort by (row, column): the duplicates stay in the order
-        # given, which fixes the order of their sum
-        n_cols = int(col_idx.max()) + 1
-        if (int(row_idx.max()) + 1) * n_cols >= 2**63:
-            raise ValueError("_csr: too many rows times columns for a 64-bit key")
-        key = row_idx.astype(np.int64) * n_cols + col_idx
-        order = np.argsort(key, kind="stable")
-        key = key[order]
-        new = np.ones(len(key), dtype=bool)
-        new[1:] = key[1:] != key[:-1]
-        vals = np.bincount(np.cumsum(new) - 1, weights=vals[order])
-        row_idx, col_idx = row_idx[order][new], col_idx[order][new]
-    ptr = np.zeros(n_rows + 1, dtype=int)
-    # (a row index >= n_rows gives an error)
-    np.cumsum(np.bincount(row_idx, minlength=n_rows), out=ptr[1:])
-    return ptr, col_idx.astype(int), vals
-
-
-def _csr_vars(prefix, ptr, cols, vals, ncols=None):
-    """The grid variables of a CSR matrix: ``<prefix>_rows`` (the row
-    pointer), ``<prefix>_columns``, ``<prefix>_weights`` and, with
-    ``ncols``, ``<prefix>_ncols``."""
-    out = {f"{prefix}_rows": ptr, f"{prefix}_columns": cols, f"{prefix}_weights": vals}
-    if ncols is not None:
-        out[f"{prefix}_ncols"] = ncols
-    return out
-
-
 def _same_data(x, y):
     """True if ``x`` and ``y`` are the same object or hold the same data bit
     for bit: arrays of equal dtype, shape and bytes, numbers, strings and
@@ -3053,11 +2979,6 @@ def dagp_unstructured(
 
 # ----------------------------------------------------------------------
 # Metric
-
-
-def is_cylindrical(field):
-    """True for fields in cylindrical coordinates (y is the toroidal angle)."""
-    return field.Rfunc(np.ones(1), np.zeros(1), 0.0) is not None
 
 
 def slab_metric(grid, field, maps):
