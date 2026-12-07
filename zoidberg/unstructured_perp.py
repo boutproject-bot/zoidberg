@@ -23,6 +23,7 @@ from .unstructured_common import (
     _csr_vars,
     _drop_trees,
     _fork_pool,
+    _progress,
     num_coefs,
 )
 
@@ -604,6 +605,8 @@ def dagp_unstructured(
     strict=True,
     processes=1,
     perp_walls=True,
+    *,
+    progress=True,
     **plane_options,
 ):
     """Global CSR matrices for ``FV::Div_a_Grad_perp_FCI_unstructured``.
@@ -636,6 +639,9 @@ def dagp_unstructured(
         Compute the planes in that many worker processes (at most
         ``processes`` planes ahead of the assembly, so that memory stays
         bounded); the result is the same as with one process
+    progress : bool
+        Show a progress bar (``tqdm``, if installed) on stderr, one step
+        per plane; it does not change the results
     perp_walls : bool
         False: the faces between a wall node and an evolving node are
         dropped too, so that no flux crosses them: the fluxes through the
@@ -731,6 +737,7 @@ def dagp_unstructured(
             cols.append(col)
             vals.append(val)
 
+    bar = _progress(grid.ny, "dagp", progress)
     try:
         for y in range(grid.ny):
             pol = grid.plane(y)
@@ -753,6 +760,7 @@ def dagp_unstructured(
                 cache[key] = b
             else:
                 cache.pop(key, None)
+            bar.update()
 
             keep = _kept_face_points(evolving, b["fi"], b["fj"], perp_walls)
             cells = cell_number[grid.node_x, y, 0]
@@ -789,6 +797,7 @@ def dagp_unstructured(
             offset += nfp
             del b
     finally:
+        bar.close()
         if executor is not None:
             executor.shutdown()
     n_fp_total = offset

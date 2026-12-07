@@ -10,6 +10,37 @@ For example, ``_fork_pool``, ``_csr`` and ``_csr_vars`` are bound in both
 
 import numpy as np
 
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    tqdm = None
+
+
+class _NoBar:
+    """Stands in for a progress bar that is off or unavailable."""
+
+    def update(self, n=1):
+        pass
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _progress(total, desc, enabled=True):
+    """A progress bar of ``total`` steps with a short description on stderr
+    (``tqdm``, if installed, ``enabled`` and ``total > 0``), else an object
+    with the same ``update``/``close`` that does nothing. Use as a context
+    manager. It never changes results."""
+    if enabled and tqdm is not None and total > 0:
+        return tqdm(total=total, desc=desc, leave=False)
+    return _NoBar()
+
 
 class StencilFallbackWarning(UserWarning):
     """Raised when a least-squares stencil has to drop to a lower order."""

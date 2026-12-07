@@ -254,6 +254,7 @@ from typing import ClassVar, NamedTuple
 import numpy as np
 from scipy.spatial import KDTree
 
+from . import unstructured_common as _common  # (_progress: not bound here)
 from .unstructured_common import (
     StencilFallbackWarning,
     _drop_trees,
@@ -2002,6 +2003,8 @@ def build_grid_data(
     field_tracer=None,
     trace_processes=None,
     _stacklevel=2,
+    *,
+    progress=True,
 ):
     """Compute every variable of the grid-file contract.
 
@@ -2097,6 +2100,10 @@ def build_grid_data(
         (planes of the perpendicular operator and K2 plane pairs in memory
         at a time) stays small. The grid data do not depend on either
         number
+    progress : bool
+        Show progress bars (``tqdm``, if installed) on stderr for the
+        tracing of the maps, the perpendicular operator and K2; they do not
+        change the results (``progress=False``: no bars)
 
     Returns
     -------
@@ -2118,6 +2125,7 @@ def build_grid_data(
         near_wall_hits=near_wall_hits,
         processes=processes if trace_processes is None else trace_processes,
         field_tracer=field_tracer,
+        progress=progress,
     )
     som, som_stats = som_weights(
         grid,
@@ -2139,6 +2147,7 @@ def build_grid_data(
         value_order=value_order,
         processes=processes,
         perp_walls=perp_walls,
+        progress=progress,
     )
     data = {}
     data.update(slab_metric(grid, field, maps))
@@ -2188,6 +2197,7 @@ def build_grid_data(
             map_walls=map_walls,
             field_tracer=field_tracer,
             trace_processes=trace_processes,
+            progress=progress,
         )
         data.update(k2_data)
     data["unstructured"] = 1
@@ -2246,6 +2256,8 @@ def make_unstructured_grid(
     dirichlet_walls=True,
     domain_tol=1e-9,
     wall_placement="spread",
+    *,
+    progress=True,
     **grid_options,
 ):
     """Convenience wrapper: build the 3D grid, compute and write all data.
@@ -2264,7 +2276,7 @@ def make_unstructured_grid(
         Length of the domain in y
     yperiodic, walls_y, multiple_of, dirichlet_walls, wall_placement
         See :class:`UnstructuredGrid`
-    map_order, dagp_order, strict, domain_tol
+    map_order, dagp_order, strict, domain_tol, progress
         See :func:`build_grid_data`
     **grid_options
         Further options of :func:`build_grid_data` (``map_extra``,
@@ -2298,6 +2310,7 @@ def make_unstructured_grid(
         dagp_order=dagp_order,
         strict=strict,
         domain_tol=domain_tol,
+        progress=progress,
         _stacklevel=3,
         **grid_options,
     )
@@ -2317,6 +2330,8 @@ def gmsh_planes(
     wall_size=None,
     wall_distance=None,
     polygon=False,
+    *,
+    progress=True,
 ):
     """Mesh every poloidal cross-section independently with gmsh.
 
@@ -2346,6 +2361,9 @@ def gmsh_planes(
         or the reverse)
     relax, centroid_dofs, wall_size, wall_distance, polygon
         See :meth:`UnstructuredPoloidalGrid.from_gmsh`
+    progress : bool
+        Show progress bars (``tqdm``, if installed) on stderr for the first
+        meshing and the re-meshing of the planes (no effect on the result)
 
     Returns
     -------
@@ -2364,18 +2382,22 @@ def gmsh_planes(
     kw = {"mesh_size": mesh_size, "n_outer": n_outer, "n_inner": n_inner}
     kw.update(wall_size=wall_size, wall_distance=wall_distance, polygon=polygon)
     kw["centroid_dofs"] = False  # set after relaxing
-    planes = [
-        UnstructuredPoloidalGrid.from_gmsh(o, i, relax=False, **kw)
-        for o, i in zip(outers, inners)
-    ]
+    planes = []
+    with _common._progress(ny, "meshing planes", progress) as bar:
+        for o, i in zip(outers, inners):
+            planes.append(UnstructuredPoloidalGrid.from_gmsh(o, i, relax=False, **kw))
+            bar.update()
     target = max(p.n_nodes for p in planes)
     target += -target % multiple_of
-    planes = [
-        p
-        if p.n_nodes == target
-        else UnstructuredPoloidalGrid.from_gmsh(o, i, n_nodes=target, relax=False, **kw)
-        for p, o, i in zip(planes, outers, inners)
-    ]
+    with _common._progress(
+        sum(p.n_nodes != target for p in planes), "re-meshing planes", progress
+    ) as bar:
+        for j, (o, i) in enumerate(zip(outers, inners)):
+            if planes[j].n_nodes != target:
+                planes[j] = UnstructuredPoloidalGrid.from_gmsh(
+                    o, i, n_nodes=target, relax=False, **kw
+                )
+                bar.update()
     for p in planes:
         p._planes_dirichlet_walls = bool(dirichlet_walls)
         if relax:
@@ -2393,6 +2415,8 @@ def add_k2_to_file(
     domain_tol=1e-9,
     near_wall_hits=False,
     field_tracer=None,
+    *,
+    progress=True,
     **k2_options,
 ):
     """Add (or overwrite) the ``k2_*`` variables of an existing unstructured
@@ -2418,7 +2442,7 @@ def add_k2_to_file(
         node spacing)
     field : MagneticField
         The field that the file was made with
-    rtol, domain_tol, near_wall_hits, field_tracer
+    rtol, domain_tol, near_wall_hits, field_tracer, progress
         As for :func:`build_grid_data`
     **k2_options
         Further options of :func:`k2_divergence` (pass the same
@@ -2507,6 +2531,7 @@ def add_k2_to_file(
         domain_tol=domain_tol,
         near_wall_hits=near_wall_hits,
         field_tracer=field_tracer,
+        progress=progress,
     )
     evolving = grid.evolving
     for d in ("forward", "backward"):
@@ -2518,7 +2543,14 @@ def add_k2_to_file(
         if not np.array_equal(legs >= 0, maps[f"{d}_hit"][:, evolving] == 0):
             raise ValueError(f"{d}: leg classification differs from the file")
     k2_data, stats = k2_divergence(
-        grid, field, maps, data, rtol=rtol, field_tracer=field_tracer, **k2_options
+        grid,
+        field,
+        maps,
+        data,
+        rtol=rtol,
+        field_tracer=field_tracer,
+        progress=progress,
+        **k2_options,
     )
     if existing:
         # netCDF cannot resize dimensions: copy the file without the old

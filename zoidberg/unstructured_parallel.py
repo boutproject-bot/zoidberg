@@ -28,6 +28,7 @@ from .unstructured_common import (
     _drop_trees,
     _fork_pool,
     _pinv_from_svd,
+    _progress,
     is_cylindrical,
     num_coefs,
 )
@@ -56,13 +57,19 @@ def _trace_spans(tracer, n):
     return list(itertools.pairwise(bounds))
 
 
-def _concatenated_results(futures, axis=0):
+def _concatenated_results(futures, axis=0, bar=None):
     """The results of each list of futures of ``futures``, concatenated
     along ``axis``. ``futures`` is emptied on the way, so that the results
-    of the tasks do not stay alive beside the concatenated copies."""
+    of the tasks do not stay alive beside the concatenated copies.
+    ``bar``: a progress bar that counts the finished tasks (in the order of
+    the futures)."""
     out = []
     while futures:
-        chunks = [f.result() for f in futures.pop(0)]
+        chunks = []
+        for f in futures.pop(0):
+            chunks.append(f.result())
+            if bar is not None:
+                bar.update()
         out.append(np.concatenate(chunks, axis=axis))
     return out
 
@@ -77,11 +84,12 @@ def _trace_task(points, ys, trace=None):
     )[1:]
 
 
-def _trace_in_pool(tasks, spans, trace, processes):
+def _trace_in_pool(tasks, spans, trace, processes, bar=None):
     """:func:`_trace_task` for each ``(points, ys)`` of ``tasks`` in
     ``processes`` worker processes, which inherit ``trace``: one task per
     range of ``spans`` (for each entry of ``tasks`` the ranges of its
-    points, see :func:`_trace_spans`). Returns the list of the results."""
+    points, see :func:`_trace_spans`). Returns the list of the results.
+    ``bar``: a progress bar that counts the finished tasks."""
     global _TRACE
     _TRACE = trace  # (before the first task: the workers are forked then)
     try:
@@ -90,7 +98,7 @@ def _trace_in_pool(tasks, spans, trace, processes):
                 [ex.submit(_trace_task, points[lo:hi], ys) for lo, hi in s]
                 for (points, ys), s in zip(tasks, spans)
             ]
-            return _concatenated_results(futures, axis=1)
+            return _concatenated_results(futures, axis=1, bar=bar)
     finally:
         _TRACE = None
 
@@ -103,6 +111,8 @@ def trace_maps(
     domain_tol=1e-9,
     near_wall_hits=False,
     processes=1,
+    *,
+    progress=True,
 ):
     """Trace field lines from every node to the neighbouring planes.
 
@@ -152,6 +162,9 @@ def trace_maps(
         process), with a ``field_tracer`` one task per plane and direction
         (the same call as on one process). The results are identical to
         those on one process
+    progress : bool
+        Show a progress bar (``tqdm``, if installed) on stderr; it does not
+        change the results
 
     Returns
     -------
@@ -181,10 +194,14 @@ def trace_maps(
         for j in range(ny)
     ]
     spans = [_trace_spans(tracer, len(points)) for points, _ in tasks]
-    if processes > 1 and sum(len(s) for s in spans) > 1:
-        traces = _trace_in_pool(tasks, spans, (tracer, rtol), processes)
-    else:
-        traces = [_trace_task(*task, trace=(tracer, rtol)) for task in tasks]
+    with _progress(sum(len(s) for s in spans), "tracing maps", progress) as bar:
+        if processes > 1 and sum(len(s) for s in spans) > 1:
+            traces = _trace_in_pool(tasks, spans, (tracer, rtol), processes, bar)
+        else:
+            traces = []
+            for task, span in zip(tasks, spans):
+                traces.append(_trace_task(*task, trace=(tracer, rtol)))
+                bar.update(len(span))
 
     out = {}
     plasma_meshes = {}  # planes without the triangles that touch a wall
@@ -1065,7 +1082,9 @@ def _parent_triangles(tri):
     return np.stack([tri[:N, 0], tri[N : 2 * N, 1], tri[2 * N : 3 * N, 2]], 1)
 
 
-def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
+def _k2_pull_back(
+    grid, pairs, trace, pullback, refine, refine_tol, processes, progress=True
+):
     """Pull the destination dual triangles of every pair back to its source
     plane.
 
@@ -1090,6 +1109,7 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
     # pickled)
     traced = [None] * len(pairs)
     spans = []
+    pooled = False
     if processes > 1 and pullback is None:
         spans = [
             _trace_spans(
@@ -1098,6 +1118,7 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
             for p in pairs
         ]
     if sum(len(s) for s in spans) > 1:
+        pooled = True
         tasks = [
             (
                 _k2_dest_triangles(grid.plane(p.jd), levels, cache)[2],
@@ -1105,7 +1126,11 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
             )
             for p in pairs
         ]
-        traced = [end for (end,) in _trace_in_pool(tasks, spans, trace, processes)]
+        with _progress(sum(len(s) for s in spans), "K2 tracing", progress) as bar:
+            traced = [
+                end for (end,) in _trace_in_pool(tasks, spans, trace, processes, bar)
+            ]
+    bar = _progress(0 if pooled else len(pairs), "K2 tracing", progress)
     for it, p in enumerate(pairs):
         dst = grid.plane(p.jd)
         td, od, verts, inv = _k2_dest_triangles(dst, levels, cache)
@@ -1127,6 +1152,8 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
             dev = np.max(np.abs(mid - lin) / dst.h)
             max_dev = max(max_dev, float(dev))
         pulled.append((tdp, od))
+        bar.update()
+    bar.close()
     if refine == "auto":
         levels = 0 if max_dev < refine_tol else 1
         if levels == 0:
@@ -1164,24 +1191,27 @@ def _k2_identical_pairs(grid, pairs, pulled):
     return which
 
 
-def _k2_pair_results(tasks, processes):
+def _k2_pair_results(tasks, processes, progress=True):
     """``{key: _k2_pair_task(task)}`` for the dict ``tasks``, in
     ``processes`` worker processes with at most that many tasks submitted
     at a time."""
     results = {}
-    if processes > 1 and len(tasks) > 1:
-        with _fork_pool(processes) as ex:
-            futures = {}
-            queue = list(tasks)
-            while queue or futures:
-                while queue and len(futures) < processes:
-                    u = queue.pop(0)
-                    futures[u] = ex.submit(_k2_pair_task, tasks[u])
-                u0 = next(iter(futures))
-                results[u0] = futures.pop(u0).result()
-    else:
-        for u, task in tasks.items():
-            results[u] = _k2_pair_task(task)
+    with _progress(len(tasks), "K2 pairs", progress) as bar:
+        if processes > 1 and len(tasks) > 1:
+            with _fork_pool(processes) as ex:
+                futures = {}
+                queue = list(tasks)
+                while queue or futures:
+                    while queue and len(futures) < processes:
+                        u = queue.pop(0)
+                        futures[u] = ex.submit(_k2_pair_task, tasks[u])
+                    u0 = next(iter(futures))
+                    results[u0] = futures.pop(u0).result()
+                    bar.update()
+        else:
+            for u, task in tasks.items():
+                results[u] = _k2_pair_task(task)
+                bar.update()
     return results
 
 
@@ -1257,6 +1287,8 @@ def k2_divergence(
     map_walls=True,
     field_tracer=None,
     trace_processes=None,
+    *,
+    progress=True,
 ):
     """Flux-reconstructed conservative parallel half-divergences ("K2").
 
@@ -1367,6 +1399,9 @@ def k2_divergence(
         with a ``field_tracer`` one task per plane and direction (as
         :func:`trace_maps`). The result does not depend on ``processes``
         and ``trace_processes``
+    progress : bool
+        Show progress bars (``tqdm``, if installed) on stderr; they do not
+        change the results
 
     Returns
     -------
@@ -1398,7 +1433,7 @@ def k2_divergence(
     pairs = _k2_pairs(grid, maps)
     t_trace = time.time()
     pulled, levels, max_dev = _k2_pull_back(
-        grid, pairs, trace, pullback, refine, refine_tol, trace_processes
+        grid, pairs, trace, pullback, refine, refine_tol, trace_processes, progress
     )
     t_trace = time.time() - t_trace
 
@@ -1423,7 +1458,7 @@ def k2_divergence(
         if which[it] == it
     }
     t_pairs = time.time()
-    results = _k2_pair_results(tasks, processes)
+    results = _k2_pair_results(tasks, processes, progress)
     t_pairs = time.time() - t_pairs
 
     # --- Assemble in stored indices
