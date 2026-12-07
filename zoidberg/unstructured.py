@@ -612,6 +612,43 @@ class UnstructuredPoloidalGrid:
         The nodes are ordered inner wall, interior, outer wall, and
         ``walls`` is set accordingly. gmsh is imported only here.
         """
+        return cls._from_gmsh(
+            outer,
+            inner,
+            mesh_size,
+            n_outer,
+            n_inner,
+            n_nodes,
+            relax,
+            morton,
+            centroid_dofs,
+            wall_size,
+            wall_distance,
+            polygon,
+        )[0]
+
+    @classmethod
+    def _from_gmsh(
+        cls,
+        outer,
+        inner,
+        mesh_size,
+        n_outer,
+        n_inner,
+        n_nodes,
+        relax,
+        morton,
+        centroid_dofs,
+        wall_size,
+        wall_distance,
+        polygon,
+        first=None,
+    ):
+        """:meth:`from_gmsh`; returns ``(grid, first)`` with the raw result
+        ``(points, triangles, wall_nodes)`` of the first gmsh meshing, which
+        ``first`` gives instead of repeating that meshing (it is
+        deterministic: :func:`gmsh_planes` meshes a plane first without
+        ``n_nodes`` and then again with it)."""
         outer = np.asarray(outer, dtype=float)
         loops = [outer] if inner is None else [outer, np.asarray(inner, dtype=float)]
         if mesh_size is None:
@@ -629,14 +666,16 @@ class UnstructuredPoloidalGrid:
             # (repeated points, tiny segments of CAD cuts) would give
             # slivers along the wall
             loops = [_merge_close_points(c, 0.05 * mesh_size) for c in loops]
-        pts, tri, wall_nodes = _gmsh_mesh(
-            loops,
-            counts,
-            mesh_size,
-            wall_size=wall_size,
-            wall_distance=wall_distance,
-            polygon=polygon,
-        )
+        if first is None:
+            first = _gmsh_mesh(
+                loops,
+                counts,
+                mesh_size,
+                wall_size=wall_size,
+                wall_distance=wall_distance,
+                polygon=polygon,
+            )
+        pts, tri, wall_nodes = first
         if n_nodes is not None and len(pts) != n_nodes:
             if len(pts) > n_nodes:
                 raise ValueError(
@@ -694,7 +733,7 @@ class UnstructuredPoloidalGrid:
             grid.centroidal_relax(omega=1.5)
         if centroid_dofs:
             grid.use_centroid_dofs()
-        return grid
+        return grid, first
 
     @classmethod
     def slab(
@@ -2323,16 +2362,30 @@ def make_unstructured_grid(
     return grid, data, stats
 
 
-def _mesh_plane(outer, inner, n_nodes, kw):
-    """One plane of :func:`gmsh_planes` (also the task of a worker)"""
-    return UnstructuredPoloidalGrid.from_gmsh(
-        outer, inner, n_nodes=n_nodes, relax=False, **kw
+def _mesh_plane(outer, inner, n_nodes, first, kw):
+    """One plane of :func:`gmsh_planes` (also the task of a worker): the
+    plane and the raw result of its first gmsh meshing (``first``, if the
+    plane was meshed before)"""
+    return UnstructuredPoloidalGrid._from_gmsh(
+        outer,
+        inner,
+        kw["mesh_size"],
+        kw["n_outer"],
+        kw["n_inner"],
+        n_nodes,
+        False,
+        True,
+        False,
+        kw["wall_size"],
+        kw["wall_distance"],
+        kw["polygon"],
+        first,
     )
 
 
 def _mesh_planes(jobs, kw, processes, progress, desc):
     """``{j: _mesh_plane(*jobs[j], kw)}`` for the dict ``jobs`` of
-    ``(outer, inner, n_nodes)``, in ``processes`` forked worker processes
+    ``(outer, inner, n_nodes, first)``, in ``processes`` forked worker processes
     (one plane per task). The parent counts the finished planes in the
     progress bar. An error of one plane names it; if a worker dies, the
     error names the planes that were not finished (which one died is not
@@ -2448,14 +2501,26 @@ def gmsh_planes(
     kw = {"mesh_size": mesh_size, "n_outer": n_outer, "n_inner": n_inner}
     kw.update(wall_size=wall_size, wall_distance=wall_distance, polygon=polygon)
     kw["centroid_dofs"] = False  # set after relaxing
-    jobs = {j: (o, i, None) for j, (o, i) in enumerate(zip(outers, inners))}
-    planes = _mesh_planes(jobs, kw, processes, progress, "meshing planes")
+    jobs = {j: (o, i, None, None) for j, (o, i) in enumerate(zip(outers, inners))}
+    meshed = _mesh_planes(jobs, kw, processes, progress, "meshing planes")
+    planes = {j: plane for j, (plane, _) in meshed.items()}
     target = max(p.n_nodes for p in planes.values())
     target += -target % multiple_of
+    # The re-meshing starts from the first meshing of the plane
     jobs = {
-        j: (outers[j], inners[j], target) for j in jobs if planes[j].n_nodes != target
+        j: (outers[j], inners[j], target, meshed[j][1])
+        for j in jobs
+        if planes[j].n_nodes != target
     }
-    planes.update(_mesh_planes(jobs, kw, processes, progress, "re-meshing planes"))
+    del meshed
+    planes.update(
+        {
+            j: plane
+            for j, (plane, _) in _mesh_planes(
+                jobs, kw, processes, progress, "re-meshing planes"
+            ).items()
+        }
+    )
     planes = [planes[j] for j in range(ny)]
     for p in planes:
         p._planes_dirichlet_walls = bool(dirichlet_walls)

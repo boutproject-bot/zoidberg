@@ -238,3 +238,30 @@ def test_no_fork_is_a_clear_error(monkeypatch):
         us.gmsh_planes(outers, inners, mesh_size=H, processes=2)
     # one process never forks
     us.gmsh_planes(outers, inners, mesh_size=H, processes=1, progress=False)
+
+
+def test_remesh_reuses_first_pass(gmsh_calls):
+    # The re-meshing starts from the first meshing of the plane: gmsh meshes
+    # every plane once without embedded nodes, and no plane twice
+    outers, inners = _annuli()
+    planes = us.gmsh_planes(
+        outers, inners, mesh_size=H, centroid_dofs=False, progress=False
+    )
+    assert gmsh_calls.count((5, False)) == len(outers)
+    n_remeshed = sum(embed for _, embed in gmsh_calls)
+    assert n_remeshed >= 1
+    # The same planes as from_gmsh(n_nodes=...), which meshes twice
+    target = planes[0].n_nodes
+    n_out = int(np.ceil(max(us._curve_length(c) for c in outers) / H))
+    n_in = int(np.ceil(max(us._curve_length(c) for c in inners) / H))
+    for o, i, plane in zip(outers, inners, planes):
+        ref = us.UnstructuredPoloidalGrid.from_gmsh(
+            o,
+            i,
+            mesh_size=H,
+            n_outer=n_out,
+            n_inner=n_in,
+            n_nodes=target,
+            centroid_dofs=False,
+        )
+        _assert_identical([ref], [plane])
