@@ -4,6 +4,11 @@
 perpendicular diffusion operator, with the stability check of each plane
 (ARPACK) and its stabilisation. The public names are also available from
 :mod:`zoidberg.unstructured`.
+
+``build_grid_data`` calls :func:`dagp_unstructured` through the name bound
+in :mod:`zoidberg.unstructured`, so a test that patches it must patch the
+module that makes the call (for a grid build, :mod:`zoidberg.unstructured`,
+not this module).
 """
 
 import copy

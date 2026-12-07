@@ -5,6 +5,11 @@ the previous plane (the parallel maps), :func:`som_weights` gives the
 parallel weights of the support operator method and :func:`k2_divergence`
 the flux-reconstructed conservative parallel half-divergences (K2). The
 public names are also available from :mod:`zoidberg.unstructured`.
+
+``build_grid_data`` and ``add_k2_to_file`` call these functions through the
+names bound in :mod:`zoidberg.unstructured`, so a test that patches one of
+them must patch the module that makes the call (for a grid build,
+:mod:`zoidberg.unstructured`, not this module).
 """
 
 import copy

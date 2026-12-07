@@ -4,6 +4,8 @@ The other modules import these names with ``from .unstructured_common
 import ...``, so each name is bound in every module that uses it. To patch
 one of them (e.g. with ``monkeypatch.setattr``), patch it in every module
 that imports it: a patch of one binding reaches only that module's callers.
+For example, ``_fork_pool``, ``_csr`` and ``_csr_vars`` are bound in both
+:mod:`zoidberg.unstructured_parallel` and :mod:`zoidberg.unstructured_perp`.
 """
 
 import numpy as np
