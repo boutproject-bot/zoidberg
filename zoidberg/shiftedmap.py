@@ -27,11 +27,13 @@ Grid variables written, for ``<dir>`` in ``forward`` and ``backward``:
     ``myg = 2`` also ``<dir>_<component>_2``, the metric two steps along
     the field (at the last cell before a target).
 ``g_22_cell_ylow``, ``g_22_cell_yhigh``, ``By``, ``By_cell_ylow``, ``By_cell_yhigh``
-    The y faces, which BOUT++ reads from the grid on FCI-like meshes: g_22
-    there, and By at the cell (``By``, or ``Bxy``) and at the faces, chosen
-    so that the face areas are those of the field-aligned mesh (the mean of
-    J / sqrt(g_22) dx dz of the two cells). Written if the grid has ``J``
-    and ``g_22``.
+    The y faces, which BOUT++ reads from the grid on FCI-like meshes: By at
+    the cell (``By``, or ``Bxy``) and at the faces, chosen so that the face
+    areas are those of the field-aligned mesh (the mean of J / sqrt(g_22)
+    dx dz of the two cells), and g_22 at the faces, chosen so that the
+    parallel conduction of FCI-like meshes equals the field-aligned one
+    (``Div_par_K_Grad_par_mod``, method ``original``). Written if the grid
+    has ``J``, ``g_22`` and ``dy``.
 
 Every other 2D (x, y) variable is written for each cell; ``d2x`` is zero
 (index x has no meaning in the new grid) and so is ``d2y`` unless the
@@ -43,6 +45,28 @@ BOUT++ needs at least as many cells in y as y guard cells. For runs with
 two y guard cells (``MYG = 2``, two parallel slices in each direction)
 ``recast(..., myg=2)`` stores the cells in two rows: cell number ``u`` of the
 list is at ``(x, y) = (u // 2, u % 2)``.
+
+Radial neighbours (``recast(..., radial=True)``)
+    For transport across the flux surfaces each cell also gets its
+    neighbours in x of the structured grid:
+
+    ``xmap_inner_x``, ``xmap_inner_y``, ``xmap_outer_x``, ``xmap_outer_y``
+        Global x index and y index of the neighbour at x - 1 and at x + 1
+        (same y, as BOUT++ connects the regions in x); -1 if there is none.
+    ``xmap_boundary``
+        0 for the cells of the domain. The innermost layer of x guard cells
+        on each side of the structured grid is stored too, as boundary
+        cells: 1 beside closed field lines (``core``), 2 at the inner edge
+        elsewhere (``pf``), 3 at the outer edge (``sol``). BOUT++ makes them
+        boundary regions of these names, so the boundary conditions of the
+        structured grid (``bndry_core = dirichlet(...)`` etc.) apply to
+        them, and does not evolve them. They have no neighbours along the
+        field and are not targets.
+
+    The cells are then stored in two rows, and each boundary cell is stored
+    above the cell it bounds (same x, y = 1 and y = 0), which is how
+    BOUT++'s boundary conditions find that cell. This needs at least two
+    cells across the flux surfaces.
 """
 
 import numpy as np
@@ -86,7 +110,7 @@ def single_null_neighbours(topology, zshift, shift_angle, step):
     return neighbour, np.where(target, 0.0, dzeta)
 
 
-def recast(source, target, mxg=2, seed=None, myg=1):
+def recast(source, target, mxg=2, seed=None, myg=1, radial=False):
     """Write the grid ``source`` as cells along x for shiftedmap to ``target``.
 
     Parameters
@@ -102,11 +126,15 @@ def recast(source, target, mxg=2, seed=None, myg=1):
         Number of y guard cells the grid will be run with (1 or 2): the
         number of rows the cells are stored in, and of steps along the field
         for which the metric is written
+    radial : bool
+        Also write the neighbours in x and the boundary cells (see the
+        module docstring); the cells are then stored in two rows
 
     Returns
     -------
     xs, ys : numpy arrays
-        Structured (x, y) indices of the cells in the order stored
+        Structured (x, y) indices of the cells in the order stored (with
+        ``radial`` including the boundary cells, whose x is a guard index)
     """
     from netCDF4 import Dataset
 
@@ -155,19 +183,36 @@ def recast(source, target, mxg=2, seed=None, myg=1):
     if seed is not None:
         order = np.random.default_rng(seed).permutation(len(xs))
         xs, ys = xs[order], ys[order]
-    ncells = len(xs)
     if myg not in (1, 2):
         raise ValueError(f"myg must be 1 or 2, not {myg}")
-    if ncells % myg != 0:
-        raise ValueError(f"{ncells} cells cannot be stored in {myg} rows")
+    rows = myg
+    if radial:
+        if mxg < 1 or nx - 2 * mxg < 2:
+            raise ValueError(
+                "radial=True needs x guard cells in the grid and at least two "
+                "cells across the flux surfaces"
+            )
+        # Each cell at the inner or outer edge, followed by its boundary cell
+        # (the guard cell beyond it): stored in two rows, these share a
+        # column. Then the other cells
+        rows = 2
+        edge = (xs == mxg) | (xs == nx - mxg - 1)
+        beyond = np.where(xs[edge] == mxg, mxg - 1, nx - mxg)
+        xs = np.concatenate([np.stack([xs[edge], beyond], 1).ravel(), xs[~edge]])
+        ys = np.concatenate([np.stack([ys[edge], ys[edge]], 1).ravel(), ys[~edge]])
+    ncells = len(xs)
+    if ncells % rows != 0:
+        raise ValueError(f"{ncells} cells cannot be stored in {rows} rows")
     position = np.full((nx, ny), -1)
     position[xs, ys] = np.arange(ncells)
+    # Boundary cells (x guard cells of the structured grid)
+    boundary = (xs < mxg) | (xs >= nx - mxg)
 
     values = {name: value[xs, ys][:, None] for name, value in cell_values.items()}
     # Without x guard cells BOUT++ cannot difference dx or dy itself
     values["d2x"] = np.zeros((ncells, 1))
     values.setdefault("d2y", np.zeros((ncells, 1)))
-    faces = "J" in cell_values and "g_22" in cell_values
+    faces = all(name in cell_values for name in ("J", "g_22", "dy"))
     if faces:
         g_22 = cell_values["g_22"]
         jxz = cell_values["J"] / np.sqrt(g_22)
@@ -175,14 +220,16 @@ def recast(source, target, mxg=2, seed=None, myg=1):
         values["By"] = by[xs, ys][:, None]
     for name, step, face in (("forward", 1, "yhigh"), ("backward", -1, "ylow")):
         along, dzeta = single_null_neighbours(topology, zshift, shift_angle, step)
-        neighbour, dzeta = along[xs, ys], dzeta[xs, ys]
+        # Boundary cells have no neighbour along the field
+        neighbour = np.where(boundary, -1, along[xs, ys])
+        dzeta = np.where(boundary, 0.0, dzeta[xs, ys])
         at_target = neighbour < 0
         other = position[xs, np.maximum(neighbour, 0)]
-        # Cell number u of the list is stored at (u // myg, u % myg)
-        values[f"pmap_{name}_x"] = np.where(at_target, ncells // myg, other // myg)[
+        # Cell number u of the list is stored at (u // rows, u % rows)
+        values[f"pmap_{name}_x"] = np.where(at_target, ncells // rows, other // rows)[
             :, None
         ]
-        values[f"pmap_{name}_y"] = np.where(at_target, 0, other % myg)[:, None]
+        values[f"pmap_{name}_y"] = np.where(at_target, 0, other % rows)[:, None]
         values[f"pmap_{name}_dzeta"] = dzeta[:, None]
         # y of the neighbour, the cell's own at a target
         there = np.where(at_target, ys, neighbour)
@@ -199,35 +246,56 @@ def recast(source, target, mxg=2, seed=None, myg=1):
                         xs, second
                     ][:, None]
         if faces:
-            # The y faces as BOUT++ takes them on a field-aligned mesh: g_22
-            # from the mean of sqrt(g_22), and the area J / sqrt(g_22) dx dz
-            # averaged over the two cells. On FCI-like meshes BOUT++ reads
-            # g_22 at the faces and takes the areas from By at the cell and
-            # the face, so By at the face gives the same areas
-            root = 0.5 * (np.sqrt(g_22[xs, ys]) + np.sqrt(g_22[xs, there]))
-            values[f"g_22_cell_{face}"] = (root**2)[:, None]
+            # The y faces, such that BOUT++'s operators for FCI-like meshes
+            # give what its field-aligned operators give. The area of a face
+            # is the mean of J / sqrt(g_22) dx dz of the two cells; BOUT++
+            # takes it from By at the cell and at the face. The gradient
+            # across a face is the difference of the two cells divided by
+            # dy sqrt(g_22_face) of the cell, and the field-aligned heat flux
+            # is K J / g_22 times the difference over dy, with the means of
+            # J, g_22 and dy of the two cells: g_22 at the face is chosen so
+            # that the two agree (each cell has its own value for a face)
             mean = 0.5 * (jxz[xs, ys] + jxz[xs, there])
             values[f"By_cell_{face}"] = (by[xs, ys] * jxz[xs, ys] / mean)[:, None]
+            jacobian = 0.5 * (cell_values["J"][xs, ys] + cell_values["J"][xs, there])
+            g_22_mean = 0.5 * (g_22[xs, ys] + g_22[xs, there])
+            dy = cell_values["dy"]
+            dy_ratio = 0.5 * (dy[xs, ys] + dy[xs, there]) / dy[xs, ys]
+            root = mean * dy_ratio * g_22_mean / jacobian
+            values[f"g_22_cell_{face}"] = (root**2)[:, None]
 
-    rows = ncells // myg
+    if radial:
+        for name, step in (("inner", -1), ("outer", 1)):
+            there = xs + step
+            stored = (there >= 0) & (there < nx)
+            other = np.where(stored, position[np.clip(there, 0, nx - 1), ys], -1)
+            values[f"xmap_{name}_x"] = np.where(other < 0, -1, other // rows)[:, None]
+            values[f"xmap_{name}_y"] = np.where(other < 0, 0, other % rows)[:, None]
+        closed = (ys > topology["jyseps1_1"]) & (ys <= topology["jyseps2_2"])
+        core = (xs < topology["ixseps1"]) & closed
+        inner = np.where(core, 1, 2)
+        kind = np.where(xs < mxg, inner, 3)
+        values["xmap_boundary"] = np.where(boundary, kind, 0)[:, None]
+
+    columns = ncells // rows
     values = {
-        name: np.reshape(value, (rows, myg) + np.shape(value)[2:])
+        name: np.reshape(value, (columns, rows) + np.shape(value)[2:])
         for name, value in values.items()
     }
     with Dataset(target, "w") as d:
-        d.createDimension("x", rows)
-        d.createDimension("y", myg)
+        d.createDimension("x", columns)
+        d.createDimension("y", rows)
         for name, size in extra_dims.items():
             if name not in ("x", "y"):
                 d.createDimension(name, size)
         attributes["parallel_transform"] = "shiftedmap"
         for name, value in attributes.items():
             d.setncattr(name, value)
-        for name, value in (("nx", rows), ("ny", myg)):
+        for name, value in (("nx", columns), ("ny", rows)):
             d.createVariable(name, "i4")[...] = value
         for name, value in scalars.items():
             d.createVariable(name, np.asarray(value).dtype)[...] = value
-        d.createVariable("ShiftAngle", "f8", ("x",))[...] = np.zeros(rows)
+        d.createVariable("ShiftAngle", "f8", ("x",))[...] = np.zeros(columns)
         for name, value in values.items():
             dims = ("x", "y") + tuple(
                 dim for dim in extra_dims if dim not in ("x", "y")

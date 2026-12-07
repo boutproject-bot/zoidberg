@@ -123,14 +123,24 @@ def test_values(recast):
             # The metric at the neighbour, the cell's own at a target
             there = variables[component][xs[nxt], ys[nxt]]
             assert np.array_equal(grid[f"{name}_{component}"][:, 0], there), component
-        # The y faces of the field-aligned mesh: g_22 from the mean of
-        # sqrt(g_22), and the area (here per dx dz) that BOUT++ takes from By
-        # on FCI-like meshes equal to the mean of J / sqrt(g_22)
-        root = 0.5 * (np.sqrt(g_22[xs, ys]) + np.sqrt(g_22[xs[nxt], ys[nxt]]))
-        assert np.allclose(grid[f"g_22_cell_{face}"][:, 0], root**2, rtol=1e-14, atol=0)
+        # The y faces of the field-aligned mesh: the area (here per dx dz)
+        # that BOUT++ takes from By on FCI-like meshes equal to the mean of
+        # J / sqrt(g_22)
         area = grid["By"][:, 0] / grid[f"By_cell_{face}"][:, 0] * jxz[xs, ys]
         mean = 0.5 * (jxz[xs, ys] + jxz[xs[nxt], ys[nxt]])
         assert np.allclose(area, mean, rtol=1e-14, atol=0), face
+        # and g_22 there such that the heat flux of the FCI-like operator,
+        # K area (difference) / (dy sqrt(g_22_face)), is the field-aligned
+        # K J / g_22 (difference) / dy with the means of J, g_22 and dy
+        J, dy = variables["J"], variables["dy"]
+        fci = area / (dy[xs, ys] * np.sqrt(grid[f"g_22_cell_{face}"][:, 0]))
+        aligned = (
+            0.5
+            * (J[xs, ys] + J[xs[nxt], ys[nxt]])
+            / (0.5 * (g_22[xs, ys] + g_22[xs[nxt], ys[nxt]]))
+            / (0.5 * (dy[xs, ys] + dy[xs[nxt], ys[nxt]]))
+        )
+        assert np.allclose(fci, aligned, rtol=1e-13, atol=0), face
 
 
 def test_order_does_not_matter(tmp_path):
@@ -205,4 +215,63 @@ def test_two_guard_cells(tmp_path):
     with pytest.raises(ValueError, match="myg must be 1 or 2"):
         shiftedmap.recast(
             tmp_path / "structured.nc", tmp_path / "bad.nc", mxg=MXG, myg=3
+        )
+
+
+def test_radial_neighbours(tmp_path):
+    """radial=True: neighbours in x, and the guard cells as boundary cells
+    stored above the cell they bound"""
+    variables = write_single_null(tmp_path / "structured.nc")
+    xs, ys = shiftedmap.recast(
+        tmp_path / "structured.nc", tmp_path / "radial.nc", mxg=MXG, seed=4, radial=True
+    )
+    with Dataset(tmp_path / "radial.nc") as d:
+        grid = {name: np.asarray(var[...]) for name, var in d.variables.items()}
+    ninterior = (NX - 2 * MXG) * NY
+    ncells = ninterior + 2 * NY
+    assert len(xs) == ncells and grid["nx"] == ncells // 2 and grid["ny"] == 2
+    flat = {
+        name: v.reshape((ncells,) + v.shape[2:])
+        for name, v in grid.items()
+        if v.ndim >= 2
+    }
+    cell = {(x, y): u for u, (x, y) in enumerate(zip(xs, ys))}
+    # Every cell of the domain and one layer of guard cells on each side, once
+    expected = {(x, y) for x in range(MXG - 1, NX - MXG + 1) for y in range(NY)}
+    assert set(cell) == expected
+
+    boundary = flat["xmap_boundary"].astype(int)
+    for u, (x, y) in enumerate(zip(xs, ys)):
+        guard = x < MXG or x >= NX - MXG
+        if not guard:
+            assert boundary[u] == 0
+        elif x >= NX - MXG:
+            assert boundary[u] == 3
+        else:
+            closed = JYSEPS1_1 < y <= JYSEPS2_2
+            assert boundary[u] == (1 if closed else 2)
+        for name, step in (("inner", -1), ("outer", 1)):
+            there = (x + step, y)
+            number = 2 * int(flat[f"xmap_{name}_x"][u]) + int(flat[f"xmap_{name}_y"][u])
+            if there in cell:
+                assert number == cell[there], (x, y, name)
+            else:
+                assert flat[f"xmap_{name}_x"][u] == -1, (x, y, name)
+        if guard:
+            # Stored above the cell it bounds, with its own values, and no
+            # neighbour along the field
+            bounded = (MXG, y) if x < MXG else (NX - MXG - 1, y)
+            assert u % 2 == 1 and cell[bounded] == u - 1
+            for name in ("forward", "backward"):
+                assert flat[f"pmap_{name}_x"][u] == ncells // 2
+                assert flat[f"{name}_g_22"][u] == variables["g_22"][x, y]
+        assert flat["J"][u] == variables["J"][x, y]
+    # The cells of the domain keep their neighbours along the field
+    for name, end in (("forward", NY - 1), ("backward", 0)):
+        target = flat[f"pmap_{name}_x"] == ncells // 2
+        assert np.array_equal(target, (ys == end) | (boundary > 0))
+
+    with pytest.raises(ValueError, match="radial=True needs x guard cells"):
+        shiftedmap.recast(
+            tmp_path / "structured.nc", tmp_path / "bad.nc", mxg=0, radial=True
         )
