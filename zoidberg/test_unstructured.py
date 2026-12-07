@@ -2331,16 +2331,24 @@ def test_test_grid_families_wall_layout():
 
 
 def test_add_k2_to_file_wall_layout(tmp_path):
-    # A file without the version key is refused; a
+    # A file without the version key, or with another value, is refused; a
     # layout-1 file gets its k2 variables
     path = str(tmp_path / "g.nc")
     grid, data, _ = us.make_test_grid("bout_mms_cyl", 8, k2=False)
     old = {k: v for k, v in data.items() if k not in ("wall_layout", "wall_node")}
     path0 = str(tmp_path / "g0.nc")
-    us.write_unstructured(path0, grid, old)
     grid1, field = us.family_grid("bout_mms_cyl", 8)
-    with pytest.raises(ValueError, match="wall_layout 0: only wall_layout 1"):
-        us.add_k2_to_file(path0, grid1, field)
+    for layout, found in (
+        (None, "wall_layout is missing"),
+        (0, "found wall_layout = 0"),
+        (2, "found wall_layout = 2"),
+    ):
+        us.write_unstructured(
+            path0, grid, old if layout is None else old | {"wall_layout": layout}
+        )
+        match = rf"must have wall_layout = 1 \({found}\); regenerate the file"
+        with pytest.raises(ValueError, match=match):
+            us.add_k2_to_file(path0, grid1, field)
     us.write_unstructured(path, grid, data)
     us.add_k2_to_file(path, grid1, field)
     from boututils.datafile import DataFile

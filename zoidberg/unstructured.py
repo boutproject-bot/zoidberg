@@ -4809,16 +4809,21 @@ def add_k2_to_file(
             v = np.asarray(f[k][...])
             data[k] = v if v.ndim else v.item()
         existing = [k for k in f.variables if k.startswith("k2_")]
-        file_layout = 0  # absent: not this layout
+        file_layout = None
         if "wall_layout" in f.variables:
             file_layout = int(np.asarray(f["wall_layout"][...]))
         file_placement = 0  # absent: walls at the x ends
         if "wall_placement" in f.variables:
             file_placement = int(np.asarray(f["wall_placement"][...]))
     if file_layout != 1:
+        found = (
+            "wall_layout is missing"
+            if file_layout is None
+            else f"found wall_layout = {file_layout}"
+        )
         raise ValueError(
-            f"{filename} has wall_layout {file_layout}: only wall_layout 1 is "
-            "supported (layout 0 was removed; regenerate the file)"
+            f"{filename}: unstructured grid files must have wall_layout = 1 "
+            f"({found}); regenerate the file"
         )
     placement = {v: k for k, v in WALL_PLACEMENTS.items()}.get(file_placement)
     if placement is None:
