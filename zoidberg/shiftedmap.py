@@ -341,6 +341,17 @@ def recast_faces(source, target, myg=2, radial_only=False):
         field (whose faces are in general not normal to the flux surfaces):
         the diffusive flow into the cell is ``D * coef * (f_neighbour - f)``.
 
+    ``xmap_inner_exb``, ``xmap_outer_exb``, ``xmap_forward_exb``, ``xmap_backward_exb``
+        For the E x B flow of a potential that varies in z [m / T]: the
+        flow out of the cell through the face, per unit of density, is this
+        times the difference in z of the potential on the face. It is the
+        length of the face along the flux surface over the poloidal field,
+        with the sign of the face's normal, and opposite in the two cells
+        at a face. Written if the source has the geometry of the faces
+        (``us_face_length``, ``us_face_Bp``, ``us_face_nR``, ``us_face_nZ``,
+        with the normal from L to R) and the poloidal part of the unit
+        vector along the field in each cell (``us_bR``, ``us_bZ``).
+
     ``xmap_forward_radial_coef``, ``xmap_backward_radial_coef``
         The part of the two coefficients along the field that belongs to the
         gradient across the flux surfaces (``us_face_tperp``), for fields
@@ -605,6 +616,35 @@ def recast_faces(source, target, myg=2, radial_only=False):
         values[f"xmap_{name}_coef"] = np.where(
             domain[:, None], values[f"xmap_{name}_coef"], 0.0
         )
+
+    geometry = ("us_face_length", "us_face_Bp", "us_face_nR", "us_face_nZ")
+    if all(name in v for name in (*geometry, "us_bR", "us_bZ")):
+        # E x B flow out of the cell through each face, for a potential that
+        # varies in z: (length of the face along the flux surface) / Bp, with
+        # the sign of (normal x poloidal field direction) . e_zeta in
+        # right-handed (R, zeta, Z). Opposite in the two cells at a face.
+        inner_or_core = np.where(core_face >= 0, core_face, inner)
+        for name, face in (
+            ("inner", inner_or_core),
+            ("outer", outer),
+            ("forward", forward),
+            ("backward", backward),
+        ):
+            f = np.maximum(face[cell], 0)
+            outward = np.where(left[f] == cell, 1.0, -1.0)  # the normal is from L to R
+            partner = np.where(
+                fkind[f] == 0, np.where(left[f] == cell, right[f], left[f]), cell
+            )
+            t_r = v["us_bR"][cell] + v["us_bR"][partner]
+            t_z = v["us_bZ"][cell] + v["us_bZ"][partner]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                cross = (
+                    v["us_face_nZ"][f] * t_r - v["us_face_nR"][f] * t_z
+                ) / np.hypot(t_r, t_z)
+                flow = outward * v["us_face_length"][f] * cross / v["us_face_Bp"][f]
+            crossed = (fkind[f] == 0) | ((fkind[f] == 1) & (name == "inner"))
+            has = (face[cell] >= 0) & domain & crossed
+            values[f"xmap_{name}_exb"] = np.where(has, flow, 0.0)[:, None]
 
     with Dataset(target, "w") as d:
         d.createDimension("x", columns)

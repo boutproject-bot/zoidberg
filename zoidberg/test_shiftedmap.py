@@ -346,6 +346,13 @@ def write_faces(path, shuffle=None, extra_wall=0.0, branch=False):
     for k, name in enumerate(names):
         v[f"us_face_{name}"] = np.array([f[k] for f in faces])
     v["us_face_B"] = 1.5 + rng.random(len(faces))
+    # Geometry of the faces and the direction of the poloidal field
+    angle = 2 * np.pi * rng.random(len(faces))
+    v["us_face_nR"], v["us_face_nZ"] = np.cos(angle), np.sin(angle)
+    v["us_face_length"] = 0.1 + 0.2 * rng.random(len(faces))
+    v["us_face_Bp"] = 0.2 + 0.3 * rng.random(len(faces))
+    angle = 2 * np.pi * rng.random(nall)
+    v["us_bR"], v["us_bZ"] = 0.1 * np.cos(angle), 0.1 * np.sin(angle)
     with Dataset(path, "w") as d:
         d.createDimension("us_cell", nall)
         d.createDimension("us_face", len(faces))
@@ -564,3 +571,73 @@ def test_faces_refusals(tmp_path):
     write_faces(tmp_path / "flat.nc")
     with pytest.raises(ValueError, match="myg must be 1 or 2"):
         shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc", myg=3)
+
+
+def test_faces_exb(tmp_path):
+    """The E x B coefficient of each face: opposite in its two cells, the
+    length along the flux surface over Bp; none through a wall"""
+    v, _ = write_faces(tmp_path / "flat.nc")
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    flat, ncolumns = read_faces_grid(tmp_path / "list.nc")
+    source, boundary = out["cells"], out["boundary"]
+    checked = 0
+    for name, kind in (
+        ("inner", "xmap"),
+        ("outer", "xmap"),
+        ("forward", "pmap"),
+        ("backward", "pmap"),
+    ):
+        nb = number(flat, name, kind)
+        x = flat[f"{kind}_{name}_x"]
+        coefficient = flat[f"xmap_{name}_exb"]
+        for u in range(len(source)):
+            has = 0 <= x[u] < ncolumns and boundary[u] == 0
+            if not has:
+                assert coefficient[u] == 0.0
+                continue
+            c = int(source[u])
+            to_boundary = boundary[nb[u]] == 1
+            if to_boundary:
+                face = [
+                    k
+                    for k in range(len(v["us_face_L"]))
+                    if v["us_face_kind"][k] == 1 and v["us_face_L"][k] == c
+                ]
+                partner = c
+            else:
+                partner = int(source[nb[u]])
+                face = [
+                    k
+                    for k in range(len(v["us_face_L"]))
+                    if {int(v["us_face_L"][k]), int(v["us_face_R"][k])} == {c, partner}
+                ]
+            assert len(face) == 1
+            k = face[0]
+            t = np.array(
+                [
+                    v["us_bR"][c] + v["us_bR"][partner],
+                    v["us_bZ"][c] + v["us_bZ"][partner],
+                ]
+            )
+            t /= np.hypot(*t)
+            outward = 1.0 if v["us_face_L"][k] == c else -1.0
+            cross = v["us_face_nZ"][k] * t[0] - v["us_face_nR"][k] * t[1]
+            expected = outward * v["us_face_length"][k] * cross / v["us_face_Bp"][k]
+            assert np.isclose(coefficient[u], expected, rtol=1e-13)
+            if not to_boundary:
+                # The same face seen from the other cell
+                back = {"inner": "outer", "outer": "inner"}.get(name)
+                back = back or {"forward": "backward", "backward": "forward"}[name]
+                assert np.isclose(
+                    flat[f"xmap_{back}_exb"][nb[u]], -expected, rtol=1e-13
+                )
+            checked += 1
+    # Every face between cells from both sides, and the core faces
+    assert checked == 2 * (NR * (NP - 1) + (NR - 1) * NP) + NP
+
+    # Without the geometry of the faces the coefficients are not written
+    with Dataset(tmp_path / "flat.nc", "a") as d:
+        d.renameVariable("us_face_Bp", "unused")
+    shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list2.nc")
+    flat, _ = read_faces_grid(tmp_path / "list2.nc")
+    assert "xmap_inner_exb" not in flat and "xmap_inner_coef" in flat
