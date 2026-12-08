@@ -923,6 +923,8 @@ def test_test_grid_families_layout_1_and_unknown_parameters():
     assert grid.MXG == 1
     with pytest.raises(ValueError, match="Unknown test-grid family parameters"):
         us.make_test_grid("bout_mms", 8, wall_layuot=1, k2=False)
+    with pytest.raises(ValueError, match="Unknown test-grid family parameters"):
+        us.family_grid("bout_mms_cyl", 8, wall_layuot=1)
 
 
 def test_add_k2_to_file_wall_layout(tmp_path):
