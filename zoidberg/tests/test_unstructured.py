@@ -210,6 +210,7 @@ def test_contract_variables_finite(tmp_path):
         assert int(f["nz"]) == 1
         assert int(f["nx"]) == pol.n_nodes + 2
         assert int(f["unstructured"]) == 1
+        assert int(f["unstructured_version"]) == us.UNSTRUCTURED_VERSION == 2
         # Not part of the contract (no reader): not written
         assert "n_nodes" not in f.keys() and "k2_order" not in f.keys()
 

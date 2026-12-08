@@ -74,12 +74,17 @@ Meshing
     (same number of nodes and of wall nodes in every plane). gmsh is only
     imported there.
 
-Flag
-    ``unstructured = 1`` (int).
+Flag and format version
+    ``unstructured = 1`` (int, a flag). ``unstructured_version``
+    (int, :data:`UNSTRUCTURED_VERSION`): version of this contract, written
+    in every file. Version 2: ``dagp_us_left/right`` and
+    ``dagp_us_flowR/flowZ`` only on request, no ``k2_order`` and
+    ``n_nodes``, ``By = Byfunc``, ``dy = Ly/ny`` exactly. Files without it
+    are version 1 and should be regenerated.
 
 Cell and leg numbering (as :func:`zoidberg.weights.assign_cell_space_numbers`)
-    ``n_nodes``: nodes per plane (with Dirichlet walls including the wall
-    nodes).
+    ``n_nodes`` (not written): nodes per plane (with Dirichlet walls
+    including the wall nodes).
     ``total_cells``: size of the cell space (rows of the divergence matrices).
     ``cell_number``: stored cell number of each node (``-1`` for padding).
     ``forward_cell_number`` / ``backward_cell_number``: parallel-boundary
@@ -276,6 +281,10 @@ from .unstructured_common import (
 )
 from .unstructured_parallel import k2_divergence, som_weights, trace_maps
 from .unstructured_perp import dagp_unstructured
+
+#: Version of the grid-file contract, written as ``unstructured_version``
+#: (files without it are version 1)
+UNSTRUCTURED_VERSION = 2
 
 # Largest condition number of an accepted least-squares fit
 # (UnstructuredPoloidalGrid.lsq_weights). An ill-conditioned stencil (e.g.
@@ -2236,6 +2245,7 @@ def build_grid_data(
         )
         data.update(k2_data)
     data["unstructured"] = 1
+    data["unstructured_version"] = UNSTRUCTURED_VERSION
     # The layout's version key (BOUT++ refuses unstructured grids without it)
     data["wall_layout"] = 1
     # Where the wall nodes are along x (0 ends, 1 spread; absent = 0)
@@ -2746,6 +2756,7 @@ __all__ = [
     "BOUT_MMS_ISO",
     "ShearedCylinderField",
     "StencilFallbackWarning",
+    "UNSTRUCTURED_VERSION",
     "UnstructuredGrid",
     "UnstructuredPoloidalGrid",
     "add_k2_to_file",
