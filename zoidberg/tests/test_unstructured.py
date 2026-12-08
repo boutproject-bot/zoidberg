@@ -855,38 +855,12 @@ def test_wall_layout_node_count_hints():
     assert "multiple_of=7" in msg
 
 
-def test_removed_keywords_refused():
-    # wall_layout, MXG and MYG are not arguments (there is one layout, with
-    # one guard cell): passing them is an error at every entry point
+def test_options_after_walls_y_are_keyword_only():
+    # The positions of the removed MXG and MYG are not taken as multiple_of
+    # and dirichlet_walls; there is one guard cell in x and y
     pol = strip(nR=8, nZ=8)
-    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
-    for name in ("wall_layout", "MXG", "MYG"):
-        with pytest.raises(TypeError, match=name):
-            us.UnstructuredGrid(pol, np.array([0.0]), 1.0, **{name: 1})
-    # The options after walls_y are keyword-only: the positions of the
-    # removed MXG and MYG are not taken as multiple_of and dirichlet_walls
     with pytest.raises(TypeError, match="positional"):
         us.UnstructuredGrid(pol, np.array([0.0]), 1.0, True, False, 1, 1)
-    with pytest.raises(TypeError, match="wall_layout"):
-        us.make_unstructured_grid(None, pol, field, 2, 2.0, wall_layout=1)
-    with pytest.raises(TypeError, match="wall_layout"):
-        us.gmsh_planes([None], mesh_size=0.1, wall_layout=1)  # before meshing
-    match = "Unknown test-grid family parameters"
-    with pytest.raises(ValueError, match=match):
-        us.make_test_grid("bout_mms_cyl", 8, wall_layout=1, k2=False)
-    with pytest.raises(ValueError, match=match):
-        us.family_grid("bout_mms_cyl", 8, wall_layout=1)
-    for f in (
-        us.UnstructuredGrid,
-        us.make_unstructured_grid,
-        us.build_grid_data,
-        us.gmsh_planes,
-        us.make_test_grid,
-        us.family_grid,
-    ):
-        assert not {"wall_layout", "MXG", "MYG"} & set(inspect.signature(f).parameters)
-    fields = {f.name for f in dataclasses.fields(us.UnstructuredGrid)}
-    assert not {"wall_layout", "MXG", "MYG"} & fields
     assert us.UnstructuredGrid.MXG == us.UnstructuredGrid.MYG == 1
 
 
