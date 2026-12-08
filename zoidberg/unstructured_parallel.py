@@ -16,7 +16,6 @@ them must patch the module that makes the call (for a grid build,
 
 import copy
 import itertools
-import warnings
 from typing import NamedTuple
 
 import numpy as np
@@ -30,6 +29,7 @@ from .unstructured_common import (
     _fork_pool,
     _pinv_from_svd,
     _progress,
+    _reduced_extra,
     _require_fork,
     is_cylindrical,
     num_coefs,
@@ -386,15 +386,8 @@ def som_weights(
         boundary_leg[x_ev, :, 0] = np.where(inside, -1, legs)
         n_legs = n_ev * ny
 
-        # Small meshes (e.g. the 1D test grids) cannot provide the full
-        # stencil; use as many nodes as there are
         n_min = min(grid.plane(j).n_nodes for j in range(ny))
-        if num_coefs(order) + extra > n_min:
-            warnings.warn(
-                f"Parallel-map stencils reduced to {n_min} nodes "
-                f"(mesh too small for num_coefs({order}) + {extra})"
-            )
-            extra = max(n_min - num_coefs(order), 0)
+        extra = _reduced_extra(order, extra, n_min, "Parallel-map")
         # Entries (leg, column, weight), each row in stencil order;
         # stencils computed per target plane in one batch
         e_leg, e_col, e_val = [], [], []

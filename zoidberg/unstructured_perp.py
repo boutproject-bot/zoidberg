@@ -24,6 +24,7 @@ from .unstructured_common import (
     _drop_trees,
     _fork_pool,
     _progress,
+    _reduced_extra,
     _require_fork,
     num_coefs,
 )
@@ -363,15 +364,7 @@ def _plane_dagp(
     """
     from scipy.sparse import csr_matrix
 
-    # Small meshes (e.g. the 1D test grids) cannot provide the full stencil;
-    # use as many nodes as there are
-    max_extra = pol.n_nodes - num_coefs(order)
-    if extra > max_extra:
-        warnings.warn(
-            f"Perpendicular-operator stencils reduced to {pol.n_nodes} nodes "
-            f"(mesh too small for num_coefs({order}) + {extra})"
-        )
-        extra = max(max_extra, 0)
+    extra = _reduced_extra(order, extra, pol.n_nodes, "Perpendicular-operator")
 
     f = pol.faces()
     # The least-squares fits use physical distances: they are made on a

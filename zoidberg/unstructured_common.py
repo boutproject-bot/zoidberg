@@ -10,6 +10,7 @@ For example, ``_fork_pool``, ``_csr`` and ``_csr_vars`` are bound in both
 
 import functools
 import operator
+import warnings
 
 import numpy as np
 
@@ -60,6 +61,22 @@ class StencilFallbackWarning(UserWarning):
 def num_coefs(order):
     """Number of 2D monomials of total degree <= order."""
     return (order + 1) * (order + 2) // 2
+
+
+def _reduced_extra(order, extra, n_nodes, what):
+    """``extra`` reduced so that a fit of ``order`` with
+    ``num_coefs(order) + extra`` nodes fits into a mesh of ``n_nodes``
+    nodes (small meshes, e.g. the 1D test grids, cannot provide the full
+    stencil: as many nodes as there are), with a warning about the
+    ``what`` stencils"""
+    if num_coefs(order) + extra > n_nodes:
+        warnings.warn(
+            f"{what} stencils reduced to {n_nodes} nodes "
+            f"(mesh too small for num_coefs({order}) + {extra})",
+            stacklevel=2,
+        )
+        extra = max(n_nodes - num_coefs(order), 0)
+    return extra
 
 
 def _pinv_from_svd(u, s, vt):
