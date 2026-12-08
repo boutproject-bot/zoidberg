@@ -72,6 +72,9 @@ Radial neighbours (``recast(..., radial=True)``)
 import numpy as np
 
 #: Metric components that BOUT++ reads in the parallel slices
+#: Distance along the field [m] that stands for "no conduction through this face"
+NO_CONDUCTION = 1e8
+
 SLICED = ("g_11", "g_22", "g_33", "g_13", "g11", "g22", "g33", "g13", "dy", "Bxy")
 
 #: Integers that describe the structured topology (not written)
@@ -327,12 +330,18 @@ def recast_faces(source, target, myg=2, radial_only=False):
 
     Cells do not have a metric tensor, so the grid gives BOUT++ what its
     operators take from one: with ``dx = dy = 1`` the Jacobian is the volume
-    per radian, ``g_22`` is the square of the distance along the field between
-    a cell's neighbours, ``g33 = (B / (Bp R))^2`` as on a field-aligned
+    per radian, ``g_22`` is the square of the length of the cell along the
+    field (its volume over the area of its flux tube, so that the gradient
+    along the field from the two neighbours is the Green-Gauss gradient; in a
+    triangle this is about half the distance between the neighbours),
+    ``g33 = (B / (Bp R))^2`` as on a field-aligned
     tokamak grid (a step in toroidal angle at a fixed place on the field line
     is a step across the field within the flux surface), and ``By_cell_ylow/yhigh`` and
     ``g_22_cell_ylow/yhigh`` give each face along the field its flux-tube
-    area (flux / B) and the distance to the neighbour (area / kpar). Across
+    area (flux / B) and the distance to the neighbour (area / kpar; where the
+    source has kpar = 0 on a face the field crosses, as it can next to an
+    X-point, the distance is ``NO_CONDUCTION``: flow through the face, no
+    conduction). Across
     the field every face has its own coefficient:
 
     ``xmap_inner_coef``, ``xmap_outer_coef``, ``xmap_forward_coef``, ``xmap_backward_coef``
@@ -473,16 +482,40 @@ def recast_faces(source, target, myg=2, radial_only=False):
         return np.where(face >= 0, quantity[np.maximum(face, 0)], default)
 
     # Distance along the field to the neighbour through each face: to a cell
-    # area / kpar, to a target twice the distance to the wall face
+    # area / kpar, to a target twice the distance to the wall face. Where the
+    # source has no conduction through a face the field crosses (kpar = 0:
+    # next to an X-point the line between two cell centres can point against
+    # the field), the distance is NO_CONDUCTION, which leaves the flow of
+    # particles through the face and removes the conduction.
     kpar = v["us_face_kpar"]
     step = {}
     for name, face in (("forward", forward), ("backward", backward)):
-        to_cell = area[face] / np.where(kpar[face] > 0, kpar[face], np.nan)
-        fallback = vol / np.maximum(area[face], 1e-300)
-        step[name] = np.where(np.isfinite(to_cell), to_cell, fallback)
-        step[name] = np.where(fkind[face] == 2, 2 * step[name], step[name])
+        with np.errstate(divide="ignore"):
+            step[name] = np.where(
+                kpar[face] > 0, area[face] / kpar[face], NO_CONDUCTION
+            )
+    # Length of the cell along the field: its volume over the area of its flux
+    # tube. This is the length in the parallel gradient of a cell-centred
+    # field, (f_forward - f_backward) / (2 length), which then equals the
+    # Green-Gauss gradient (sum of face values times flux-tube areas over the
+    # volume) of the flat-cell form. The mean of the two steps is not that
+    # length in a triangle, which has half the volume of the four-sided cell
+    # with the same steps.
+    tube = 0.5 * (area[forward] + area[backward])
+    length = np.where(real, vol / np.where(tube > 0, tube, 1.0), 1.0)
+    for name, face in (("forward", forward), ("backward", backward)):
+        # A target: twice the distance to the wall face, or the length of the
+        # cell where the source gives no distance
+        to_wall = np.where(kpar[face] > 0, 2 * step[name], length)
+        step[name] = np.where(fkind[face] == 2, to_wall, step[name])
         step[name] = np.where(real, step[name], 1.0)
-    length = 0.5 * (step["forward"] + step["backward"])
+    # Distance for the toroidal angle along the field line to the neighbour:
+    # the step, or the two half lengths where the step is NO_CONDUCTION
+    advance = {}
+    for name, face in (("forward", forward), ("backward", backward)):
+        beyond = np.where(left[face] == np.arange(ncell), right[face], left[face])
+        halves = 0.5 * (length + np.where(real[beyond], length[beyond], length))
+        advance[name] = np.where(step[name] < NO_CONDUCTION, step[name], halves)
 
     ones, zeros = np.ones((n, 1)), np.zeros((n, 1))
     values = {"dx": ones, "dy": ones, "d2x": zeros, "d2y": zeros, "By": ones}
@@ -545,7 +578,7 @@ def recast_faces(source, target, myg=2, radial_only=False):
         )
         sign = 1.0 if name == "forward" else -1.0
         values[f"pmap_{name}_dzeta"] = np.where(
-            neighbour >= 0, sign * step[name][cell] * pitch, 0.0
+            neighbour >= 0, sign * advance[name][cell] * pitch, 0.0
         )[:, None]
         values[f"By_cell_{low}"] = (jxz / area[f])[:, None]
         values[f"g_22_cell_{low}"] = (step[name][cell] ** 2)[:, None]

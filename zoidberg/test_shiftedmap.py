@@ -283,7 +283,7 @@ def test_radial_neighbours(tmp_path):
 NR, NP = 3, 4
 
 
-def write_faces(path, shuffle=None, extra_wall=0.0, branch=False):
+def write_faces(path, shuffle=None, extra_wall=0.0, branch=False, no_conduction=None):
     """Returns the variables written, and the cell numbers [r, p]"""
     rng = np.random.default_rng(7)
     ncells = NR * NP
@@ -309,7 +309,7 @@ def write_faces(path, shuffle=None, extra_wall=0.0, branch=False):
                         cells[r, p + 1],
                         0,
                         flux,
-                        2.0 + r + p,
+                        0.0 if (r, p) == no_conduction else 2.0 + r + p,
                         0.15 + 0.05 * p,
                         0.4 + 0.1 * p,
                     )
@@ -454,6 +454,82 @@ def test_faces_geometry(tmp_path):
                 assert np.isclose(step, area[f] / v["us_face_kpar"][f], rtol=1e-13)
             checked += 1
     assert checked == 2 * NR * (NP - 1) + 2 * NR
+
+
+def along_the_field(v, cells):
+    """Faces the field leaves and enters each cell through, by cell number"""
+    forward, backward = {}, {}
+    for f in np.where(np.abs(v["us_face_flux"]) > 0)[0]:
+        left, right = v["us_face_L"][f], v["us_face_R"][f]
+        out, into = (left, right) if v["us_face_flux"][f] > 0 else (right, left)
+        forward.setdefault(int(out), f)
+        backward.setdefault(int(into), f)
+    return forward, backward
+
+
+def test_faces_cell_length(tmp_path):
+    """The length of a cell along the field is its volume over the area of
+    its flux tube (mean of the two faces), whatever the distances to its
+    neighbours: the parallel gradient (f_forward - f_backward) / (2 length)
+    is then the sum of the face values times the areas over the volume. A
+    target for which the source has no distance is one cell length away."""
+    v, cells = write_faces(tmp_path / "flat.nc")
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    flat, _ = read_faces_grid(tmp_path / "list.nc")
+    where = {int(s): u for u, s in enumerate(out["cells"]) if out["boundary"][u] == 0}
+    area = np.abs(v["us_face_flux"]) / v["us_face_B"]
+    forward, backward = along_the_field(v, cells)
+    targets = 0
+    for c in cells.ravel():
+        u = where[int(c)]
+        length = v["us_vol"][c] / (0.5 * (area[forward[c]] + area[backward[c]]))
+        assert np.isclose(np.sqrt(flat["g_22"][u]), length, rtol=1e-13)
+        for face, side in ((forward[c], "yhigh"), (backward[c], "ylow")):
+            if v["us_face_kind"][face] == 2:
+                assert np.isclose(
+                    np.sqrt(flat[f"g_22_cell_{side}"][u]), length, rtol=1e-13
+                )
+                targets += 1
+    assert targets == 2 * NR
+
+
+def test_faces_no_conduction(tmp_path):
+    """A face the field crosses for which the source has no conduction
+    (kpar = 0, as next to an X-point): the flow through it is kept, the
+    conduction is removed, and the toroidal angle to the neighbour stays
+    that of the two half cells"""
+    v, cells = write_faces(tmp_path / "flat.nc", no_conduction=(1, 1))
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    flat, _ = read_faces_grid(tmp_path / "list.nc")
+    where = {int(s): u for u, s in enumerate(out["cells"]) if out["boundary"][u] == 0}
+    area = np.abs(v["us_face_flux"]) / v["us_face_B"]
+    forward, backward = along_the_field(v, cells)
+    c, d = int(cells[1, 1]), int(cells[1, 2])
+    f = forward[c]
+    assert backward[d] == f and v["us_face_kpar"][f] == 0.0
+    length = {
+        k: v["us_vol"][k] / (0.5 * (area[forward[k]] + area[backward[k]]))
+        for k in (c, d)
+    }
+    pitch = 0.5 * sum(v["us_Bt"][k] / (v["us_B"][k] * v["us_R"][k]) for k in (c, d))
+    for cell, side, name, sign in (
+        (c, "yhigh", "forward", 1.0),
+        (d, "ylow", "backward", -1.0),
+    ):
+        u = where[cell]
+        got = flat["J"][u] / np.sqrt(flat["g_22"][u]) / flat[f"By_cell_{side}"][u]
+        assert np.isclose(got, area[f], rtol=1e-13)
+        assert np.sqrt(flat[f"g_22_cell_{side}"][u]) == shiftedmap.NO_CONDUCTION
+        expected = sign * 0.5 * (length[c] + length[d]) * pitch
+        assert np.isclose(flat[f"pmap_{name}_dzeta"][u], expected, rtol=1e-13)
+    # Every other face keeps the distance of the source
+    for cell in cells.ravel():
+        for face, side in ((forward[cell], "yhigh"), (backward[cell], "ylow")):
+            if face != f and v["us_face_kind"][face] == 0:
+                step = np.sqrt(flat[f"g_22_cell_{side}"][where[int(cell)]])
+                assert np.isclose(
+                    step, area[face] / v["us_face_kpar"][face], rtol=1e-13
+                )
 
 
 def diffusion_from_faces(v, f, coefficient):
