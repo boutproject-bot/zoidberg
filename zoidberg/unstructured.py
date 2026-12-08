@@ -2157,7 +2157,12 @@ def build_grid_data(
         ``n_nodes``, ``ny``, the statistics ``som``, ``dagp`` and ``k2`` of
         :func:`som_weights`, :func:`dagp_unstructured` and
         :func:`k2_divergence` (``None`` without K2), and the numbers of
-        wall hits ``forward_hits`` and ``backward_hits``
+        wall hits ``forward_hits`` and ``backward_hits``. The stability of
+        the perpendicular operator is in ``dagp``: ``checked``,
+        ``not_verified`` and ``unstable`` count planes (``unstable_planes``
+        lists the unstable ones), ``max_re`` is ``None`` if no plane was
+        checked; planes that are not verified or still unstable are also
+        warned about once
     """
     _common._require_fork(processes=processes, trace_processes=trace_processes)
     grid._check_placement()
