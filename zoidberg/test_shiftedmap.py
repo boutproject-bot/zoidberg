@@ -356,6 +356,10 @@ def write_faces(path, shuffle=None, extra_wall=0.0, branch=False, no_conduction=
     v["us_face_Bp"] = 0.2 + 0.3 * rng.random(len(faces))
     angle = 2 * np.pi * rng.random(nall)
     v["us_bR"], v["us_bZ"] = 0.1 * np.cos(angle), 0.1 * np.sin(angle)
+    # Flux of curl(b / B) through each face, from L to R; none through a wall
+    v["us_face_curl"] = np.where(
+        v["us_face_kind"] == 2, 0.0, rng.random(len(faces)) - 0.5
+    )
     with Dataset(path, "w") as d:
         d.createDimension("us_cell", nall)
         d.createDimension("us_face", len(faces))
@@ -728,3 +732,66 @@ def test_faces_exb(tmp_path):
     shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list2.nc")
     flat, _ = read_faces_grid(tmp_path / "list2.nc")
     assert "xmap_inner_exb" not in flat and "xmap_inner_coef" in flat
+
+
+def test_faces_curvature(tmp_path):
+    """Each cell gets the flux of curl(b / B) out through its faces, and
+    curl_z: minus the circulation of b_pol / B around the cell, minus the
+    fluxes through the faces along the field times the toroidal angle from
+    the cell centre to the face"""
+    v, cells = write_faces(tmp_path / "flat.nc")
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    flat, _ = read_faces_grid(tmp_path / "list.nc")
+    where = {int(s): u for u, s in enumerate(out["cells"]) if out["boundary"][u] == 0}
+    left, right, kind = v["us_face_L"], v["us_face_R"], v["us_face_kind"]
+    forward, backward = along_the_field(v, cells)
+
+    def outward(face, c):
+        return v["us_face_curl"][face] if left[face] == c else -v["us_face_curl"][face]
+
+    radial = {"inner": {}, "outer": {}}
+    for f in np.where(v["us_face_flux"] == 0)[0]:
+        if kind[f] == 1:
+            radial["inner"][int(left[f])] = f
+        elif kind[f] == 0:
+            # write_faces puts the cell of the outer tube first
+            radial["inner"][int(left[f])] = f
+            radial["outer"][int(right[f])] = f
+    checked = 0
+    for c in cells.ravel():
+        c = int(c)
+        u = where[c]
+        along = {"forward": forward[c], "backward": backward[c]}
+        for name, face in along.items():
+            expected = outward(face, c) if kind[face] == 0 else 0.0
+            assert np.isclose(
+                flat[f"xmap_{name}_curl"][u], expected, rtol=1e-13, atol=1e-15
+            )
+        for name in ("inner", "outer"):
+            expected = outward(radial[name][c], c) if c in radial[name] else 0.0
+            assert np.isclose(
+                flat[f"xmap_{name}_curl"][u], expected, rtol=1e-13, atol=1e-15
+            )
+        # Circulation of b_pol / B, counter-clockwise: tangent (-n_Z, n_R)
+        # for the outward normal n
+        circulation = 0.0
+        for f in np.where((left == c) | (right == c))[0]:
+            sign = 1.0 if left[f] == c else -1.0
+            other = (right[f] if left[f] == c else left[f]) if kind[f] == 0 else c
+            b_r = 0.5 * (v["us_bR"][c] + v["us_bR"][other])
+            b_z = 0.5 * (v["us_bZ"][c] + v["us_bZ"][other])
+            circulation += (
+                sign
+                * (-v["us_face_nZ"][f] * b_r + v["us_face_nR"][f] * b_z)
+                * v["us_face_length"][f]
+                / v["us_face_B"][f]
+            )
+        expected = -circulation
+        for name, face in along.items():
+            if kind[face] == 0:
+                # half the toroidal angle to the neighbour along the field
+                expected -= outward(face, c) * 0.5 * flat[f"pmap_{name}_dzeta"][u]
+                assert flat[f"pmap_{name}_dzeta"][u] != 0.0
+        assert np.isclose(flat["curl_z"][u], expected, rtol=1e-12, atol=1e-14)
+        checked += 1
+    assert checked == NR * NP

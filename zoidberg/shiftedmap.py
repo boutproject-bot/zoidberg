@@ -660,12 +660,12 @@ def recast_faces(source, target, myg=2, radial_only=False):
         )
 
     geometry = ("us_face_length", "us_face_Bp", "us_face_nR", "us_face_nZ")
+    inner_or_core = np.where(core_face >= 0, core_face, inner)
     if all(name in v for name in (*geometry, "us_bR", "us_bZ")):
         # E x B flow out of the cell through each face, for a potential that
         # varies in z: (length of the face along the flux surface) / Bp, with
         # the sign of (normal x poloidal field direction) . e_zeta in
         # right-handed (R, zeta, Z). Opposite in the two cells at a face.
-        inner_or_core = np.where(core_face >= 0, core_face, inner)
         for name, face in (
             ("inner", inner_or_core),
             ("outer", outer),
@@ -687,6 +687,74 @@ def recast_faces(source, target, myg=2, radial_only=False):
             crossed = (fkind[f] == 0) | ((fkind[f] == 1) & (name == "inner"))
             has = (face[cell] >= 0) & domain & crossed
             values[f"xmap_{name}_exb"] = np.where(has, flow, 0.0)[:, None]
+
+    needed = (
+        "us_face_curl",
+        "us_face_length",
+        "us_face_nR",
+        "us_face_nZ",
+        "us_bR",
+        "us_bZ",
+    )
+    if all(name in v for name in needed):
+        # Flux of curl(b / B) out of the cell through each face (us_face_curl
+        # is the flux from L to R), for the divergence of the diamagnetic
+        # current and the compression of the E x B flow:
+        #   curl(b / B) . grad f = [sum over faces of flux * f + curl_z * df/dz] / volume
+        # The values of f on the faces along the field are taken where the
+        # field line of the cell arrives, at a toroidal angle that differs by
+        # the angle to the face; the flux through those faces times that
+        # angle therefore belongs to curl_z. This part is the curvature that
+        # drives interchange modes. The other part of curl_z is the flux
+        # through the cell's cross-section, minus the circulation of
+        # b_pol / B around it counter-clockwise in (R, Z).
+        fluxes = {}
+        for name, face in (
+            ("inner", inner_or_core),
+            ("outer", outer),
+            ("forward", forward),
+            ("backward", backward),
+        ):
+            f = np.maximum(face, 0)
+            outward = np.where(left[f] == np.arange(ncell), 1.0, -1.0)
+            inside = (fkind[f] == 0) | ((fkind[f] == 1) & (name == "inner"))
+            fluxes[name] = np.where(
+                (face >= 0) & real & inside, outward * v["us_face_curl"][f], 0.0
+            )
+            values[f"xmap_{name}_curl"] = np.where(domain, fluxes[name][cell], 0.0)[
+                :, None
+            ]
+        circulation = np.zeros(ncell)
+        for f in range(len(left)):
+            partner = right[f] if fkind[f] == 0 else left[f]
+            b_r = 0.5 * (v["us_bR"][left[f]] + v["us_bR"][partner])
+            b_z = 0.5 * (v["us_bZ"][left[f]] + v["us_bZ"][partner])
+            # along the face with the cell L on the left
+            along = (
+                (-v["us_face_nZ"][f] * b_r + v["us_face_nR"][f] * b_z)
+                * v["us_face_length"][f]
+                / v["us_face_B"][f]
+            )
+            for c, sign in ((left[f], 1.0), (right[f], -1.0)):
+                if real[c]:
+                    circulation[c] += sign * along
+        to_face = {}
+        for name, sign in (("forward", 1.0), ("backward", -1.0)):
+            face = forward if name == "forward" else backward
+            beyond = np.where(left[face] == np.arange(ncell), right[face], left[face])
+            with np.errstate(divide="ignore", invalid="ignore"):  # ghost cells
+                own = v["us_Bt"] / (v["us_B"] * v["us_R"])
+            pitch = 0.5 * (own + np.where(real[beyond], own[beyond], own))
+            # Toroidal angle from the cell centre to the face along the field
+            to_face[name] = 0.5 * sign * advance[name] * pitch
+        curl_z = (
+            -circulation
+            - fluxes["forward"] * to_face["forward"]
+            - fluxes["backward"] * to_face["backward"]
+        )
+        values["curl_z"] = np.where(domain, np.where(real, curl_z, 0.0)[cell], 0.0)[
+            :, None
+        ]
 
     with Dataset(target, "w") as d:
         d.createDimension("x", columns)
