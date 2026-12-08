@@ -163,17 +163,24 @@ Perpendicular diffusion (poloidal-plane form)
 
 Metric
     ``dx = dz = 1`` (Coordinates requires uniform dx, dz for FCI; the
-    dual-cell areas are in ``dagp_us_volume``), ``dy = Ly/ny``. ``g11 = g33 = 1``,
-    ``g13 = g12 = g23 = 0`` and the matching covariant components.
-    ``g_22 = (|B|/B_y)^2`` for Cartesian (Slab-type) fields and
-    ``(R |B|/B_y)^2`` for cylindrical ones (y the toroidal angle), as in
-    zoidberg's structured metric; ``g22 = 1/g_22``; ``Bxy = |B|``.
-    ``d2x = d2y = d2z = 0``. Parallel slices ``forward_*``/``backward_*`` of
+    dual-cell areas are in ``dagp_us_volume``), ``dy = Ly/ny`` exactly, the
+    same in every plane (the maps are traced over exactly this spacing).
+    ``g11 = g33 = 1``, ``g13 = g12 = g23 = 0`` and the matching covariant
+    components. ``g_22 = (h |B|/B_y)^2`` at the node, with ``B_y`` the
+    physical y component (``Byfunc``), ``h = 1`` for Cartesian (Slab-type)
+    fields and ``h = R`` for cylindrical ones (y the toroidal angle); this
+    is the local form of zoidberg's structured metric (which writes the
+    traced arc length for non-Slab fields). ``g22 = 1/g_22``;
+    ``Bxy = |B|``. ``d2x = d2y = d2z = 0``. Parallel slices
+    ``forward_*``/``backward_*`` of
     ``g_11, g_22, g_33, g_13, g11, g22, g33, g13, dy, Bxy`` are evaluated at
-    the traced end points. ``By``, ``By_cell_ylow/yhigh`` and
-    ``g_22_cell_ylow/yhigh`` (half-step positions) as for structured grids.
-    For cylindrical fields the perpendicular operator weights volumes and
-    fluxes by R.
+    the traced end points. ``By``, ``By_cell_ylow/yhigh``: ``B_y``
+    (``Byfunc``, as in structured zoidberg) at the node and at the traced
+    half-step positions; BOUT++ uses only their ratios. ``g_22_cell_ylow/yhigh``:
+    the ``g_22`` formula at the half-step positions. For cylindrical fields
+    the perpendicular operator weights volumes and fluxes by R, so the
+    field's major radius must be R: fields with ``Rfunc(R, Z, y) != R``
+    at the nodes (e.g. ``CurvedSlab``) are refused.
 
 Parallel divergence ("K2", by default only with centroid unknowns, see build_grid_data)
     K2: the flux-reconstructed conservative parallel divergence used by
@@ -1529,7 +1536,9 @@ class UnstructuredGrid:
         ``n_nodes`` (and, with ``dirichlet_walls``, the same wall nodes);
         their triangulations may differ (e.g. from :func:`gmsh_planes`)
     ycoords : array_like, shape (ny,)
-        y of the planes, uniformly spaced over the period ``Ly``
+        y of the planes, uniformly spaced over the period ``Ly`` (relative
+        1e-12: the maps and ``dy`` use exactly ``Ly/ny``), e.g.
+        ``np.linspace(0, Ly, ny, endpoint=False)``
     Ly : float
         Period (length) of the domain in y
     yperiodic : bool
@@ -1588,8 +1597,11 @@ class UnstructuredGrid:
         if ny > 1:
             # The maps trace one plane spacing (dy) to the next plane
             spacing = np.diff(np.append(self.ycoords, self.ycoords[0] + self.Ly))
-            if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0.0):
-                raise ValueError("The planes must be uniformly spaced in y")
+            if not np.allclose(spacing, spacing[0], rtol=1e-12, atol=0.0):
+                raise ValueError(
+                    "The planes must be uniformly spaced in y (relative "
+                    "tolerance 1e-12; the maps trace exactly Ly/ny)"
+                )
         if isinstance(self.poloidal, UnstructuredPoloidalGrid):
             self._planes = [self.poloidal] * ny
         else:
@@ -1790,12 +1802,9 @@ class UnstructuredGrid:
         return self._planes[j]
 
     def dy(self):
-        if self.ny == 1:
-            return np.array([self.Ly])
-        y = np.concatenate(
-            (self.ycoords - self.Ly, self.ycoords, self.ycoords + self.Ly)
-        )
-        return np.gradient(y)[self.ny : 2 * self.ny]
+        """Plane spacing ``Ly/ny``, the same for every plane (the planes are
+        uniform, see the class)"""
+        return np.full(self.ny, self.Ly / self.ny)
 
     def per_plane(self, a3d):
         """The per-plane node array ``(ny, n_nodes)`` of an array in the
@@ -1815,12 +1824,33 @@ class UnstructuredGrid:
 # Metric
 
 
+def _check_major_radius(grid, field):
+    """Refuse cylindrical fields whose major radius ``Rfunc`` is not R at
+    the unknowns (relative 1e-12)"""
+    if not is_cylindrical(field):
+        return
+    for j in range(grid.ny):
+        R, Z = grid.plane(j).dof[:, 0], grid.plane(j).dof[:, 1]
+        Rf = np.asarray(field.Rfunc(R, Z, grid.ycoords[j]), dtype=float)
+        if not np.allclose(Rf, R, rtol=1e-12, atol=0.0):
+            raise ValueError(
+                f"{type(field).__name__}: Rfunc(R, Z, y) differs from R on plane "
+                f"{j} (largest |Rfunc/R - 1| = {np.max(np.abs(Rf / R - 1)):.3g}). "
+                "Unstructured grids need cylindrical fields with the major "
+                "radius Rfunc = R at the nodes (the perpendicular operator and "
+                "dagp_us_volume weight by R); fields such as CurvedSlab are "
+                "not supported"
+            )
+
+
 def slab_metric(grid, field, maps):
     """Metric; see the module docstring.
 
-    Cartesian fields (Slab type): ``g_22 = (|B|/B_y)^2``. Cylindrical fields
-    (``Rfunc`` gives the major radius, y is the toroidal angle):
-    ``g_22 = (R |B|/B_y)^2``, as in :func:`zoidberg.zoidberg.get_metric`.
+    ``B_y = Byfunc`` (physical). Cartesian fields (Slab type):
+    ``g_22 = (|B|/B_y)^2``. Cylindrical fields (``Rfunc`` gives the major
+    radius, which must be R, y is the toroidal angle):
+    ``g_22 = (R |B|/B_y)^2``, the local form of
+    :func:`zoidberg.zoidberg.get_metric`. ``By``, ``By_cell_*`` = ``B_y``.
 
     Parameters
     ----------
@@ -1834,6 +1864,7 @@ def slab_metric(grid, field, maps):
     dict
         The metric variables of the grid file, each of shape ``(nx, ny, 1)``
     """
+    _check_major_radius(grid, field)
     ny, n = grid.ny, grid.n_nodes
     shape = grid.shape
     dy = grid.dy()
@@ -1841,27 +1872,26 @@ def slab_metric(grid, field, maps):
     cylindrical = is_cylindrical(field)
 
     def bfield(R, Z, y):
-        """|B| and B_y, with B_y divided by the major radius if cylindrical,
-        so that (|B|/B_y)^2 is g_22."""
-        By = field.Byfunc(R, Z, y)
-        if cylindrical:
-            By = By / field.Rfunc(R, Z, y)
-        return field.Bmag(R, Z, y), By
+        """|B|, B_y and b = B_y divided by the major radius if cylindrical
+        (B_y otherwise), so that (|B|/b)^2 is g_22."""
+        B_y = field.Byfunc(R, Z, y)
+        b = B_y / field.Rfunc(R, Z, y) if cylindrical else B_y
+        return field.Bmag(R, Z, y), B_y, b
 
     def bfield_planes(R, Z, y):
         """:func:`bfield` on every plane ``j`` at ``R[j], Z[j], y[j]``"""
-        Bm, Byj = np.zeros((ny, n)), np.zeros((ny, n))
+        Bm, B_y, b = np.zeros((ny, n)), np.zeros((ny, n)), np.zeros((ny, n))
         for j in range(ny):
-            Bm[j], Byj[j] = bfield(R[j], Z[j], y[j])
-        return Bm, Byj
+            Bm[j], B_y[j], b[j] = bfield(R[j], Z[j], y[j])
+        return Bm, B_y, b
 
-    R_dof = np.array([grid.plane(j).dof[:, 0] for j in range(ny)])
+    R_dof = [grid.plane(j).dof[:, 0] for j in range(ny)]
     Z_dof = [grid.plane(j).dof[:, 1] for j in range(ny)]
-    Bmag, By = bfield_planes(R_dof, Z_dof, grid.ycoords)
+    Bmag, B_y, b = bfield_planes(R_dof, Z_dof, grid.ycoords)
 
     ones = np.ones(shape)
     zeros = np.zeros(shape)
-    g_22 = grid.to3d((Bmag / By) ** 2)
+    g_22 = grid.to3d((Bmag / b) ** 2)
     metric = {
         "dy": grid.to3d(np.repeat(dy[:, None], n, axis=1)),
         "dz": ones.copy(),
@@ -1888,29 +1918,27 @@ def slab_metric(grid, field, maps):
     # volumes, in which dx*dz cancels; the dual-cell areas are in
     # dagp_us_volume.
     metric["dx"] = ones.copy()
-    metric["By"] = grid.to3d(By * (R_dof if cylindrical else 1.0))
+    metric["By"] = grid.to3d(B_y)
 
     # Staggered (half-step) quantities, as written by zoidberg.make_maps
     for name, post, sign in (
         ("forward", "_cell_yhigh", +1),
         ("backward", "_cell_ylow", -1),
     ):
-        Bh, Byh = bfield_planes(
+        Bh, B_yh, bh = bfield_planes(
             maps[f"{name}_half_R"],
             maps[f"{name}_half_Z"],
             grid.ycoords + 0.5 * sign * dy,
         )
-        # g_22 from B_y / R (as g_22 at the nodes); By_cell_* is B_y itself
-        metric[f"g_22{post}"] = grid.to3d((Bh / Byh) ** 2)
-        if cylindrical:
-            Byh = Byh * maps[f"{name}_half_R"]
-        metric[f"By{post}"] = grid.to3d(Byh)
+        # g_22 as at the nodes; By_cell_* is B_y itself
+        metric[f"g_22{post}"] = grid.to3d((Bh / bh) ** 2)
+        metric[f"By{post}"] = grid.to3d(B_yh)
 
     for name, sign in (("forward", +1), ("backward", -1)):
-        Bm, Byp = bfield_planes(
+        Bm, _, bp = bfield_planes(
             maps[f"{name}_R"], maps[f"{name}_Z"], grid.ycoords + sign * dy
         )
-        pg_22 = grid.to3d((Bm / Byp) ** 2)
+        pg_22 = grid.to3d((Bm / bp) ** 2)
         metric.update(
             {
                 f"{name}_g_11": ones.copy(),
@@ -2125,6 +2153,7 @@ def build_grid_data(
     """
     _common._require_fork(processes=processes, trace_processes=trace_processes)
     grid._check_placement()
+    _check_major_radius(grid, field)
     _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, _stacklevel + 1)
     maps = trace_maps(
         grid,
