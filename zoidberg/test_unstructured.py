@@ -14,6 +14,7 @@ from ._test_unstructured_helpers import (
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    needs_fork,
     periodic_slab,
     strip,
 )
@@ -670,6 +671,7 @@ def test_lsq_blocks_and_repeated_targets_identical():
     assert ref[5:] == blocked[5:]
 
 
+@needs_fork
 def test_parallel_planes_identical():
     # dagp_unstructured and the K2 traces with worker processes give the same
     # arrays

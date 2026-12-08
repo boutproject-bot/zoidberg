@@ -638,7 +638,8 @@ def dagp_unstructured(
     processes : int
         Compute the planes in that many worker processes (at most
         ``processes`` planes ahead of the assembly, so that memory stays
-        bounded); the result is the same as with one process
+        bounded); the result is the same as with one process.
+        ``processes > 1``: Linux (fork) only
     progress : bool
         Show a progress bar (``tqdm``, if installed) on stderr, one step
         per plane; it does not change the results

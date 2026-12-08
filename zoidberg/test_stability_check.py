@@ -13,6 +13,7 @@ import scipy.sparse as sp
 
 import zoidberg.unstructured as us
 import zoidberg.unstructured_perp as us_perp
+from zoidberg._test_unstructured_helpers import needs_fork
 
 TOL = 1e-10  # default stability_tol of _plane_dagp
 
@@ -356,7 +357,7 @@ def test_large_not_verified_stops_beta(monkeypatch):
     assert not [w for w in rec if "growing modes" in str(w.message)]
 
 
-@pytest.mark.parametrize("processes", [1, 2])
+@pytest.mark.parametrize("processes", [1, pytest.param(2, marks=needs_fork)])
 def test_unverified_planes_reported_in_stats(monkeypatch, processes):
     # Every ARPACK run fails (dense_limit forced to 0): the returned stats
     # say so (also through worker processes), max_re is NaN, not -inf, and

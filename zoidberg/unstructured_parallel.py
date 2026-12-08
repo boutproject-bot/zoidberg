@@ -161,7 +161,7 @@ def trace_maps(
         :func:`_trace_spans`; the integrator calls are the same as on one
         process), with a ``field_tracer`` one task per plane and direction
         (the same call as on one process). The results are identical to
-        those on one process
+        those on one process. ``processes > 1``: Linux (fork) only
     progress : bool
         Show a progress bar (``tqdm``, if installed) on stderr; it does not
         change the results
@@ -1378,7 +1378,7 @@ def k2_divergence(
     processes : int
         Worker processes, one plane pair at a time. Identical plane pairs
         (same meshes, legs and pulled-back vertices to 1e-12 node spacings)
-        are computed once
+        are computed once. ``processes > 1``: Linux (fork) only
     pullback : callable, optional
         ``pullback(R, Z, j, sign)``: exact map of points of plane
         ``j + sign`` to plane ``j`` (tests), instead of tracing with
@@ -1397,7 +1397,7 @@ def k2_divergence(
         one task per chunk of points that the tracer integrates together,
         with a ``field_tracer`` one task per plane and direction (as
         :func:`trace_maps`). The result does not depend on ``processes``
-        and ``trace_processes``
+        and ``trace_processes``. ``trace_processes > 1``: Linux (fork) only
     progress : bool
         Show progress bars (``tqdm``, if installed) on stderr; they do not
         change the results

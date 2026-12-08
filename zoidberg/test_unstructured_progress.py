@@ -7,7 +7,7 @@ import pytest
 
 from . import unstructured as us
 from . import unstructured_common as us_common
-from ._test_unstructured_helpers import _layout_grid, _TiltedSlab
+from ._test_unstructured_helpers import _layout_grid, _TiltedSlab, needs_fork
 
 
 class FakeBar:
@@ -76,6 +76,7 @@ def test_works_without_tqdm(monkeypatch):
     _assert_same(_build(progress=True), ref)
 
 
+@needs_fork
 def test_progress_in_worker_processes(monkeypatch):
     # The parent counts the finished tasks
     FakeBar.bars = []
@@ -112,6 +113,7 @@ def test_suite_has_no_bars_by_default():
     assert isinstance(us_common._progress(3, "x"), us_common._NoBar)
 
 
+@needs_fork
 def test_real_tqdm_no_monitor_thread_no_fork_warning(monkeypatch):
     import threading
     import warnings

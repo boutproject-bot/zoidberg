@@ -245,7 +245,6 @@ Sentinels
 """
 
 import itertools
-import multiprocessing
 import operator
 import warnings
 from concurrent.futures import as_completed
@@ -2117,7 +2116,8 @@ def build_grid_data(
         Number of worker processes for the field-line tracing of the maps
         (see :func:`trace_maps`) and the perpendicular operator of the
         planes (see :func:`dagp_unstructured`; each worker holds one plane,
-        about 0.3 GB for a 7000-node gmsh plane)
+        about 0.3 GB for a 7000-node gmsh plane). ``processes > 1``: Linux
+        (fork) only
     k2 : bool or "auto"
         True also computes the flux-reconstructed conservative parallel
         half-divergences ``k2_*`` (see :func:`k2_divergence`); False skips
@@ -2142,7 +2142,7 @@ def build_grid_data(
         ``trace_processes`` can be the number of cores while ``processes``
         (planes of the perpendicular operator and K2 plane pairs in memory
         at a time) stays small. The grid data do not depend on either
-        number
+        number. ``trace_processes > 1``: Linux (fork) only
     progress : bool
         Show progress bars (``tqdm``, if installed) on stderr for the
         tracing of the maps, the perpendicular operator and K2; they do not
@@ -2469,9 +2469,10 @@ def gmsh_planes(
         See :meth:`UnstructuredPoloidalGrid.from_gmsh`
     processes : int
         Number of worker processes (forked, like those of the field-line
-        tracing; not available without ``fork``), one plane per task, in
+        tracing), one plane per task, in
         the first meshing and in the re-meshing. The planes are identical
-        for any number of processes. ``1``: no process is created
+        for any number of processes. ``1``: no process is created.
+        ``processes > 1``: Linux (fork) only
     progress : bool
         Show progress bars (``tqdm``, if installed) on stderr for the first
         meshing and the re-meshing of the planes (no effect on the result)
@@ -2486,11 +2487,8 @@ def gmsh_planes(
     processes = operator.index(processes)
     if processes < 1:
         raise ValueError(f"processes must be at least 1, not {processes}")
-    if processes > 1 and "fork" not in multiprocessing.get_all_start_methods():
-        raise ValueError(
-            "gmsh_planes with processes > 1 needs the 'fork' start method, which "
-            "this platform does not have: use processes=1"
-        )
+    if processes > 1:
+        _common._require_fork()
     if inners is None:
         inners = [None] * ny
     outer_size = mesh_size if wall_size is None else wall_size

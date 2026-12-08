@@ -13,6 +13,7 @@ from ._test_unstructured_helpers import (
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    needs_fork,
     periodic_slab,
 )
 
@@ -496,7 +497,7 @@ def test_same_plane_only_for_identical_data():
     assert us_perp._same_data(nan, nan.copy())
 
 
-@pytest.mark.parametrize("processes", [1, 2])
+@pytest.mark.parametrize("processes", [1, pytest.param(2, marks=needs_fork)])
 def test_dagp_once_for_identical_planes(monkeypatch, processes):
     # Planes with identical data are computed once (also separate objects,
     # as from gmsh_planes), other planes separately, also if they differ by

@@ -84,13 +84,34 @@ def _drop_trees(pol):
             delattr(pol, attr)
 
 
+def _fork_supported():
+    """Whether worker pools can be used: the ``fork`` start method exists and
+    the platform is Linux (``fork`` is not safe on macOS)."""
+    import multiprocessing
+    import sys
+
+    return sys.platform.startswith("linux") and (
+        "fork" in multiprocessing.get_all_start_methods()
+    )
+
+
+def _require_fork():
+    """Raise ``RuntimeError`` unless worker processes can be forked."""
+    if not _fork_supported():
+        raise RuntimeError(
+            "processes > 1 needs the 'fork' start method (Linux); use processes=1"
+        )
+
+
 def _fork_pool(processes):
     """A pool of ``processes`` forked worker processes. They inherit the
     data of this process as it is when the first task is submitted, so
-    that e.g. a field-line tracer need not be pickled."""
+    that e.g. a field-line tracer need not be pickled. Raises
+    ``RuntimeError`` where ``fork`` cannot be used (not Linux)."""
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
 
+    _require_fork()
     return ProcessPoolExecutor(
         max_workers=processes, mp_context=multiprocessing.get_context("fork")
     )

@@ -3,6 +3,8 @@
 import numpy as np
 import pytest
 
+from ._test_unstructured_helpers import needs_fork
+
 
 def _bits(a):
     a = np.asarray(a, dtype=float)
@@ -79,6 +81,7 @@ def test_geqdsk_field_bitwise(geqdsk_field):
         )
 
 
+@needs_fork
 def test_trace_maps_processes_bitwise():
     """trace_maps with worker processes gives the same bits as on one
     process (more than 1000 nodes per plane, so that the tracer chunks)"""

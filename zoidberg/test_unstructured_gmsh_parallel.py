@@ -15,7 +15,7 @@ import pytest
 
 from . import unstructured as us
 from . import unstructured_common as us_common
-from ._test_unstructured_helpers import _curved_annulus
+from ._test_unstructured_helpers import _curved_annulus, needs_fork
 from .test_unstructured_gmsh_nodes import INNER, KW, _circle, _tongue_outer
 
 pytest.importorskip("gmsh")
@@ -53,6 +53,7 @@ def gmsh_calls(monkeypatch):
     return calls
 
 
+@needs_fork
 def test_processes_identical(gmsh_calls):
     outers, inners = _annuli()
     serial = us.gmsh_planes(outers, inners, mesh_size=H, progress=False)
@@ -82,6 +83,7 @@ def test_processes_one_creates_no_process(monkeypatch):
     us.gmsh_planes(outers, inners, mesh_size=H, processes=1, progress=False)
 
 
+@needs_fork
 def test_tongue_fallback_in_worker(gmsh_calls):
     # The tongue (see test_unstructured_gmsh_nodes) next to a plane that
     # needs more nodes: the re-meshing of the tongue plane uses the
@@ -97,6 +99,7 @@ def test_tongue_fallback_in_worker(gmsh_calls):
     assert len({p.n_nodes for p in two}) == 1
 
 
+@needs_fork
 def test_forced_fallback_runs_in_worker(monkeypatch, tmp_path):
     # Whatever gmsh does: the Delaunay re-meshing returns one node too many,
     # the fallback (algorithm 3) is called, in a worker process
@@ -141,7 +144,7 @@ def _raising_mesh(monkeypatch, outers, bad, exc):
     monkeypatch.setattr(us, "_gmsh_mesh", wrapper)
 
 
-@pytest.mark.parametrize("processes", [1, 2])
+@pytest.mark.parametrize("processes", [1, pytest.param(2, marks=needs_fork)])
 def test_worker_error_names_plane(monkeypatch, processes):
     outers, inners = _annuli()
     _raising_mesh(monkeypatch, outers, 3, RuntimeError("gmsh broke"))
@@ -153,6 +156,7 @@ def test_worker_error_names_plane(monkeypatch, processes):
     assert multiprocessing.active_children() == []
 
 
+@needs_fork
 def test_worker_dies_names_unfinished_planes(monkeypatch):
     outers, inners = _annuli()
     parent = os.getpid()
@@ -197,6 +201,7 @@ class _Bar:
         self.close()
 
 
+@needs_fork
 def test_progress_counts_planes_in_parent(monkeypatch, capfd):
     outers, inners = _annuli()
     _Bar.bars = []
@@ -222,6 +227,7 @@ def test_processes_validation(processes):
         us.gmsh_planes(outers, inners, mesh_size=H, processes=processes)
 
 
+@needs_fork
 def test_processes_numpy_int_accepted():
     outers, inners = _annuli((0.0, 0.05))
     a = us.gmsh_planes(outers, inners, mesh_size=H, progress=False)
@@ -234,7 +240,7 @@ def test_processes_numpy_int_accepted():
 def test_no_fork_is_a_clear_error(monkeypatch):
     monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: ["spawn"])
     outers, inners = _annuli((0.0, 0.05))
-    with pytest.raises(ValueError, match="fork"):
+    with pytest.raises(RuntimeError, match="fork"):
         us.gmsh_planes(outers, inners, mesh_size=H, processes=2)
     # one process never forks
     us.gmsh_planes(outers, inners, mesh_size=H, processes=1, progress=False)

@@ -40,6 +40,10 @@ for walls that are flux surfaces keep the defaults (`near_wall_hits` would
 create artificial wall hits and costs about 3x). With `map_walls=True`, K2
 deposits only about half of the side-wall parallel flux into the wall nodes.
 
+`processes > 1` (worker processes for meshing, field-line tracing and the
+operators; the arguments `processes` and `trace_processes`): Linux (fork)
+only. Elsewhere use `processes=1`; a `RuntimeError` is raised otherwise.
+
 For a jittered slab use `us.UnstructuredPoloidalGrid.slab(nR, nZ, Lx, Lz)`
 as `poloidal` instead. The grid-file contract (variables and numbering) is
 documented in the docstring of `zoidberg/unstructured.py`.

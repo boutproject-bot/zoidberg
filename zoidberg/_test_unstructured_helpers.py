@@ -1,9 +1,11 @@
 """Helpers shared by the tests of the unstructured-grid modules."""
 
 import numpy as np
+import pytest
 
 from . import field as zbfield
 from . import unstructured as us
+from . import unstructured_common as _us_common
 
 
 def periodic_slab(n=12, jitter=0.2, seed=3):
@@ -95,3 +97,9 @@ def _layout_grid(multiple_of=4, dirichlet_walls=True, **kwargs):
         multiple_of=multiple_of,
         **kwargs,
     )
+
+
+needs_fork = pytest.mark.skipif(
+    not _us_common._fork_supported(),
+    reason="processes > 1 needs the 'fork' start method (Linux)",
+)

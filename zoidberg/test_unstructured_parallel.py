@@ -10,12 +10,14 @@ import pytest
 from . import field as zbfield
 from . import fieldtracer
 from . import unstructured as us
+from . import unstructured_common as us_common
 from . import unstructured_parallel as us_par
 from ._test_unstructured_helpers import (
     _csr_from,
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    needs_fork,
     strip,
 )
 
@@ -1065,6 +1067,7 @@ def _spiral_grid(centroid_dofs=False, **kwargs):
         )
 
 
+@needs_fork
 def test_field_tracer_is_used():
     # Interior legs: from the evolving columns 1..NK-1 one column out (in),
     # except the last (first) evolving column, whose lines hit the wall
@@ -1194,6 +1197,24 @@ def test_trace_spans_same_bits():
     assert np.concatenate(parts, axis=1).tobytes() == whole.tobytes()
 
 
+@pytest.mark.parametrize(
+    "methods, platform",
+    [(["spawn"], "linux"), (["fork", "spawn"], "darwin"), (["spawn"], "win32")],
+)
+def test_fork_pool_refuses_without_fork(monkeypatch, methods, platform):
+    # processes > 1 needs the "fork" start method on Linux: a clear error
+    # elsewhere, from the one place that creates worker pools
+    import multiprocessing
+    import sys
+
+    monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: methods)
+    monkeypatch.setattr(sys, "platform", platform)
+    with pytest.raises(
+        RuntimeError, match=r"'fork' start method \(Linux\).*processes=1"
+    ):
+        us_common._fork_pool(2)
+
+
 @pytest.fixture
 def pool_sizes(monkeypatch):
     """max_workers of every worker pool created, in order"""
@@ -1210,6 +1231,7 @@ def pool_sizes(monkeypatch):
     return sizes
 
 
+@needs_fork
 def test_trace_maps_chunks_in_processes(pool_sizes, monkeypatch):
     # More than 2000 nodes per plane: the chunks of a plane are traced in
     # separate tasks, with the same bits as on one process
@@ -1246,6 +1268,7 @@ def _trace_processes_grid(**kwargs):
     )[1]
 
 
+@needs_fork
 def test_trace_processes(pool_sizes, monkeypatch):
     # trace_processes: the workers of the tracing (maps, K2), separate from
     # processes (dagp planes, K2 plane pairs); default: processes. The data
@@ -1280,6 +1303,7 @@ def test_trace_processes(pool_sizes, monkeypatch):
             assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), (kwargs, key)
 
 
+@needs_fork
 def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
     # A custom tracer is called once per plane and direction, also in the
     # trace workers (which inherit it): identical grids
@@ -1308,6 +1332,7 @@ def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
         np.testing.assert_array_equal(np.asarray(data[key]), np.asarray(ref[key]))
 
 
+@needs_fork
 def test_trace_processes_many_chunks(monkeypatch):
     # K2 traces in 4 chunks per plane and direction, in 3 workers: the
     # chunks are put together in order
@@ -1360,6 +1385,7 @@ def test_concatenated_results_releases_tasks():
         assert np.all(o[:, :3] == 10.0 * item) and np.all(o[:, 3:] == 10.0 * item + 1)
 
 
+@needs_fork
 def test_k2_pullback_is_not_traced_in_workers(pool_sizes):
     # With a pullback the traces are not computed (also not in trace
     # workers): a pullback that calls the tracer gives the traced matrices
