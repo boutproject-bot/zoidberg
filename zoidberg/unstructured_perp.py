@@ -86,14 +86,14 @@ def _arpack_maxiter(n):
     return max(KRYLOV_MAXITER, n // ARPACK_ROWS_PER_RESTART)
 
 
-def _arpack_max_re(L, scale, maxiter=None, retry_ncv=None):
+def _arpack_max_re(L, scale):
     """Largest real part of the 6 rightmost eigenvalues (ARPACK, "LR") of
     ``L`` relative to ``scale``, for planes with more than dense_limit rows
     (dense eigenvalues are too expensive there). One run from a fixed start
-    vector, at most ``maxiter`` restarts (default :func:`_arpack_maxiter`).
+    vector, at most :func:`_arpack_maxiter` restarts.
     If it does not converge fully (or gives fewer than 6 finite values) it
-    is retried once, from another fixed start vector with ``retry_ncv``
-    Lanczos vectors (default :data:`ARPACK_RETRY_NCV`) and about as many
+    is retried once, from another fixed start vector with
+    :data:`ARPACK_RETRY_NCV` Lanczos vectors and about as many
     matrix-vector products. Partly converged values are never used: they
     can miss the rightmost eigenvalue. None unless a run converges
     fully. Not a proof: a converged run can also miss the rightmost
@@ -102,11 +102,8 @@ def _arpack_max_re(L, scale, maxiter=None, retry_ncv=None):
     from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigs
 
     n = L.shape[0]
-    if maxiter is None:
-        maxiter = _arpack_maxiter(n)
-    if retry_ncv is None:
-        retry_ncv = ARPACK_RETRY_NCV
-    retry_ncv = min(retry_ncv, n)
+    maxiter = _arpack_maxiter(n)
+    retry_ncv = min(ARPACK_RETRY_NCV, n)
     # products per restart: ncv - k (14 with the default ncv = 20)
     retry_maxiter = max(1, maxiter * 14 // max(retry_ncv - 6, 14))
     rng = np.random.default_rng(20261201)
@@ -277,7 +274,6 @@ def _plane_dagp(
     stability_tol=1e-10,
     cylindrical=False,
     value_order=None,
-    value_extra=4,
     evolving=None,
     perp_walls=True,
     plane=None,
@@ -536,7 +532,7 @@ def _plane_dagp(
         fit = iso.lsq_weights(
             pts,
             order=value_order,
-            extra=min(value_extra, max(pol.n_nodes - num_coefs(value_order), 0)),
+            extra=min(4, max(pol.n_nodes - num_coefs(value_order), 0)),  # 4 extra
             snap_tol=None,
             strict=strict,
         )

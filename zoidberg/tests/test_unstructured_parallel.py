@@ -1425,7 +1425,7 @@ def test_concatenated_results_releases_tasks():
             f.set_result(a)
             futures[-1].append(f)
     del a, f
-    out = us_par._concatenated_results(futures, axis=1)
+    out = us_par._concatenated_results(futures)
     assert futures == [] and all(r() is None for r in alive)
     assert [o.shape for o in out] == [(2, 7, 2)] * 3
     for item, o in enumerate(out):
