@@ -1091,12 +1091,12 @@ def _parent_triangles(tri):
     return np.stack([tri[:N, 0], tri[N : 2 * N, 1], tri[2 * N : 3 * N, 2]], 1)
 
 
-def _k2_pull_back(grid, pairs, trace, pullback, refine, processes, progress=True):
+def _k2_pull_back(grid, pairs, trace, refine, processes, progress=True):
     """Pull the destination dual triangles of every pair back to its source
     plane.
 
     ``trace`` = (tracer, rtol) traces the vertices, in ``processes`` worker
-    processes, unless ``pullback`` maps them. ``refine``:
+    processes. ``refine``:
     see :func:`k2_divergence`.
 
     Returns ``(pulled, levels, max_dev)``: for each pair the triangles
@@ -1117,7 +1117,7 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, processes, progress=True
     traced = [None] * len(pairs)
     spans = []
     pooled = False
-    if processes > 1 and pullback is None:
+    if processes > 1:
         spans = [
             _trace_spans(
                 trace[0], len(_k2_dest_triangles(grid.plane(p.jd), levels, cache)[2])
@@ -1143,9 +1143,7 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, processes, progress=True
             td, od, verts, inv = _k2_dest_triangles(dst, levels, cache)
             end = traced[it]
             traced[it] = None  # (not needed again: not kept for the pair stage)
-            if end is None and pullback is not None:
-                end = np.column_stack(pullback(verts[:, 0], verts[:, 1], p.j, p.sign))
-            elif end is None:
+            if end is None:
                 y0 = grid.ycoords[p.j] + p.sign * dy[p.j]
                 (end,) = _trace_task(verts, [y0, grid.ycoords[p.j]], trace)
             disp = end - verts
@@ -1287,7 +1285,6 @@ def k2_divergence(
     tube_volume="auto",
     rtol=1e-10,
     processes=1,
-    pullback=None,
     map_walls=True,
     field_tracer=None,
     trace_processes=None,
@@ -1382,16 +1379,12 @@ def k2_divergence(
         Worker processes, one plane pair at a time. Identical plane pairs
         (same meshes, legs and pulled-back vertices to 1e-12 node spacings)
         are computed once. ``processes > 1``: Linux (fork) only
-    pullback : callable, optional
-        ``pullback(R, Z, j, sign)``: exact map of points of plane
-        ``j + sign`` to plane ``j`` (tests), instead of tracing with
-        ``rtol``
     map_walls : bool
         False (as for :func:`som_weights`): the parts of the tubes over
         wall-node cells go to the landing cell instead, so that the flux
         stays in the evolving cells
     field_tracer : object, optional
-        The tracer used without ``pullback`` (``None``:
+        The field-line tracer (``None``:
         ``fieldtracer.FieldTracer(field)``; the interface as for
         :func:`trace_maps`, here with ``ycoords = [y0, y1]``)
     trace_processes : int, optional
@@ -1418,12 +1411,8 @@ def k2_divergence(
     if order not in (0, 1, 2):
         raise ValueError("k2 order must be 0, 1 or 2")
     total_cells = int(data["total_cells"])
-    trace = None
-    if pullback is None:
-        tracer = (
-            fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
-        )
-        trace = (tracer, rtol)
+    tracer = fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
+    trace = (tracer, rtol)
     if trace_processes is None:
         trace_processes = processes
     dl_cell, dV_cell = _k2_cell_metric(data)
@@ -1436,7 +1425,7 @@ def k2_divergence(
     pairs = _k2_pairs(grid, maps)
     t_trace = time.time()
     pulled, levels, max_dev = _k2_pull_back(
-        grid, pairs, trace, pullback, refine, trace_processes, progress
+        grid, pairs, trace, refine, trace_processes, progress
     )
     t_trace = time.time() - t_trace
 

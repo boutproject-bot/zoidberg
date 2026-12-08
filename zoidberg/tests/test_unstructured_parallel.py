@@ -1430,33 +1430,3 @@ def test_concatenated_results_releases_tasks():
     assert [o.shape for o in out] == [(2, 7, 2)] * 3
     for item, o in enumerate(out):
         assert np.all(o[:, :3] == 10.0 * item) and np.all(o[:, 3:] == 10.0 * item + 1)
-
-
-@needs_fork
-def test_k2_pullback_is_not_traced_in_workers(pool_sizes):
-    # With a pullback the traces are not computed (also not in trace
-    # workers): a pullback that calls the tracer gives the traced matrices
-    grid, field = us.family_grid("bout_mms", 8)
-    data, _ = us.build_grid_data(grid, field, k2=False)
-    maps = us.trace_maps(grid, field)
-    ref, _ = us.k2_divergence(grid, field, maps, data)
-    tracer = fieldtracer.FieldTracer(field)
-    dy = grid.dy()
-    calls = []
-
-    def pullback(R, Z, j, sign):
-        calls.append((j, sign))
-        y0 = grid.ycoords[j] + sign * dy[j]
-        (end,) = us_par._trace_task(
-            np.column_stack([R, Z]), [y0, grid.ycoords[j]], (tracer, 1e-10)
-        )
-        return end[:, 0], end[:, 1]
-
-    k2, _ = us.k2_divergence(
-        grid, field, maps, data, pullback=pullback, trace_processes=2
-    )
-    assert pool_sizes == []
-    assert sorted(calls) == sorted((j, s) for j in range(grid.ny) for s in (1, -1))
-    assert k2.keys() == ref.keys()
-    for key in ref:
-        np.testing.assert_array_equal(np.asarray(k2[key]), np.asarray(ref[key]))
