@@ -324,10 +324,19 @@ def _morton_order(R, Z, bits=16):
     return np.argsort(key, kind="stable")
 
 
+def _segment_lengths(c):
+    """Segment lengths of the closed polygon through the points ``c[:, 2]``."""
+    return np.hypot(*np.diff(np.vstack([c, c[:1]]), axis=0).T)
+
+
 def _curve_length(c):
     """Length of the closed polygon through the points ``c[:, 2]``."""
-    d = np.diff(np.vstack([c, c[:1]]), axis=0)
-    return float(np.sum(np.hypot(d[:, 0], d[:, 1])))
+    return float(np.sum(_segment_lengths(c)))
+
+
+def _wall_count(curves, h):
+    """Number of wall nodes of spacing ``h`` on the longest of ``curves``."""
+    return int(np.ceil(max(_curve_length(c) for c in curves) / h))
 
 
 def _merge_close_points(pts, tol):
@@ -345,7 +354,7 @@ def _merge_close_points(pts, tol):
 def _segment_counts(pts, n):
     """Nodes per segment of the closed polygon ``pts`` (proportional to the
     segment lengths, at least one each), ``n`` in total."""
-    seg = np.hypot(*np.diff(np.vstack([pts, pts[:1]]), axis=0).T)
+    seg = _segment_lengths(pts)
     if n < len(seg):
         raise ValueError(f"{n} wall nodes for a polygon with {len(seg)} segments")
     share = n * seg / seg.sum()
@@ -632,7 +641,7 @@ class UnstructuredPoloidalGrid:
         counts = [n_outer, n_inner][: len(loops)]
         sizes = [mesh_size if wall_size is None else wall_size, mesh_size]
         counts = [
-            int(np.ceil(_curve_length(c) / h)) if n is None else int(n)
+            _wall_count([c], h) if n is None else int(n)
             for c, n, h in zip(loops, counts, sizes)
         ]
         if polygon:
@@ -2439,10 +2448,8 @@ def gmsh_planes(
     if inners is None:
         inners = [None] * ny
     outer_size = mesh_size if wall_size is None else wall_size
-    n_outer = int(np.ceil(max(_curve_length(c) for c in outers) / outer_size))
-    n_inner = None
-    if inners[0] is not None:
-        n_inner = int(np.ceil(max(_curve_length(c) for c in inners) / mesh_size))
+    n_outer = _wall_count(outers, outer_size)
+    n_inner = None if inners[0] is None else _wall_count(inners, mesh_size)
     kw = {"mesh_size": mesh_size, "n_outer": n_outer, "n_inner": n_inner}
     kw.update(wall_size=wall_size, wall_distance=wall_distance, polygon=polygon)
     jobs = {j: (o, i, None, None) for j, (o, i) in enumerate(zip(outers, inners))}
