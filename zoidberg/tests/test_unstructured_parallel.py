@@ -610,7 +610,7 @@ def test_k2_variables_in_grid_file(tmp_path):
     from boututils.datafile import DataFile
 
     with DataFile(str(tmp_path / "g.nc")) as f:
-        assert "k2_order" not in f.keys()  # no longer written
+        assert "k2_order" not in list(f.keys())  # no longer written
         assert int(f["k2_version"]) == us_par.K2_VERSION
         nc, nl = int(f["total_cells"]), int(f["n_forward_legs"])
         for name in ("forward", "backward"):

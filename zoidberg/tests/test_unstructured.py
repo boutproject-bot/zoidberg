@@ -212,7 +212,8 @@ def test_contract_variables_finite(tmp_path):
         assert int(f["unstructured"]) == 1
         assert int(f["unstructured_version"]) == us.UNSTRUCTURED_VERSION == 2
         # Not part of the contract (no reader): not written
-        assert "n_nodes" not in f.keys() and "k2_order" not in f.keys()
+        keys = list(f.keys())
+        assert "n_nodes" not in keys and "k2_order" not in keys
 
 
 _UPWIND_FLOW_PREFIXES = (
@@ -233,7 +234,7 @@ def test_upwinding_and_flows_written_on_request(tmp_path):
     _, base, _ = us.make_test_grid("bout_mms", 8, filename=path, k2=False)
     assert not [k for k in base if k.startswith(_UPWIND_FLOW_PREFIXES)]
     with DataFile(path) as f:
-        assert not [k for k in f.keys() if k.startswith(_UPWIND_FLOW_PREFIXES)]
+        assert not [k for k in list(f.keys()) if k.startswith(_UPWIND_FLOW_PREFIXES)]
     for options, prefixes in (
         ({"upwinding": True}, ("dagp_us_left_", "dagp_us_right_")),
         ({"flows": True}, ("dagp_us_flowR_", "dagp_us_flowZ_")),
@@ -697,7 +698,7 @@ def test_add_k2_to_file(tmp_path):
         us.add_k2_to_file(path, grid, field, order=order)
         _, ref, _ = us.make_test_grid("bout_mms", 8, k2_order=order, k2=True)
         with DataFile(path) as f:
-            assert "k2_order" not in f.keys()  # no longer written
+            assert "k2_order" not in list(f.keys())  # no longer written
             for d in ("forward", "backward"):
                 for part in ("rows", "columns", "weights"):
                     key = f"k2_{d}_{part}"
