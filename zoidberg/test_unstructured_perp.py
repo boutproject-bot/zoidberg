@@ -809,7 +809,7 @@ def test_stabilisation_check_only_kept_faces():
     us_perp._check_two_point(d_dot_s, face, evolving, perp_walls=True)
     with pytest.raises(ValueError, match="face 0 between nodes 0 and 1"):
         us_perp._check_two_point(d_dot_s, face, np.ones(3, bool), perp_walls=True)
-    with pytest.raises(ValueError, match="d . S = nan"):
+    with pytest.raises(ValueError, match="d . S is NaN"):
         us_perp._check_two_point(
             np.array([1.0, np.nan]), face, evolving, perp_walls=True
         )

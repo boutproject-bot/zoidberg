@@ -152,8 +152,9 @@ def _check_two_point(d_dot_s, f, evolving, perp_walls, plane=None):
     if bad.size:
         k = bad[0]
         where = "" if plane is None else f"plane {plane}, "
+        value = "is NaN" if np.isnan(d_dot_s[k]) else f"= {d_dot_s[k]:.3g} <= 0"
         raise ValueError(
-            f"Stabilisation: d . S = {d_dot_s[k]:.3g} <= 0 ({where}face {k} "
+            f"Stabilisation: d . S {value} ({where}face {k} "
             f"between nodes {f['i'][k]} and {f['j'][k]}; {bad.size} such "
             f"faces): the unknowns of a face (d: their difference, S: the "
             f"face normal) are not on either side of it. Use a finer or "
@@ -759,7 +760,11 @@ def dagp_unstructured(
     regions, or flux-limited transport) are not covered by the check.
     Before using the operator for such terms, compute the largest real
     part of the eigenvalues of ``D A G`` for representative a (as the check
-    does for a = 1, see ``_max_real_eigenvalue``). In the flux-limited
+    does for a = 1, see ``_max_real_eigenvalue``). With upwinding, the
+    face value of a is taken from the upwind side (``dagp_us_left`` /
+    ``dagp_us_right``, chosen by the sign of ``S . grad f``), so ``A``
+    then depends on f, and the eigenvalue check for representative a does
+    not cover that case either. In the flux-limited
     (free-streaming) regime such transport behaves like advection at the
     thermal speed; the beta stabilisation does not replace an upwind or
     Lax-type penalty there.
