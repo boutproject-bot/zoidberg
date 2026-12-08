@@ -266,12 +266,7 @@ from .unstructured_common import (
     is_cylindrical,
     num_coefs,
 )
-from .unstructured_parallel import (
-    _tri_area_signed,
-    k2_divergence,
-    som_weights,
-    trace_maps,
-)
+from .unstructured_parallel import k2_divergence, som_weights, trace_maps
 from .unstructured_perp import dagp_unstructured
 
 # Largest condition number of an accepted least-squares fit
@@ -672,7 +667,7 @@ class UnstructuredPoloidalGrid:
             on_wall = np.zeros(len(pts), dtype=bool)
             on_wall[np.concatenate(wall_nodes)] = True
             P = pts[tri]
-            area = np.abs(_tri_area_signed(P))
+            area = np.abs(_common._tri_area_signed(P))
             largest = np.argsort(area, kind="stable")[::-1][: n_nodes - len(pts)]
             embed = np.vstack([pts[~on_wall], P[largest].mean(axis=1)])
             pts, tri, wall_nodes = _gmsh_mesh(
@@ -906,7 +901,7 @@ class UnstructuredPoloidalGrid:
         return pts[:, :1, :] + rel
 
     def _total_area(self):
-        return np.sum(np.abs(_tri_area_signed(self._unwrapped_triangles())))
+        return np.sum(np.abs(_common._tri_area_signed(self._unwrapped_triangles())))
 
     # ------------------------------------------------------------------
     # Dual mesh
@@ -1047,7 +1042,7 @@ class UnstructuredPoloidalGrid:
         return it
 
     def _check_orientation(self):
-        area = _tri_area_signed(self._unwrapped_triangles())
+        area = _common._tri_area_signed(self._unwrapped_triangles())
         if not (np.all(area > 0) or np.all(area < 0)):
             raise ValueError("Triangulation became tangled")
 

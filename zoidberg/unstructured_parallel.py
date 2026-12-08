@@ -31,6 +31,7 @@ from .unstructured_common import (
     _progress,
     _reduced_extra,
     _require_fork,
+    _tri_area_signed,
     is_cylindrical,
     num_coefs,
 )
@@ -449,13 +450,6 @@ K2_VERSION = 1
 K2_MAX_COND = 1e6
 # Tolerance of refine="auto" of k2_divergence, in node spacings
 K2_REFINE_TOL = 1e-3
-
-
-def _tri_area_signed(t):
-    """Signed areas of triangles ``t[..., 3, 2]``."""
-    a = t[..., 1, :] - t[..., 0, :]
-    b = t[..., 2, :] - t[..., 0, :]
-    return 0.5 * (a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0])
 
 
 def _dual_triangles(pol):

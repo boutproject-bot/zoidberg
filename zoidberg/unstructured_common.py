@@ -143,6 +143,13 @@ def _fork_pool(processes):
     )
 
 
+def _tri_area_signed(t):
+    """Signed areas of triangles ``t[..., 3, 2]``."""
+    a = t[..., 1, :] - t[..., 0, :]
+    b = t[..., 2, :] - t[..., 0, :]
+    return 0.5 * (a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0])
+
+
 def _csr(n_rows, row_idx, col_idx, vals):
     """CSR arrays ``(ptr, cols, vals)`` of the entries ``vals`` at
     ``(row_idx, col_idx)``, with sorted, unique columns in each row.
