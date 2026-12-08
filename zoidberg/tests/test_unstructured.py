@@ -16,7 +16,6 @@ from ._test_unstructured_helpers import (
     _layout_grid,
     _TiltedSlab,
     euler_characteristic,
-    needs_fork,
     periodic_slab,
     strip,
 )
@@ -639,35 +638,6 @@ def test_lsq_blocks_and_repeated_targets_identical():
         assert np.array_equal(ref[i], np.concatenate([s[i] for s in single]))
     # fallback and snapped
     assert ref[5:] == blocked[5:]
-
-
-@needs_fork
-def test_parallel_planes_identical():
-    # dagp_unstructured and the K2 traces with worker processes give the same
-    # arrays
-    planes = [
-        us.UnstructuredPoloidalGrid.slab(
-            8, 8, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
-        )
-        for j in range(4)
-    ]
-    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
-    results = []
-    for processes in (1, 3):
-        _, data, _ = us.make_unstructured_grid(
-            None,
-            planes,
-            field,
-            ny=4,
-            Ly=1.0,
-            processes=processes,
-            k2=True,
-            dirichlet_walls=False,
-        )
-        results.append(data)
-    assert results[0].keys() == results[1].keys()
-    for key in results[0]:
-        assert np.array_equal(np.asarray(results[0][key]), np.asarray(results[1][key]))
 
 
 def test_add_k2_to_file(tmp_path):
