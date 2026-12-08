@@ -269,6 +269,12 @@ from .unstructured_common import (
 from .unstructured_parallel import k2_divergence, som_weights, trace_maps
 from .unstructured_perp import dagp_unstructured
 
+# Largest condition number of an accepted least-squares fit
+# (UnstructuredPoloidalGrid.lsq_weights). An ill-conditioned stencil (e.g.
+# next to a wall, where the nearest nodes span too few layers) first grows
+# to k0 + 6 and k0 + 14 nodes, then drops in order
+LSQ_MAX_COND = 1e8
+
 
 class Stencil(NamedTuple):
     """Least-squares stencils of ``m`` target points, see
@@ -1115,7 +1121,6 @@ class UnstructuredPoloidalGrid:
         extra=4,
         gradient=False,
         snap_tol=1e-10,
-        max_cond=1e8,
         strict=False,
         weight_power=0.0,
         eval_offsets=None,
@@ -1142,13 +1147,11 @@ class UnstructuredPoloidalGrid:
         snap_tol : float or None
             A target within ``snap_tol`` (scaled distance) of a node gets
             the injection from that node as its value weights
-        max_cond : float
-            Largest condition number of an accepted fit. An
-            ill-conditioned stencil (e.g. next to a wall, where the nearest
-            nodes span too few layers) first grows to ``k0 + 6`` and
-            ``k0 + 14`` nodes, then drops in order
         strict : bool
-            ``ValueError`` instead of a fit of lower order
+            ``ValueError`` instead of a fit of lower order (an
+            ill-conditioned fit, condition number above
+            :data:`LSQ_MAX_COND`, first grows to ``k0 + 6`` and ``k0 + 14``
+            nodes, then drops in order)
         weight_power : float
             Weight ``(r0 / max(r, r0))**weight_power`` of the nodes in the
             fit, with r the scaled distance and r0 the larger of the
@@ -1202,7 +1205,6 @@ class UnstructuredPoloidalGrid:
                 order=order,
                 extra=extra,
                 snap_tol=snap_tol,
-                max_cond=max_cond,
                 strict=strict,
                 weight_power=weight_power,
                 nodes=nodes,
@@ -1239,7 +1241,6 @@ class UnstructuredPoloidalGrid:
         order,
         extra,
         snap_tol,
-        max_cond,
         strict,
         weight_power,
         nodes,
@@ -1305,7 +1306,7 @@ class UnstructuredPoloidalGrid:
             su, sv, svt = np.linalg.svd(V, full_matrices=False)
             cond = sv[:, 0] / np.maximum(sv[:, -1], 1e-300)
             last = attempt == len(attempts) - 1
-            good = (cond <= max_cond) | last
+            good = (cond <= LSQ_MAX_COND) | last
             if p < order and np.any(good) and strict:
                 raise ValueError(
                     f"{np.sum(good)} stencils ill-conditioned at order {order} "
