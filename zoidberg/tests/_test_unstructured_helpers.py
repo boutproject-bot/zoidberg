@@ -8,7 +8,7 @@ from .. import unstructured as us
 from .. import unstructured_common as _us_common
 
 
-def periodic_slab(n=12, jitter=0.2, seed=3):
+def periodic_slab(n=12, jitter=0.2, seed=3, **kwargs):
     return us.UnstructuredPoloidalGrid.slab(
         n,
         n,
@@ -21,6 +21,7 @@ def periodic_slab(n=12, jitter=0.2, seed=3):
         periodic_R=True,
         periodic_Z=True,
         seed=seed,
+        **kwargs,
     )
 
 

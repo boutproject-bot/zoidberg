@@ -232,30 +232,18 @@ def _plane_laplacian_error(pol):
     return np.sqrt(np.mean((res - ex) ** 2))
 
 
+def _unrelaxed_mesh(n):
+    return periodic_slab(n, seed=5 + n, relax=False)
+
+
 def test_centroid_dofs_unrelaxed_order():
     # On an unrelaxed irregular mesh node unknowns give a first-order
-    # truncation error; unknowns at the dual-cell centroids give second order
-    def mesh(n, centroid):
-        pol = us.UnstructuredPoloidalGrid.slab(
-            n,
-            n,
-            1.0,
-            1.0,
-            jitter=0.2,
-            jitter_dirs="rz",
-            periodic_R=True,
-            periodic_Z=True,
-            seed=5 + n,
-            relax=False,
-        )
-        return pol.use_centroid_dofs(centroid)
-
-    ns = (24, 48)
-    for centroid, lo, hi in ((True, 1.9, 3.0), (False, 0.5, 1.5)):
-        errs = [_plane_laplacian_error(mesh(n, centroid)) for n in ns]
-        order = np.log2(errs[0] / errs[1])
-        assert lo < order < hi, (centroid, errs)
-    pol = mesh(24, True)
+    # truncation error (unknowns at the dual-cell centroids give second
+    # order: test_operator_order_four_resolutions)
+    meshes = [_unrelaxed_mesh(n).use_centroid_dofs(False) for n in (24, 48)]
+    errs = [_plane_laplacian_error(pol) for pol in meshes]
+    assert 0.5 < np.log2(errs[0] / errs[1]) < 1.5, errs
+    pol = _unrelaxed_mesh(24).use_centroid_dofs()
     offsets = pol.dual_centroid_offsets()
     assert np.max(np.abs(offsets)) > 0.01 * pol.h[0]  # really unrelaxed
     assert np.allclose(pol.dof, pol.wrap(pol.points + offsets))
@@ -350,21 +338,8 @@ def test_operator_order_four_resolutions():
     # reconstruction) only showed beyond n = 64, so check
     # every pair of four resolutions up to n = 96 on an unrelaxed mesh with
     # centroid unknowns
-    def mesh(n):
-        return us.UnstructuredPoloidalGrid.slab(
-            n,
-            n,
-            1.0,
-            1.0,
-            jitter=0.2,
-            jitter_dirs="rz",
-            periodic_R=True,
-            periodic_Z=True,
-            seed=5 + n,
-            relax=False,
-        ).use_centroid_dofs()
-
-    errs = np.array([_plane_laplacian_error(mesh(n)) for n in (12, 24, 48, 96)])
+    meshes = [_unrelaxed_mesh(n).use_centroid_dofs() for n in (12, 24, 48, 96)]
+    errs = np.array([_plane_laplacian_error(pol) for pol in meshes])
     orders = np.log2(errs[:-1] / errs[1:])
     assert np.all(orders > 1.9), orders
 
