@@ -11,6 +11,7 @@ from .. import unstructured as us
 from .. import unstructured_parallel as us_par
 from .. import unstructured_perp as us_perp
 from ._test_unstructured_helpers import (
+    _csr_from,
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
@@ -243,7 +244,6 @@ def test_dirichlet_walls_layout_and_order():
     # wall_placement="ends" (MXG = 1; the default spread placement has the
     # same matrices per node, see test_wall_placement_*) and get no
     # divergence row; with exact wall values the operator is second order on the evolving nodes
-    from scipy.sparse import csr_matrix
 
     errs = []
     for n in (16, 32):
@@ -280,14 +280,7 @@ def test_dirichlet_walls_layout_and_order():
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
         def mat(name, shape, data=data):
-            return csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(data, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nc)),
@@ -310,7 +303,6 @@ def test_cylindrical_operator_and_metric():
     # Pure toroidal field B = 1/R (field lines at constant R, Z): the metric
     # is g_22 = R^2 and the perpendicular operator is the cylindrical one,
     # (1/R) d/dR (R a df/dR) + a d2f/dZ2, second order on evolving nodes
-    from scipy.sparse import csr_matrix
 
     field = zbfield.Screwpinch(xcentre=1.5, shear=0.0, Btor=1.0)
     errs = []
@@ -347,14 +339,7 @@ def test_cylindrical_operator_and_metric():
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
         def mat(name, shape, data=data):
-            return csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(data, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nc)),
@@ -384,7 +369,6 @@ def test_gmsh_curved_walls_order():
     # range with wall_placement="ends" (spread by default); the operator
     # is second order on the evolving nodes and has no growing modes
     pytest.importorskip("gmsh")
-    from scipy.sparse import csr_matrix
 
     outer, inner = _curved_annulus()
     errs = []
@@ -434,14 +418,7 @@ def test_gmsh_curved_walls_order():
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
         def mat(name, shape, data=data):
-            return csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(data, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nc)),
@@ -467,7 +444,6 @@ def test_gmsh_graded_mesh_order():
     # perpendicular operator is second order on the evolving nodes and has
     # no growing modes
     pytest.importorskip("gmsh")
-    from scipy.sparse import csr_matrix
 
     outer, inner = _curved_annulus()
     errs = []
@@ -491,14 +467,7 @@ def test_gmsh_graded_mesh_order():
         cn = data["cell_number"][:, 0, 0]
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
         G, V, D = (
-            csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            _csr_from(data, f"dagp_us_{name}", shape)
             for name, shape in (
                 ("gradp", (nfp, nc)),
                 ("value", (nfp, nc)),

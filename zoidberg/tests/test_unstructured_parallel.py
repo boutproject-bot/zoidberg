@@ -63,17 +63,13 @@ def test_injection_maps_in_grid_file(tmp_path):
 def test_map_interpolation_amplification():
     # The parallel-map weights must not amplify much: large sum|w| spreads
     # grid-scale noise into stiff parallel conduction (more solver steps)
-    from scipy.sparse import csr_matrix
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         _, data, _ = us.make_test_grid("bout_mms", 16)
     for name in ("forward", "backward"):
         nl = data[f"n_{name}_legs"]
-        w = csr_matrix(
-            (data[f"{name}_weights"], data[f"{name}_columns"], data[f"{name}_rows"]),
-            shape=(nl, data["total_cells"]),
-        )
+        w = _csr_from(data, name, (nl, data["total_cells"]))
         amp = np.asarray(abs(w).sum(axis=1)).ravel()
         interior = np.diff(w.indptr) > 1  # not boundary (single-entry) legs
         assert np.median(amp[interior]) < 1.7, np.median(amp[interior])

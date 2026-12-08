@@ -30,6 +30,7 @@ numbering, test-grid families); give the reason in the commit message.
 import numpy as np
 
 from .. import unstructured as us
+from ._test_unstructured_helpers import _csr_from
 
 FAMILIES = ("bout_mms", "bout_mms_cyl_sheared")
 N = 16
@@ -41,22 +42,13 @@ def fingerprint(family):
     """(fingerprint, scale) of the K2 matrices of a family grid; the
     fingerprint has ``shape_<name>`` = [rows, legs, significant entries]
     (compared exactly)."""
-    from scipy.sparse import csr_matrix
-
     _, data, stats = us.make_test_grid(family, N, k2_refine=0, k2=True)
     assert stats["k2"]["order"] == 2 and stats["k2"]["refine"] == 0
     nc = int(data["total_cells"])
     out, scale = {}, {}
     for name in ("forward", "backward"):
         nl = int(data[f"n_{name}_legs"])
-        D = csr_matrix(
-            (
-                data[f"k2_{name}_weights"],
-                data[f"k2_{name}_columns"],
-                data[f"k2_{name}_rows"],
-            ),
-            shape=(nc, nl),
-        )
+        D = _csr_from(data, f"k2_{name}", (nc, nl))
         absw = np.abs(D.data)
         rowmax = np.zeros(nc)
         nonempty = np.diff(D.indptr) > 0

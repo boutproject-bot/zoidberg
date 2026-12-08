@@ -38,17 +38,9 @@ def test_dagp_laplacian_quadratic():
         cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
         d, stats = us.dagp_unstructured(grid, cell_number, pol.n_nodes, strict=True)
         assert stats["fallback"] == 0
-        from scipy.sparse import csr_matrix
 
         def mat(name, shape, d=d):
-            return csr_matrix(
-                (
-                    d[f"dagp_us_{name}_weights"],
-                    d[f"dagp_us_{name}_columns"],
-                    d[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(d, f"dagp_us_{name}", shape)
 
         nfp = d["dagp_us_n_facepoints"]
         G = mat("gradp", (nfp, pol.n_nodes))
@@ -76,7 +68,6 @@ def test_dagp_laplacian_quadratic():
 def test_dagp_stable():
     # The discrete perpendicular Laplacian must not have growing modes
     # (eigenvalues with positive real part), otherwise time stepping diverges
-    from scipy.sparse import csr_matrix
 
     for n in (16, 24):
         pol = periodic_slab(n=n)
@@ -87,14 +78,7 @@ def test_dagp_stable():
         nfp = d["dagp_us_n_facepoints"]
 
         def mat(name, shape, d=d):
-            return csr_matrix(
-                (
-                    d[f"dagp_us_{name}_weights"],
-                    d[f"dagp_us_{name}_columns"],
-                    d[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(d, f"dagp_us_{name}", shape)
 
         L = mat("div", (pol.n_nodes, nfp)) @ mat("gradp", (nfp, pol.n_nodes))
         ev = np.linalg.eigvals(L.toarray())
@@ -124,7 +108,6 @@ def test_stability_check_uses_written_block(perp_walls):
     # Reference: dense eigenvalues of the block assembled from the file arrays.
     # Only the dense path of _max_real_eigenvalue (<= 4096 rows) is tested;
     # the ARPACK path for larger planes is not (known limitation)
-    from scipy.sparse import csr_matrix
 
     pol = us.UnstructuredPoloidalGrid.slab(
         17,
@@ -145,14 +128,7 @@ def test_stability_check_uses_written_block(perp_walls):
     nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
     def mat(name, shape):
-        return csr_matrix(
-            (
-                data[f"dagp_us_{name}_weights"],
-                data[f"dagp_us_{name}_columns"],
-                data[f"dagp_us_{name}_rows"],
-            ),
-            shape=shape,
-        )
+        return _csr_from(data, f"dagp_us_{name}", shape)
 
     ev = data["cell_number"][grid.node_x[grid.evolving], 0, 0]
     L = (mat("div", (nc, nfp)) @ mat("gradp", (nfp, nc)))[ev][:, ev].toarray()
@@ -192,7 +168,6 @@ def test_stability_check_without_kept_faces():
 
 def test_dagp_flows_and_conservation():
     # Flux conservation and the cell-averaged flux vector (exact for linear f)
-    from scipy.sparse import csr_matrix
 
     pol = periodic_slab(n=12)
     grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=False)
@@ -202,14 +177,7 @@ def test_dagp_flows_and_conservation():
     n, nfp = pol.n_nodes, d["dagp_us_n_facepoints"]
 
     def mat(name, shape):
-        return csr_matrix(
-            (
-                d[f"dagp_us_{name}_weights"],
-                d[f"dagp_us_{name}_columns"],
-                d[f"dagp_us_{name}_rows"],
-            ),
-            shape=shape,
-        )
+        return _csr_from(d, f"dagp_us_{name}", shape)
 
     G, Vv, D = mat("gradp", (nfp, n)), mat("value", (nfp, n)), mat("div", (n, nfp))
     L, Rt = mat("left", (nfp, n)), mat("right", (nfp, n))
@@ -297,7 +265,6 @@ def test_upwind_reconstruction_order():
     # Upwinding with the polynomial reconstruction stays second order at
     # fine resolution (the linear reconstruction drops to ~1.5 at n = 128 on
     # this anisotropic strip) and matches the central value closely
-    from scipy.sparse import csr_matrix
 
     k = 2 * np.pi
     errs = {"value": [], "upwind": []}
@@ -312,14 +279,7 @@ def test_upwind_reconstruction_order():
         nfp, nn = d["dagp_us_n_facepoints"], pol.n_nodes
 
         def mat(name, shape, d=d):
-            return csr_matrix(
-                (
-                    d[f"dagp_us_{name}_weights"],
-                    d[f"dagp_us_{name}_columns"],
-                    d[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(d, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nn)),
@@ -349,7 +309,6 @@ def test_value_fit_order_and_size():
     # with a variable coefficient and needs far fewer nonzeros than the
     # order-4 gradient fit
     pytest.importorskip("gmsh")
-    from scipy.sparse import csr_matrix
 
     outer, inner = _curved_annulus()
     k = 2 * np.pi
@@ -364,14 +323,7 @@ def test_value_fit_order_and_size():
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
         def mat(name, shape, data=data):
-            return csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(data, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nc)),

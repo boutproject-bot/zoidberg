@@ -6,10 +6,10 @@ import warnings
 from typing import ClassVar
 
 import numpy as np
-from scipy.sparse import csr_matrix
 
 from .. import unstructured as us
 from ..field import MagneticField
+from ._test_unstructured_helpers import _csr_from
 
 L = 1.0  # periodic in x and z
 LY = 2.0  # periodic in y
@@ -105,14 +105,7 @@ def _errors(n, tube_volume):
     out = {}
     for name, sign in (("forward", 1), ("backward", -1)):
         nl = int(data[f"n_{name}_legs"])
-        D = csr_matrix(
-            (
-                data[f"k2_{name}_weights"],
-                data[f"k2_{name}_columns"],
-                data[f"k2_{name}_rows"],
-            ),
-            shape=(nc, nl),
-        )
+        D = _csr_from(data, f"k2_{name}", (nc, nl))
         legs = data[f"{name}_leg_interior_number"][..., 0][grid.node_x]
         # Periodic domain: every leg is interior
         assert np.all(legs >= 0)
