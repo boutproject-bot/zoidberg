@@ -553,37 +553,15 @@ def test_lsq_eval_offsets_exact():
     assert np.allclose(got, poly(pts[..., 0], pts[..., 1]), atol=1e-10)
 
 
-def test_grid_generation_memory():
-    # Grid generation competes for memory with simulations; keep the peak
-    # memory of a test-grid build bounded.
-    # VmHWM of the child process (ru_maxrss would include the pytest
-    # parent's high-water mark, which Linux keeps across exec)
-    import subprocess
-    import sys
-
-    if not Path("/proc/self/status").exists():
-        pytest.skip("needs /proc/self/status")
-    code = (
-        "import warnings\n"
-        "warnings.simplefilter('ignore')\n"
-        "from zoidberg import unstructured as us\n"
-        "us.make_test_grid('bout_mms', 16, k2=True)\n"
-        "line = [l for l in open('/proc/self/status') if l.startswith('VmHWM')][0]\n"
-        "print(int(line.split()[1]))\n"
-    )
-    out = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True
-    )
-    peak_mb = int(out.stdout.split()[-1]) / 1024
-    assert peak_mb < 1024, f"peak memory {peak_mb:.0f} MB"
-
-
 def test_grid_generation_memory_scaling():
     # Peak memory of grid generation per cell, at two sizes, in fresh
     # processes (VmHWM minus the resident memory after the imports). The
     # perpendicular-operator assembly works plane by plane and the
     # least-squares fits in blocks, so the peak is about 34 kB per cell and
-    # does not grow faster than the number of cells.
+    # does not grow faster than the number of cells. Grid generation
+    # competes for memory with simulations: the whole peak (VmHWM of the
+    # child; ru_maxrss would include the pytest parent's high-water mark,
+    # which Linux keeps across exec) stays below 1 GB.
     import subprocess
     import sys
 
@@ -599,7 +577,7 @@ def test_grid_generation_memory_scaling():
         "base = st('VmRSS')\n"
         "_, data, _ = us.make_test_grid('bout_mms_cyl_sheared', int(sys.argv[1]),\n"
         "                               k2=True)\n"
-        "print(int(data['total_cells']), st('VmHWM') - base)\n"
+        "print(int(data['total_cells']), st('VmHWM') - base, st('VmHWM'))\n"
     )
     per_cell = {}
     for n in (16, 24):
@@ -609,8 +587,9 @@ def test_grid_generation_memory_scaling():
             text=True,
             check=True,
         )
-        cells, kb = (int(v) for v in out.stdout.split()[-2:])
+        cells, kb, peak = (int(v) for v in out.stdout.split()[-3:])
         per_cell[n] = kb / cells
+        assert peak / 1024 < 1024, f"peak memory {peak / 1024:.0f} MB"
     assert max(per_cell.values()) < 50.0, per_cell
     assert per_cell[24] < 1.2 * per_cell[16], per_cell
 
