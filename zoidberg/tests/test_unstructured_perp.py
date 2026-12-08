@@ -5,9 +5,9 @@ import warnings
 import numpy as np
 import pytest
 
-from . import field as zbfield
-from . import unstructured as us
-from . import unstructured_perp as us_perp
+from .. import field as zbfield
+from .. import unstructured as us
+from .. import unstructured_perp as us_perp
 from ._test_unstructured_helpers import (
     _csr_from,
     _curved_annulus,

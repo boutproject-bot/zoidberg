@@ -34,11 +34,11 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from . import field as zbfield
-from . import grid as zbgrid
-from . import poloidal_grid, stencil_dagp_fv, zoidberg
-from . import unstructured as us
-from .unstructured_parallel import Pair, _k2_tube_volumes
+from .. import field as zbfield
+from .. import grid as zbgrid
+from .. import poloidal_grid, stencil_dagp_fv, zoidberg
+from .. import unstructured as us
+from ..unstructured_parallel import Pair, _k2_tube_volumes
 
 RO, AO, BO = 1.5, 0.4, 0.6  # outer ellipse: centre R, semi-axes R, Z
 RI, AI, BI = 1.62, 0.15, 0.25  # inner ellipse (shifted in R)

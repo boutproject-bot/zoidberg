@@ -1,6 +1,6 @@
 import pytest
 
-from . import unstructured_common
+from .. import unstructured_common
 
 
 @pytest.fixture(autouse=True)

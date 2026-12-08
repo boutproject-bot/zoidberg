@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from . import poloidal_grid
-from .stencil_dagp_fv import doit
+from .. import poloidal_grid
+from ..stencil_dagp_fv import doit
 
 
 @pytest.mark.parametrize("isSlab", [True, False])

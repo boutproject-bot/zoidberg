@@ -6,10 +6,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from . import field as zbfield
-from . import unstructured as us
-from . import unstructured_parallel as us_par
-from . import unstructured_perp as us_perp
+from .. import field as zbfield
+from .. import unstructured as us
+from .. import unstructured_parallel as us_par
+from .. import unstructured_perp as us_perp
 from ._test_unstructured_helpers import (
     _curved_annulus,
     _layout_grid,
@@ -1750,7 +1750,7 @@ def test_moved_names_are_not_reexported():
     # operator code never reads
     import ast
 
-    from . import unstructured_common as us_common
+    from .. import unstructured_common as us_common
 
     def defined(mod):
         names = set()

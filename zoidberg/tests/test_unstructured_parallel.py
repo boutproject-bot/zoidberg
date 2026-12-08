@@ -7,11 +7,11 @@ import warnings
 import numpy as np
 import pytest
 
-from . import field as zbfield
-from . import fieldtracer
-from . import unstructured as us
-from . import unstructured_common as us_common
-from . import unstructured_parallel as us_par
+from .. import field as zbfield
+from .. import fieldtracer
+from .. import unstructured as us
+from .. import unstructured_common as us_common
+from .. import unstructured_parallel as us_par
 from ._test_unstructured_helpers import (
     _csr_from,
     _curved_annulus,
@@ -1102,7 +1102,7 @@ class _RecordingTracer:
     """zoidberg's FieldTracer, recording the y values of every call"""
 
     def __init__(self, field):
-        from .fieldtracer import FieldTracer
+        from ..fieldtracer import FieldTracer
 
         self.tracer = FieldTracer(field)
         self.calls = []
@@ -1237,7 +1237,7 @@ def test_entry_points_refuse_workers_without_fork_at_once(
     import multiprocessing
     import sys
 
-    from .unstructured_test_grids import family_grid
+    from ..unstructured_test_grids import family_grid
 
     grid, field = family_grid("bout_mms", 8)
 

@@ -1,6 +1,6 @@
 import numpy as np
 
-from .grid import rectangular_grid
+from ..grid import rectangular_grid
 
 
 def test_getPoloidalGrid():

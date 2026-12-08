@@ -1,6 +1,6 @@
 import numpy as np
 
-from .field import CurvedSlab, Slab
+from ..field import CurvedSlab, Slab
 
 
 def test_slab():

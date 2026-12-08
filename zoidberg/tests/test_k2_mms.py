@@ -8,8 +8,8 @@ from typing import ClassVar
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from . import unstructured as us
-from .field import MagneticField
+from .. import unstructured as us
+from ..field import MagneticField
 
 L = 1.0  # periodic in x and z
 LY = 2.0  # periodic in y

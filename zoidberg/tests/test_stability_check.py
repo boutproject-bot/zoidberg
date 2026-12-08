@@ -13,7 +13,7 @@ import scipy.sparse as sp
 
 import zoidberg.unstructured as us
 import zoidberg.unstructured_perp as us_perp
-from zoidberg._test_unstructured_helpers import needs_fork
+from zoidberg.tests._test_unstructured_helpers import needs_fork
 
 TOL = 1e-10  # default stability_tol of _plane_dagp
 

@@ -3,7 +3,7 @@ from importlib.util import find_spec
 import numpy as np
 import pytest
 
-from . import field, fieldtracer
+from .. import field, fieldtracer
 
 
 def test_slab():

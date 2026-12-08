@@ -5,8 +5,8 @@ from typing import ClassVar
 import numpy as np
 import pytest
 
-from . import unstructured as us
-from . import unstructured_common as us_common
+from .. import unstructured as us
+from .. import unstructured_common as us_common
 from ._test_unstructured_helpers import _layout_grid, _TiltedSlab, needs_fork
 
 

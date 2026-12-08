@@ -5,9 +5,9 @@ import scipy
 import xarray as xr
 from shapely.geometry import Polygon
 
-from . import field as zbfield
-from . import fieldtracer, poloidal_grid, rzline, zoidberg
-from . import grid as zbgrid
+from .. import field as zbfield
+from .. import fieldtracer, poloidal_grid, rzline, zoidberg
+from .. import grid as zbgrid
 
 script_dir = os.getcwd()
 

@@ -9,7 +9,7 @@ algorithm, which can insert an extra node in triangles with three wall nodes
 import numpy as np
 import pytest
 
-from . import unstructured as us
+from .. import unstructured as us
 
 pytest.importorskip("gmsh")
 

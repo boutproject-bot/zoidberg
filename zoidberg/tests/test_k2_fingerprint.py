@@ -29,7 +29,7 @@ numbering, test-grid families); give the reason in the commit message.
 
 import numpy as np
 
-from . import unstructured as us
+from .. import unstructured as us
 
 FAMILIES = ("bout_mms", "bout_mms_cyl_sheared")
 N = 16

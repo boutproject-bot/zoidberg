@@ -22,9 +22,9 @@ intervals per half cell: second order.
 import numpy as np
 import xarray as xr
 
-from . import field as zbfield
-from . import grid as zbgrid
-from . import poloidal_grid, zoidberg
+from .. import field as zbfield
+from .. import grid as zbgrid
+from .. import poloidal_grid, zoidberg
 
 
 def polyfunc(y, p):

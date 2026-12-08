@@ -13,8 +13,8 @@ from typing import ClassVar
 import numpy as np
 import pytest
 
-from . import unstructured as us
-from . import unstructured_common as us_common
+from .. import unstructured as us
+from .. import unstructured_common as us_common
 from ._test_unstructured_helpers import _curved_annulus, needs_fork
 from .test_unstructured_gmsh_nodes import INNER, KW, _circle, _tongue_outer
 

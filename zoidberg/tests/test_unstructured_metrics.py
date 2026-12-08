@@ -13,8 +13,8 @@ import warnings
 import numpy as np
 import pytest
 
-from . import unstructured as us
-from .field import MagneticField, Slab
+from .. import unstructured as us
+from ..field import MagneticField, Slab
 
 RTOL = 1e-7
 
