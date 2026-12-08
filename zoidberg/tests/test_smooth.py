@@ -1,6 +1,6 @@
 import numpy as np
 
-from .smooth import find_outliers, smooth
+from ..smooth import find_outliers, smooth
 
 
 def test_square():

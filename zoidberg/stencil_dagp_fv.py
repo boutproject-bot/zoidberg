@@ -87,7 +87,9 @@ def doit(pols, plot=False, isSlab=False):
     #
     ### Go in a line around the cell
 
-    Ar = np.empty((pols[0].nx, len(pols), pols[0].nz))
+    # Only the interior rows Ar[1:-1] are computed below. The x-boundary rows
+    # are zero, as for the dagp_fv_XX/XZ/ZX/ZZ coefficients (see fixup).
+    Ar = np.zeros((pols[0].nx, len(pols), pols[0].nz))
     todo = enumerate(pols)
     if tqdm and len(pols) > 1:
         todo = tqdm(todo, total=len(pols))
