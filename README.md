@@ -13,7 +13,7 @@ are the dual-cell centroids (as from gmsh), the flux-reconstructed
 conservative parallel divergence (K2) for BOUT++'s unstructured FCI
 support. Meshing with gmsh needs the optional dependencies:
 
-    pip install zoidberg[unstructured]  # gmsh, meshio
+    pip install zoidberg[unstructured]  # gmsh
 
 The K2 matrices use shapely (>= 2.0, a core dependency). A minimal
 example, an annulus meshed independently in each of 8 planes with gmsh,

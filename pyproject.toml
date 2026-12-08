@@ -52,7 +52,6 @@ tests = [
 # Meshing for zoidberg.unstructured (imported lazily, only when used)
 unstructured = [
     "gmsh >= 4.11",
-    "meshio >= 5.0",
     "tqdm",  # optional: progress bars
 ]
 
