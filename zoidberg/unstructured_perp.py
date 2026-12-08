@@ -796,7 +796,7 @@ def dagp_unstructured(
     stats["planes_computed"] = len(first_use)
     row_mats = {name: ([], [], []) for name in ("gradp", "value", "left", "right")}
     dr, dc, dv = [], [], []
-    fr, fc, fR, fZ = [], [], [], []  # cell-averaged flux vector
+    fR, fZ = [], []  # cell-averaged flux vector (rows and columns of div)
     owners = []
     volume = np.zeros((grid.ny, grid.n_nodes))
     offset = 0
@@ -873,8 +873,6 @@ def dagp_unstructured(
             # Cell average of the flux vector: sum (x_f - x_node) * outward / V
             pos_i, pos_j = b["pos_i"][keep], b["pos_i"][keep] - b["edge"][keep]
             vi, vj = b["vol"][fi], b["vol"][fj]
-            fr += [cells[fi][mi], cells[fj][mj]]
-            fc += [rows[mi], rows[mj]]
             fR += [-pos_i[mi, 0] / vi[mi], pos_j[mj, 0] / vj[mj]]
             fZ += [-pos_i[mi, 1] / vi[mi], pos_j[mj, 1] / vj[mj]]
             # Owned with an evolving node
@@ -925,8 +923,8 @@ def dagp_unstructured(
         out[f"dagp_us_{name}_ncols"] = total_cells
     for name, (r, c, v, nrow, ncol) in {
         "div": (dr, dc, dv, total_cells, n_fp_total),
-        "flowR": (fr, fc, fR, total_cells, n_fp_total),
-        "flowZ": (fr, fc, fZ, total_cells, n_fp_total),
+        "flowR": (dr, dc, fR, total_cells, n_fp_total),
+        "flowZ": (dr, dc, fZ, total_cells, n_fp_total),
     }.items():
         out.update(_csr_vars(f"dagp_us_{name}", *build(r, c, v, nrow), ncols=ncol))
     out["dagp_us_volume"] = grid.to3d(volume)
