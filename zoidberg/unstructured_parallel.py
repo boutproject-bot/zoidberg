@@ -106,15 +106,18 @@ def _trace_in_pool(tasks, spans, trace, processes, bar=None):
         _TRACE = None
 
 
-def _traces(tasks, trace, processes, desc, progress):
+def _traces(tasks, trace, processes, desc, progress, serial_per_task=False):
     """The results of :func:`_trace_task` for each ``(points, ys)`` of
     ``tasks``, in order: in ``processes`` worker processes if there is
     more than one chunk of points (see :func:`_trace_spans`), else one
     task at a time as they are consumed. The progress bar ``desc`` counts
-    the chunks."""
+    the chunks (with ``serial_per_task`` the tasks, when not in workers)."""
     spans = [_trace_spans(trace[0], len(points)) for points, _ in tasks]
+    pooled = processes > 1 and sum(len(s) for s in spans) > 1
+    if serial_per_task and not pooled:
+        spans = [[None]] * len(tasks)  # one step per task
     with _progress(sum(len(s) for s in spans), desc, progress) as bar:
-        if processes > 1 and sum(len(s) for s in spans) > 1:
+        if pooled:
             traces = _trace_in_pool(tasks, spans, trace, processes, bar)
             for k in range(len(traces)):
                 # (released once consumed)
@@ -1119,7 +1122,7 @@ def _k2_pull_back(grid, pairs, trace, refine, processes, progress=True):
         (verts, [grid.ycoords[p.j] + p.sign * dy[p.j], grid.ycoords[p.j]])
         for p, (_, _, verts, _) in zip(pairs, dests)
     ]
-    traces = _traces(tasks, trace, processes, "K2 tracing", progress)
+    traces = _traces(tasks, trace, processes, "K2 tracing", progress, True)
     # (traces first: zip then also finishes the generator and its bar)
     for (end,), p, (td, od, verts, inv) in zip(traces, pairs, dests):
         disp = end - verts
