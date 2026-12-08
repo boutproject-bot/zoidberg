@@ -154,7 +154,8 @@ def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=Non
 
     Returns ``(w_grad, beta, max_re)``: the flux weights (n_fp, k) with the
     final beta, and the largest real part found with it (``None`` without
-    evolving nodes).
+    evolving nodes). ``max_re > tol`` (finite) means that the plane still
+    has growing modes at ``max_beta``; that is not warned here.
     """
     from scipy.sparse import csr_matrix
 
@@ -180,11 +181,9 @@ def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=Non
         ):
             break
         beta *= 2
-    if np.isfinite(max_re) and max_re > tol:
-        warnings.warn(
-            f"Perpendicular operator still has growing modes "
-            f"(max Re = {max_re:.2g} * norm) with beta = {beta}"
-        )
+    # A plane that still grows is reported by the caller (the "unstable"
+    # flag of _plane_dagp, one warning in dagp_unstructured): a warning
+    # here would be lost in worker processes and given twice in serial runs
     return w_grad, beta, max_re
 
 
@@ -295,7 +294,10 @@ def _plane_dagp(
       stabilisation factor; ``max_re``: largest real part of the
       eigenvalues relative to the norm (``None`` without a check);
       ``not_verified``: True if the final stability check did not
-      converge (``max_re`` is then NaN).
+      converge (``max_re`` is then NaN); ``unstable``: True if the
+      operator still has growing modes with the final beta (``max_re``
+      finite and above ``stability_tol``; not warned here, see
+      :func:`dagp_unstructured`).
 
     Each face contributes two Gauss points, where the flux is
     ``a (S . grad f)`` with least-squares gradients, plus one stabilisation
@@ -542,6 +544,9 @@ def _plane_dagp(
         "beta": beta,
         "max_re": max_re,
         "not_verified": max_re is not None and not np.isfinite(max_re),
+        "unstable": max_re is not None
+        and bool(np.isfinite(max_re))
+        and max_re > stability_tol,
     }
 
 
@@ -681,7 +686,13 @@ def dagp_unstructured(
         normally); if it is not 0, ``max_re`` is NaN (not "stable") and one
         warning "stability not verified on N planes" is given in the
         calling process (the per-plane warnings of worker processes are
-        not seen there)
+        not seen there). ``unstable`` is the number of planes whose
+        operator still has growing modes with the largest allowed beta
+        (``max_stabilisation``), ``unstable_planes`` the list of their
+        plane indices (the first plane of each set of planes with the same
+        data); if it is not 0, one warning "Perpendicular operator still
+        has growing modes on N planes" naming them is given in the calling
+        process, with one process or several
     """
     _require_fork(processes=processes)
     evolving = grid.evolving
@@ -723,6 +734,9 @@ def dagp_unstructured(
             next_submit += 1
 
     stats = {"fallback": 0, "beta": -np.inf, "max_re": -np.inf, "not_verified": 0}
+    stats["unstable"] = 0
+    stats["unstable_planes"] = []
+    unstable_max = []  # (max_re, beta) of the unstable planes, for the warning
     stats["planes_computed"] = len(first_use)
     row_mats = {name: ([], [], []) for name in ("gradp", "value", "left", "right")}
     dr, dc, dv = [], [], []
@@ -765,6 +779,10 @@ def dagp_unstructured(
                 stats["fallback"] += b["fallback"]
                 stats["beta"] = max(stats["beta"], b["beta"])
                 stats["not_verified"] += int(b["not_verified"])
+                if b["unstable"]:
+                    stats["unstable"] += 1
+                    stats["unstable_planes"].append(y)
+                    unstable_max.append((b["max_re"], b["beta"]))
                 stats["max_re"] = max(stats["max_re"], b["max_re"] or 0.0)
             remaining[key] -= 1
             if remaining[key] > 0:
@@ -816,6 +834,15 @@ def dagp_unstructured(
         stats["max_re"] = np.nan
         warnings.warn(
             f"stability not verified on {stats['not_verified']} planes", stacklevel=2
+        )
+    if stats["unstable"]:
+        labels = ", ".join(str(y) for y in stats["unstable_planes"])
+        max_re, beta = max(unstable_max)
+        warnings.warn(
+            f"Perpendicular operator still has growing modes on "
+            f"{stats['unstable']} planes (planes {labels}; largest max Re = "
+            f"{max_re:.2g} * norm, with beta = {beta:g})",
+            stacklevel=2,
         )
 
     def build(r, c, v, n_rows):

@@ -603,7 +603,7 @@ def _max_re_dense(block, n):
 
 def _fixed_beta(pol, beta, **options):
     """_plane_dagp with the stabilisation beta and no doubling (the cap is
-    beta itself); growing-mode warnings are expected"""
+    beta itself); its warnings are ignored"""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return us_perp._plane_dagp(
@@ -654,12 +654,15 @@ def test_stabilisation_beta_doubles_until_stable():
     assert np.array_equal(block["inds"], reference["inds"])
 
     # Cap: beta stops at the last value of the sequence not above
-    # max_stabilisation, with a warning if that operator still grows
+    # max_stabilisation; if that operator still grows the plane is flagged
+    # "unstable" (the warning is given by dagp_unstructured, not here)
     cap = 1.5 * sequence[first - 1]  # allows first - 1, not first
-    with pytest.warns(UserWarning, match="still has growing modes"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         capped = us_perp._plane_dagp(
             pol, stabilisation=start, max_stabilisation=cap, **options
         )
+    assert capped["unstable"] and not block["unstable"]
     assert capped["beta"] == sequence[first - 1]
     assert capped["max_re"] > 1e-3
     assert np.isclose(capped["max_re"], max_re[first - 1], rtol=1e-6)
@@ -684,7 +687,7 @@ def test_stabilisation_beta_doubles_until_stable():
         tolerant = us_perp._plane_dagp(
             pol, stabilisation=start, stability_tol=loose, **options
         )
-    assert tolerant["beta"] == sequence[first_loose]
+    assert tolerant["beta"] == sequence[first_loose] and not tolerant["unstable"]
     assert np.isclose(tolerant["max_re"], max_re[first_loose], rtol=1e-6)
 
 
