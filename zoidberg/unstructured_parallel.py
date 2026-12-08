@@ -1011,31 +1011,37 @@ def _k2_bfield(field, R, Z, y):
     return By, (By / field.Rfunc(R, Z, y) if is_cylindrical(field) else By)
 
 
+def _k2_leg_bfield(grid, field, maps, name, sign, j):
+    """``(B_y, b)`` (:func:`_k2_bfield`) at the unknowns of plane ``j`` and
+    ``b`` at the half points and the end points of their legs in the
+    direction ``name`` (``sign``): ``(Bn, b0, bh, b1)``"""
+    pol = grid.plane(j)
+    y0 = grid.ycoords[j]
+    dy = grid.dy()
+    Bn, b0 = _k2_bfield(field, pol.dof[:, 0], pol.dof[:, 1], y0)
+    _, bh = _k2_bfield(
+        field,
+        maps[f"{name}_half_R"][j],
+        maps[f"{name}_half_Z"][j],
+        y0 + 0.5 * sign * dy[j],
+    )
+    _, b1 = _k2_bfield(
+        field, maps[f"{name}_R"][j], maps[f"{name}_Z"][j], y0 + sign * dy[j]
+    )
+    return Bn, b0, bh, b1
+
+
 def _k2_tube_volume_auto(grid, field, maps):
     """``tube_volume="auto"`` of :func:`k2_divergence`: ``"dV"`` if b
     (:func:`_k2_bfield`) is constant along every leg to 1e-10, else
     ``"B"``."""
-    dy = grid.dy()
     const = True
     n_nan = 0
     for name, sign in (("forward", 1), ("backward", -1)):
         for j in range(grid.ny):
-            pol = grid.plane(j)
-            _, b0 = _k2_bfield(field, pol.dof[:, 0], pol.dof[:, 1], grid.ycoords[j])
-            for R, Z, y in (
-                (
-                    maps[f"{name}_half_R"][j],
-                    maps[f"{name}_half_Z"][j],
-                    grid.ycoords[j] + 0.5 * sign * dy[j],
-                ),
-                (
-                    maps[f"{name}_R"][j],
-                    maps[f"{name}_Z"][j],
-                    grid.ycoords[j] + sign * dy[j],
-                ),
-            ):
-                _, b1 = _k2_bfield(field, R, Z, y)
-                change = np.abs(b1 - b0) / np.abs(b0)
+            _, b0, bh, b1 = _k2_leg_bfield(grid, field, maps, name, sign, j)
+            for b in (bh, b1):
+                change = np.abs(b - b0) / np.abs(b0)
                 if np.max(change) > 1e-10:
                     const = False
                 n_nan += int(np.sum(np.isnan(change)))
@@ -1211,21 +1217,9 @@ def _k2_tube_volumes(grid, field, maps, pair, A):
     """``A B_n integral(ds/|B|)`` along the legs of ``pair`` (Simpson rule
     with the traced half point), shape ``(n_nodes,)``; ``A``: the planar
     dual-cell areas of the source plane."""
-    j, sign, name = pair.j, pair.sign, pair.name
-    src = grid.plane(j)
-    dy = grid.dy()
-    y0 = grid.ycoords[j]
-    Bn, b0 = _k2_bfield(field, src.dof[:, 0], src.dof[:, 1], y0)
-    _, bh = _k2_bfield(
-        field,
-        maps[f"{name}_half_R"][j],
-        maps[f"{name}_half_Z"][j],
-        y0 + 0.5 * sign * dy[j],
-    )
-    _, b1 = _k2_bfield(
-        field, maps[f"{name}_R"][j], maps[f"{name}_Z"][j], y0 + sign * dy[j]
-    )
-    return A * Bn * dy[j] * (1 / b0 + 4 / bh + 1 / b1) / 6.0
+    j = pair.j
+    Bn, b0, bh, b1 = _k2_leg_bfield(grid, field, maps, pair.name, pair.sign, j)
+    return A * Bn * grid.dy()[j] * (1 / b0 + 4 / bh + 1 / b1) / 6.0
 
 
 def _k2_check_conservation(name, csr, triplets, dV_cell, n_legs):
