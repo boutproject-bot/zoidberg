@@ -106,6 +106,26 @@ def _trace_in_pool(tasks, spans, trace, processes, bar=None):
         _TRACE = None
 
 
+def _traces(tasks, trace, processes, desc, progress):
+    """The results of :func:`_trace_task` for each ``(points, ys)`` of
+    ``tasks``, in order: in ``processes`` worker processes if there is
+    more than one chunk of points (see :func:`_trace_spans`), else one
+    task at a time as they are consumed. The progress bar ``desc`` counts
+    the chunks."""
+    spans = [_trace_spans(trace[0], len(points)) for points, _ in tasks]
+    with _progress(sum(len(s) for s in spans), desc, progress) as bar:
+        if processes > 1 and sum(len(s) for s in spans) > 1:
+            traces = _trace_in_pool(tasks, spans, trace, processes, bar)
+            for k in range(len(traces)):
+                # (released once consumed)
+                end, traces[k] = traces[k], None
+                yield end
+        else:
+            for task, span in zip(tasks, spans):
+                yield _trace_task(*task, trace=trace)
+                bar.update(len(span))
+
+
 def trace_maps(
     grid,
     field,
@@ -197,15 +217,7 @@ def trace_maps(
         for sign in (+1, -1)
         for j in range(ny)
     ]
-    spans = [_trace_spans(tracer, len(points)) for points, _ in tasks]
-    with _progress(sum(len(s) for s in spans), "tracing maps", progress) as bar:
-        if processes > 1 and sum(len(s) for s in spans) > 1:
-            traces = _trace_in_pool(tasks, spans, (tracer, rtol), processes, bar)
-        else:
-            traces = []
-            for task, span in zip(tasks, spans):
-                traces.append(_trace_task(*task, trace=(tracer, rtol)))
-                bar.update(len(span))
+    traces = list(_traces(tasks, (tracer, rtol), processes, "tracing maps", progress))
 
     out = {}
     plasma_meshes = {}  # planes without the triangles that touch a wall
@@ -1113,51 +1125,26 @@ def _k2_pull_back(grid, pairs, trace, refine, processes, progress=True):
     # The traces of the pairs, and of the chunks of points that the default
     # tracer integrates together, are independent: in parallel if
     # processes > 1 (fork, so that the tracer is inherited rather than
-    # pickled)
-    traced = [None] * len(pairs)
-    spans = []
-    pooled = False
-    if processes > 1:
-        spans = [
-            _trace_spans(
-                trace[0], len(_k2_dest_triangles(grid.plane(p.jd), levels, cache)[2])
-            )
-            for p in pairs
-        ]
-    if sum(len(s) for s in spans) > 1:
-        pooled = True
-        tasks = [
-            (
-                _k2_dest_triangles(grid.plane(p.jd), levels, cache)[2],
-                [grid.ycoords[p.j] + p.sign * dy[p.j], grid.ycoords[p.j]],
-            )
-            for p in pairs
-        ]
-        with _progress(sum(len(s) for s in spans), "K2 tracing", progress) as bar:
-            traced = [
-                end for (end,) in _trace_in_pool(tasks, spans, trace, processes, bar)
-            ]
-    with _progress(0 if pooled else len(pairs), "K2 tracing", progress) as bar:
-        for it, p in enumerate(pairs):
-            dst = grid.plane(p.jd)
-            td, od, verts, inv = _k2_dest_triangles(dst, levels, cache)
-            end = traced[it]
-            traced[it] = None  # (not needed again: not kept for the pair stage)
-            if end is None:
-                y0 = grid.ycoords[p.j] + p.sign * dy[p.j]
-                (end,) = _trace_task(verts, [y0, grid.ycoords[p.j]], trace)
-            disp = end - verts
-            tdp = td + disp[inv].reshape(td.shape)
-            if refine == "auto":
-                # Affine test: traced midpoints of the first refinement against
-                # the midpoints of the traced vertices
-                a, b, c = np.moveaxis(_parent_triangles(tdp), 1, 0)
-                mid = tdp[3 * (len(td) // 4) :]
-                lin = np.stack([0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)], 1)
-                dev = np.max(np.abs(mid - lin) / dst.h)
-                max_dev = max(max_dev, float(dev))
-            pulled.append((tdp, od))
-            bar.update()
+    # pickled); each trace is released after use
+    dests = [_k2_dest_triangles(grid.plane(p.jd), levels, cache) for p in pairs]
+    tasks = [
+        (verts, [grid.ycoords[p.j] + p.sign * dy[p.j], grid.ycoords[p.j]])
+        for p, (_, _, verts, _) in zip(pairs, dests)
+    ]
+    traces = _traces(tasks, trace, processes, "K2 tracing", progress)
+    # (traces first: zip then also finishes the generator and its bar)
+    for (end,), p, (td, od, verts, inv) in zip(traces, pairs, dests):
+        disp = end - verts
+        tdp = td + disp[inv].reshape(td.shape)
+        if refine == "auto":
+            # Affine test: traced midpoints of the first refinement against
+            # the midpoints of the traced vertices
+            a, b, c = np.moveaxis(_parent_triangles(tdp), 1, 0)
+            mid = tdp[3 * (len(td) // 4) :]
+            lin = np.stack([0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)], 1)
+            dev = np.max(np.abs(mid - lin) / grid.plane(p.jd).h)
+            max_dev = max(max_dev, float(dev))
+        pulled.append((tdp, od))
     if refine == "auto":
         levels = 0 if max_dev < K2_REFINE_TOL else 1
         if levels == 0:
