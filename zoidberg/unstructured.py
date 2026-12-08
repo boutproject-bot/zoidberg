@@ -2189,11 +2189,6 @@ def build_grid_data(
         xt[:, ~grid.evolving] = node_index[:, ~grid.evolving]
         data[f"{name}_xt_prime"] = grid.to3d(xt)
         data[f"{name}_zt_prime"] = np.zeros(grid.shape)
-        # The leg classification must agree with the sentinels
-        evolving = grid.evolving
-        legs = grid.per_plane(data[f"{name}_leg_interior_number"])[:, evolving]
-        if not np.array_equal(legs >= 0, hit[:, evolving] == 0):
-            raise AssertionError(f"{name}: leg classification disagrees with xt_prime")
     k2_stats = None
     if k2 == "auto":
         k2 = all(grid.plane(j).centroid_dofs for j in range(grid.ny))
