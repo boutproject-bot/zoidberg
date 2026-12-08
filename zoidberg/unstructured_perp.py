@@ -279,6 +279,7 @@ def _plane_dagp(
 
     - ``n_fp``; ``fi``, ``fj`` (n_fp,): the nodes ``i < j`` of the face of
       each face point; ``owner_node`` (n_fp,): the lower of the two
+      (the assembly takes the evolving node at a wall face)
     - ``inds`` (n_fp, k) int32, ``w_grad`` (n_fp, k): the flux
       ``S . grad f`` through each face point (with beta)
     - ``w_val`` (n_fp, k): the value at each face point from the same fit
@@ -298,13 +299,20 @@ def _plane_dagp(
 
     Each face contributes two Gauss points, where the flux is
     ``a (S . grad f)`` with least-squares gradients, plus one stabilisation
-    point at the edge midpoint ``m`` with flux
+    point at the midpoint ``m`` of the edge with flux
 
-        beta * c * [(f_j - f_i) - d . grad f(m)],   c = |S|^2 / (d . S)
+        beta * c * [(f_j - f_i) - (P(m + d/2) - P(m - d/2))],
+        c = |S|^2 / (d . S)
 
-    (S: face normal vector, d = x_j - x_i). The bracket is O(h^3) for smooth
-    f, so accuracy is unchanged, but the compact difference damps
-    grid-scale modes. Without it the operator has eigenvalues with positive
+    (S: face normal vector; d: difference of the two unknowns, which are
+    the nodes or, with centroid unknowns, the dual-cell centroids; ``m``:
+    their midpoint; ``c`` is multiplied by R if ``cylindrical``). P is the
+    least-squares fit of order ``order`` around ``m`` (the same stencil
+    as for the gradient), so the bracket is the compact two-point
+    difference minus its prediction by the fit: it vanishes for
+    polynomials up to ``order`` and is O(h^(order + 1)) for smooth f.
+    Accuracy is unchanged, but the compact difference damps grid-scale
+    modes. Without it the operator has eigenvalues with positive
     real part on irregular meshes, so explicit or implicit time stepping
     diverges. Starting from ``beta = stabilisation``, beta is doubled (up to
     ``max_stabilisation``) until the operator with a = 1 has no eigenvalue

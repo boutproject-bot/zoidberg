@@ -3,8 +3,10 @@
 :func:`trace_maps` traces the field lines from every node to the next and
 the previous plane (the parallel maps), :func:`som_weights` gives the
 parallel weights of the support operator method and :func:`k2_divergence`
-the flux-reconstructed conservative parallel half-divergences (K2). The
-public names are also available from :mod:`zoidberg.unstructured`.
+the flux-reconstructed conservative parallel half-divergences (K2: only a
+label, the name of the BOUT++ conduction method ``petscoperatork2`` that
+uses these matrices). The public names are also available from
+:mod:`zoidberg.unstructured`.
 
 ``build_grid_data`` and ``add_k2_to_file`` call these functions through the
 names bound in :mod:`zoidberg.unstructured`, so a test that patches one of
@@ -888,7 +890,10 @@ def _k2_pair_task(task):
     )
     land = np.full(n_src, -1)
     if len(o):
-        # Piece containing the dof (largest if several), else the largest
+        # The piece that contains the dof, else the largest piece. The
+        # 1e300 outweighs any area, so among the containing pieces the first
+        # in STRtree order is taken (the area is only a tie marker for
+        # pieces that do not contain the dof)
         score = mom[:, 0] + np.where(contains, 1e300, 0.0)
         best = np.lexsort((-score, o))
         first = np.ones(len(best), dtype=bool)
@@ -1290,6 +1295,9 @@ def k2_divergence(
     progress=True,
 ):
     """Flux-reconstructed conservative parallel half-divergences ("K2").
+
+    "K2" is only a label: the name of the BOUT++ conduction method
+    (``petscoperatork2``) that uses these matrices.
 
     Computes the grid variables ``k2_forward_rows/columns/weights`` and
     ``k2_backward_rows/columns/weights`` (CSR, ``total_cells`` rows in

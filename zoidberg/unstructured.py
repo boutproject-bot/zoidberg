@@ -137,7 +137,8 @@ Perpendicular diffusion (poloidal-plane form)
     is global over all planes and block-diagonal in y. Cell indices are
     stored cell numbers; face-point indices are global. Also written:
     ``dagp_us_n_facepoints``, ``dagp_us_facepoint_owner`` (stored cell
-    number of the lower-numbered node of each face) and ``dagp_us_volume``
+    number of the owner node of each face: the lower-numbered node, or the
+    evolving node if the other one is a wall node) and ``dagp_us_volume``
     (dual-cell area, a Field3D). Optional (written by this module, used for
     upwinding and flows): ``dagp_us_left``/``dagp_us_right`` (upwind
     reconstruction from the unknown on either side of each face point: its
