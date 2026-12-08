@@ -17,8 +17,10 @@ from ._test_unstructured_helpers import (
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    jittered_planes,
     needs_fork,
     strip,
+    wall_slab,
 )
 
 
@@ -671,19 +673,7 @@ def test_wall_options_keep_wall_nodes_out_of_the_maps():
         def Bxfunc(self, x, z, phi):
             return np.full(np.shape(x), 0.4)
 
-    pol = us.UnstructuredPoloidalGrid.slab(
-        9,
-        8,
-        1.0,
-        1.0,
-        R0=1.5,
-        jitter=0.2,
-        jitter_dirs="z",
-        periodic_R=False,
-        periodic_Z=True,
-        seed=3,
-        r_on_walls=True,
-    )
+    pol = wall_slab()
     pol.walls = (
         np.flatnonzero(np.isclose(pol.R, 1.5)),
         np.flatnonzero(np.isclose(pol.R, 2.5)),
@@ -1299,12 +1289,7 @@ def test_trace_maps_chunks_in_processes(pool_sizes, monkeypatch):
 
 
 def _trace_processes_grid(**kwargs):
-    planes = [
-        us.UnstructuredPoloidalGrid.slab(
-            14, 14, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
-        )
-        for j in range(3)
-    ]
+    planes = jittered_planes(14, 3)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     return us.make_unstructured_grid(
         None, planes, field, ny=3, Ly=1.0, k2=True, dirichlet_walls=False, **kwargs
@@ -1379,12 +1364,7 @@ def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
 def test_trace_processes_many_chunks(monkeypatch):
     # K2 traces in 4 chunks per plane and direction, in 3 workers: the
     # chunks are put together in order
-    planes = [
-        us.UnstructuredPoloidalGrid.slab(
-            20, 20, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
-        )
-        for j in range(2)
-    ]
+    planes = jittered_planes(20, 2)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     options = {"ny": 2, "Ly": 1.0, "k2": True, "dirichlet_walls": False}
     _, ref, _ = us.make_unstructured_grid(None, planes, field, **options)

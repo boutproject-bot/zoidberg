@@ -18,6 +18,7 @@ from ._test_unstructured_helpers import (
     euler_characteristic,
     periodic_slab,
     strip,
+    wall_slab,
 )
 
 
@@ -1232,26 +1233,13 @@ def test_wall_placement_kind_before_node_index():
 def test_wall_placement_stale_dofs(tmp_path):
     # use_centroid_dofs after building the grid moves the unknowns that the
     # anchors were taken from: refused with a clear message
-    def planes():
-        return us.UnstructuredPoloidalGrid.slab(
-            9,
-            8,
-            1.0,
-            1.0,
-            R0=1.5,
-            jitter=0.2,
-            periodic_R=False,
-            seed=3,
-            r_on_walls=True,
-        )
-
     field = _TiltedSlab()
-    pol = planes()
+    pol = wall_slab()
     stale = us.UnstructuredGrid(pol, np.arange(2.0), 2.0)
     pol.use_centroid_dofs()
     with pytest.raises(ValueError, match="wall placement is stale"):
         us.build_grid_data(stale, field, k2=False)
-    good = planes().use_centroid_dofs()
+    good = wall_slab().use_centroid_dofs()
     grid, data, _ = us.make_unstructured_grid(None, good, field, 2, 2.0, k2=False)
     path = str(tmp_path / "g.nc")
     us.write_unstructured(path, grid, data)
@@ -1431,19 +1419,7 @@ def test_in_domain_graded_mesh_and_far_node():
 
 
 def _wall_option_grid(dirichlet_walls, marked=False):
-    pol = us.UnstructuredPoloidalGrid.slab(
-        9,
-        8,
-        1.0,
-        1.0,
-        R0=1.5,
-        jitter=0.2,
-        jitter_dirs="z",
-        periodic_R=False,
-        periodic_Z=True,
-        seed=3,
-        r_on_walls=True,
-    )
+    pol = wall_slab()
     if marked:
         tol = 1e-9
         pol.walls = (

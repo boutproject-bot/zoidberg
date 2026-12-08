@@ -42,6 +42,34 @@ def strip(nR=8, nZ=16, seed=5):
     )
 
 
+def wall_slab():
+    # 9 x 8 nodes on R in [1.5, 2.5], nodes on both walls (8 each),
+    # periodic in Z
+    return us.UnstructuredPoloidalGrid.slab(
+        9,
+        8,
+        1.0,
+        1.0,
+        R0=1.5,
+        jitter=0.2,
+        jitter_dirs="z",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=3,
+        r_on_walls=True,
+    )
+
+
+def jittered_planes(n, count):
+    # count different n x n planes, jittered in Z
+    return [
+        us.UnstructuredPoloidalGrid.slab(
+            n, n, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
+        )
+        for j in range(count)
+    ]
+
+
 def _curved_annulus(shift=0.0, n=200):
     th = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
     outer = np.column_stack(
@@ -82,19 +110,7 @@ class _TiltedSlab(zbfield.Slab):
 
 def _layout_grid(multiple_of=4, dirichlet_walls=True, **kwargs):
     # 9 x 8 nodes, Dirichlet walls at R = 1.5 (8 nodes) and R = 2.5 (8 nodes)
-    pol = us.UnstructuredPoloidalGrid.slab(
-        9,
-        8,
-        1.0,
-        1.0,
-        R0=1.5,
-        jitter=0.2,
-        jitter_dirs="z",
-        periodic_R=False,
-        periodic_Z=True,
-        seed=3,
-        r_on_walls=True,
-    )
+    pol = wall_slab()
     pol.walls = (
         np.flatnonzero(np.isclose(pol.R, 1.5)),
         np.flatnonzero(np.isclose(pol.R, 2.5)),

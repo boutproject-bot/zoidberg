@@ -13,6 +13,7 @@ from ._test_unstructured_helpers import (
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    jittered_planes,
     needs_fork,
     periodic_slab,
 )
@@ -347,12 +348,7 @@ def test_operator_order_four_resolutions():
 def test_dagp_row_blocks_identical(monkeypatch):
     # The per-plane matrices are assembled in blocks of rows (face points):
     # every block size gives the same arrays as the whole plane at once
-    planes = [
-        us.UnstructuredPoloidalGrid.slab(
-            8, 8, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
-        )
-        for j in range(2)
-    ]
+    planes = jittered_planes(8, 2)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     results = []
     for block in (10**9, us_perp.DAGP_ROW_BLOCK, 7, 1):
