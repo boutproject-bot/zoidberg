@@ -41,8 +41,7 @@ _GAUSS2 = (
 # Arnoldi restarts per ARPACK run for planes with more than dense_limit rows:
 # one per ARPACK_ROWS_PER_RESTART rows, at least KRYLOV_MAXITER. The real
 # planes above 4096 rows converge in at most 186 restarts with 6112 rows
-# (Dommaschk 3 mm, 16 runs) and about 435 with 18708 rows (TCV-X21
-# 4e-3:1e-3), so the cap leaves a factor of 3.3 or more
+# and about 435 with 18708 rows, so the cap leaves a factor of 3.3 or more
 KRYLOV_MAXITER = 500
 ARPACK_ROWS_PER_RESTART = 10
 # Lanczos vectors of the retry after a run that did not converge (default

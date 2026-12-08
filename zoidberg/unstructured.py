@@ -2053,7 +2053,7 @@ def build_grid_data(
 
     Which wall options to use: walls that field lines cross between planes
     (divertor plates, limiters): ``map_walls=False`` with
-    ``near_wall_hits=True`` (as the Hermes-3 TCV-X21 example); walls that
+    ``near_wall_hits=True`` (as for a divertor tokamak mesh); walls that
     are flux surfaces: keep the defaults (``map_walls=True``,
     ``near_wall_hits=False``), since ``near_wall_hits`` would create
     artificial wall hits (parallel boundaries) and costs about 3x. With

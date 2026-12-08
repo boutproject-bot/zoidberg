@@ -943,8 +943,8 @@ def test_removed_keywords_refused():
     for name in ("wall_layout", "MXG", "MYG"):
         with pytest.raises(TypeError, match=name):
             us.UnstructuredGrid(pol, np.array([0.0]), 1.0, **{name: 1})
-    # The options after walls_y are keyword-only: the former positions of
-    # MXG and MYG are not taken as multiple_of and dirichlet_walls
+    # The options after walls_y are keyword-only: the positions of the
+    # removed MXG and MYG are not taken as multiple_of and dirichlet_walls
     with pytest.raises(TypeError, match="positional"):
         us.UnstructuredGrid(pol, np.array([0.0]), 1.0, True, False, 1, 1)
     with pytest.raises(TypeError, match="wall_layout"):

@@ -305,8 +305,8 @@ def test_k2_exact_for_tube_invariant_fluxes():
     # (D_b q)_c = [int_{push-forward of c} Q(y_{j+1}) - int_c Q(y_j)] / dV_c;
     # with Q = P + h(y), P quadratic and constant along the field lines,
     # P drops out exactly (area-preserving maps): D_f q = (h_j - h_{j-1}) / dy,
-    # D_b q = (h_{j+1} - h_j) / dy. Tolerance fixed before the first run
-    # (round-off of ~300-term rows, 2 orders of margin): 1e-10 of |D| |q|.
+    # D_b q = (h_{j+1} - h_j) / dy. Tolerance (round-off of ~300-term rows,
+    # 2 orders of margin): 1e-10 of |D| |q|.
     By, Bz, Bzp, xc = 1.0, 0.05, 0.1, 0.0  # Slab field of the bout_mms family
     grid, data, stats = us.make_test_grid("bout_mms", 16, k2_refine=0, k2=True)
     assert stats["k2"]["order"] == 2 and stats["k2"]["tube_volume"] == "dV"
@@ -447,8 +447,7 @@ def test_k2_exact_cylinder():
     # planar dual area, q = Q dl+-/dy A/dV has end-face density Q, and
     # D_f q = (h_j - h_{j-1}) A_c / dV_c, D_b q = (h_{j+1} - h_j) A_c / dV_c
     # for Q = P + h(y), P quadratic in the field-line labels R and
-    # Z - (a + b R) y. Tolerance fixed before the first run, the rule of
-    # the slab tests: 1e-10 of |D| |q|.
+    # Z - (a + b R) y. Tolerance as in the slab tests: 1e-10 of |D| |q|.
     a, b = 0.05, 0.04
     pol, _, layout = us.family_spec("bout_mms_cyl_sheared", 16)
     field = _AffineShearCylinderField(a, b)
@@ -499,8 +498,8 @@ def test_k2_convergence_smooth_flux(family, n):
     # (analytic) field-line maps by one plane, unknowns at the dual-cell
     # centroids. Exact in y, so the error is the perpendicular one,
     # expected O(h^2) (second moments O(dy h^2)/dl, reconstruction
-    # O(h^3)/dl, dl ~ h). Fixed before the first run: observed max-norm
-    # order on n and 2n >= 1.5.
+    # O(h^3)/dl, dl ~ h). Required: observed max-norm order on n and 2n
+    # >= 1.5.
     if family == "bout_mms_iso":
         Bz, Bzp = 0.05, 0.1  # Slab field (By = 1, xcentre = 0)
         Lz, Rmid, Rhalf = 1.0, 0.0, 0.05
@@ -821,7 +820,7 @@ def test_near_wall_hits_needs_triangles_without_wall_nodes():
     field = zbfield.Slab(Bz=0.05, Bzprime=0.0)
     with pytest.raises(ValueError, match="near_wall_hits=True.*every triangle"):
         us.trace_maps(grid, field, near_wall_hits=True)
-    # Without the option the same grid is traced as before
+    # Without the option the same grid is traced
     maps = us.trace_maps(grid, field)
     assert not maps["forward_hit"].any()
 
