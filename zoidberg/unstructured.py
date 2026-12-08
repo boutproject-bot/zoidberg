@@ -273,7 +273,7 @@ from .unstructured_perp import dagp_unstructured
 # (UnstructuredPoloidalGrid.lsq_weights). An ill-conditioned stencil (e.g.
 # next to a wall, where the nearest nodes span too few layers) first grows
 # to k0 + 6 and k0 + 14 nodes, then drops in order
-LSQ_MAX_COND = 1e8
+_LSQ_MAX_COND = 1e8
 
 
 class Stencil(NamedTuple):
@@ -1139,7 +1139,7 @@ class UnstructuredPoloidalGrid:
         strict : bool
             ``ValueError`` instead of a fit of lower order (an
             ill-conditioned fit, condition number above
-            :data:`LSQ_MAX_COND`, first grows to ``k0 + 6`` and ``k0 + 14``
+            :data:`_LSQ_MAX_COND`, first grows to ``k0 + 6`` and ``k0 + 14``
             nodes, then drops in order)
         weight_power : float
             Weight ``(r0 / max(r, r0))**weight_power`` of the nodes in the
@@ -1295,7 +1295,7 @@ class UnstructuredPoloidalGrid:
             su, sv, svt = np.linalg.svd(V, full_matrices=False)
             cond = sv[:, 0] / np.maximum(sv[:, -1], 1e-300)
             last = attempt == len(attempts) - 1
-            good = (cond <= LSQ_MAX_COND) | last
+            good = (cond <= _LSQ_MAX_COND) | last
             if p < order and np.any(good) and strict:
                 raise ValueError(
                     f"{np.sum(good)} stencils ill-conditioned at order {order} "

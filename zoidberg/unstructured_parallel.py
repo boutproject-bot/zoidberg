@@ -450,9 +450,9 @@ def som_weights(
 K2_VERSION = 1
 # Largest condition number of a K2 reconstruction stencil
 # (_k2_reconstruction)
-K2_MAX_COND = 1e6
+_K2_MAX_COND = 1e6
 # Tolerance of refine="auto" of k2_divergence, in node spacings
-K2_REFINE_TOL = 1e-3
+_K2_REFINE_TOL = 1e-3
 
 
 def _dual_triangles(pol):
@@ -690,7 +690,7 @@ def _k2_reconstruction(pol, candidates, order):
     nodes, each at its nearest periodic image.
     Distances are Euclidean (minimum image), weights ``1/(d^2/<d^2> + 0.1)``.
     A stencil whose scaled least-squares matrix has a condition number
-    above :data:`K2_MAX_COND` grows (k, k+6, k+14 neighbours), then drops to the
+    above :data:`_K2_MAX_COND` grows (k, k+6, k+14 neighbours), then drops to the
     next lower order, and finally to a constant (no correction).
 
     Returns ``(nb (n, kmax), P (n, 5, kmax), used_order (n,))``: neighbour
@@ -773,7 +773,7 @@ def _k2_reconstruction(pol, candidates, order):
         A = np.stack(cols, axis=-1) * w[..., None]
         su, sv, svt = np.linalg.svd(A, full_matrices=False)
         cond = sv[:, 0] / np.maximum(sv[:, -1], 1e-300)
-        good = cond <= K2_MAX_COND
+        good = cond <= _K2_MAX_COND
         if not np.any(good):
             continue
         Pk = _pinv_from_svd(su[good], sv[good], svt[good]) * w[good][:, None, :]
@@ -1137,7 +1137,7 @@ def _k2_pull_back(grid, pairs, trace, refine, processes, progress=True):
             max_dev = max(max_dev, float(dev))
         pulled.append((tdp, od))
     if refine == "auto":
-        levels = 0 if max_dev < K2_REFINE_TOL else 1
+        levels = 0 if max_dev < _K2_REFINE_TOL else 1
         if levels == 0:
             pulled = [
                 (_parent_triangles(tdp), od[: len(tdp) // 4]) for tdp, od in pulled
@@ -1323,7 +1323,7 @@ def k2_divergence(
         triangles before their vertices are traced back (piecewise-linear
         image of the curved cells). ``"auto"`` uses 0 if the maps are
         nearly affine (the traced midpoints of the triangle edges lie
-        within :data:`K2_REFINE_TOL` node spacings of the midpoints of the traced
+        within :data:`_K2_REFINE_TOL` node spacings of the midpoints of the traced
         vertices, so that the straight-edged image misplaces at most about
         that fraction of a cell; exactly affine maps give round-off) and 1
         otherwise
