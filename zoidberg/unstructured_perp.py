@@ -351,7 +351,8 @@ def _plane_dagp(
     points that :func:`dagp_unstructured` drops (``perp_walls``). The
     largest real part comes from the dense eigenvalues (exact) for up to
     4096 evolving rows and from ARPACK above (see
-    :func:`_max_real_eigenvalue`).
+    :func:`_max_real_eigenvalue`). See the Notes of
+    :func:`dagp_unstructured` for the limits of this check.
 
     The fits use ``num_coefs(order) + extra`` nodes (default ``extra = 16``;
     order 4 is the default from :func:`zoidberg.unstructured.build_grid_data`).
@@ -736,6 +737,32 @@ def dagp_unstructured(
         normal; possible with centroid unknowns on strongly distorted
         cells), as the two-point coefficient ``|S|^2 / (d . S)`` would be
         infinite or negative
+
+    Notes
+    -----
+    The stability check shows the absence of growing modes only for a
+    constant coefficient (it is made with a = 1, hence it holds for any
+    constant a > 0; above 4096 evolving rows it relies on ARPACK and is not
+    a proof). The evolved operator is ``D A G``: ``G`` gives the
+    face-point fluxes ``S . grad f`` (``dagp_us_gradp``), ``A`` is the
+    diagonal matrix of the face values of a (``dagp_us_value``; the face
+    coefficient a multiplies each face-point flux, the stabilisation
+    points included) and ``D`` is the divergence (``dagp_us_div``). The
+    face values come from least-squares fits of a, so ``A`` is positive
+    only where those fits are. ``G`` also comes from least-squares fits and
+    is not ``-D^T`` (up to the volumes), so, unlike a two-point
+    finite-volume Laplacian, ``D A G`` is not guaranteed to stay free of
+    growing modes when a varies strongly between neighbouring faces.
+    Smooth coefficient profiles (e.g. anomalous diffusion) are expected to
+    be fine; coefficients that change by orders of magnitude over a few
+    cells (e.g. neutral diffusion ``D_n N_n`` near walls or in depleted
+    regions, or flux-limited transport) are not covered by the check.
+    Before using the operator for such terms, compute the largest real
+    part of the eigenvalues of ``D A G`` for representative a (as the check
+    does for a = 1, see ``_max_real_eigenvalue``). In the flux-limited
+    (free-streaming) regime such transport behaves like advection at the
+    thermal speed; the beta stabilisation does not replace an upwind or
+    Lax-type penalty there.
     """
     _require_fork(processes=processes)
     evolving = grid.evolving
