@@ -338,7 +338,9 @@ def recast_faces(source, target, myg=2, radial_only=False):
     tokamak grid (a step in toroidal angle at a fixed place on the field line
     is a step across the field within the flux surface), and ``By_cell_ylow/yhigh`` and
     ``g_22_cell_ylow/yhigh`` give each face along the field its flux-tube
-    area (flux / B) and the distance to the neighbour (area / kpar; where the
+    area (flux / B), ``target_area_factor_ylow/yhigh`` the surface area of a
+    wall face over that area (if the source has ``us_face_area``), and the
+    distance to the neighbour (area / kpar; where the
     source has kpar = 0 on a face the field crosses, as it can next to an
     X-point, the distance is ``NO_CONDUCTION``: flow through the face, no
     conduction). Across
@@ -582,6 +584,13 @@ def recast_faces(source, target, myg=2, radial_only=False):
         )[:, None]
         values[f"By_cell_{low}"] = (jxz / area[f])[:, None]
         values[f"g_22_cell_{low}"] = (step[name][cell] ** 2)[:, None]
+        if "us_face_area" in v:
+            # At a target: surface area of the wall face over the area of the
+            # flux tube (1 / sine of the angle between the field and the wall)
+            at_wall = (fkind[f] == 2) & domain & (area[f] > 0)
+            values[f"target_area_factor_{low}"] = np.where(
+                at_wall, v["us_face_area"][f] / np.where(area[f] > 0, area[f], 1.0), 1.0
+            )[:, None]
         # The metric in the parallel slices: the neighbour's, the cell's own at a target
         second_face = face[there]
         second = np.where(

@@ -346,6 +346,9 @@ def write_faces(path, shuffle=None, extra_wall=0.0, branch=False, no_conduction=
     for k, name in enumerate(names):
         v[f"us_face_{name}"] = np.array([f[k] for f in faces])
     v["us_face_B"] = 1.5 + rng.random(len(faces))
+    # Surface area of each face: larger than the flux-tube area, flux / B
+    tube = np.abs(v["us_face_flux"]) / v["us_face_B"]
+    v["us_face_area"] = np.where(tube > 0, tube * (1 + 9 * rng.random(len(faces))), 0.1)
     # Geometry of the faces and the direction of the poloidal field
     angle = 2 * np.pi * rng.random(len(faces))
     v["us_face_nR"], v["us_face_nZ"] = np.cos(angle), np.sin(angle)
@@ -485,11 +488,19 @@ def test_faces_cell_length(tmp_path):
         length = v["us_vol"][c] / (0.5 * (area[forward[c]] + area[backward[c]]))
         assert np.isclose(np.sqrt(flat["g_22"][u]), length, rtol=1e-13)
         for face, side in ((forward[c], "yhigh"), (backward[c], "ylow")):
+            factor = flat[f"target_area_factor_{side}"][u]
             if v["us_face_kind"][face] == 2:
                 assert np.isclose(
                     np.sqrt(flat[f"g_22_cell_{side}"][u]), length, rtol=1e-13
                 )
+                # The wall's surface area over the area of the flux tube
+                assert np.isclose(
+                    factor, v["us_face_area"][face] / area[face], rtol=1e-13
+                )
+                assert factor > 1.0
                 targets += 1
+            else:
+                assert factor == 1.0
     assert targets == 2 * NR
 
 
