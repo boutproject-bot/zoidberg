@@ -949,7 +949,6 @@ class UnstructuredPoloidalGrid:
         - ``start``, ``end``: face end points, relative to node ``i``
           (unwrapped), oriented so that the normal ``(dZ, -dR)`` of
           ``end - start`` points from ``i`` to ``j``
-        - ``boundary``: True if the edge lies on a domain wall
         """
         if self._faces is not None:
             return self._faces
@@ -971,7 +970,7 @@ class UnstructuredPoloidalGrid:
         flip = (d[:, 1] * xj_rel[:, 0] - d[:, 0] * xj_rel[:, 1]) < 0
         s2 = np.where(flip[:, None], e, s)
         e2 = np.where(flip[:, None], s, e)
-        self._faces = {"i": I, "j": J, "start": s2, "end": e2, "boundary": ~has2}
+        self._faces = {"i": I, "j": J, "start": s2, "end": e2}
         return self._faces
 
     def _invalidate(self):
