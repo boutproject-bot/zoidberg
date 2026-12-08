@@ -1845,11 +1845,16 @@ def slab_metric(grid, field, maps):
             By = By / field.Rfunc(R, Z, y)
         return field.Bmag(R, Z, y), By
 
-    Bmag = np.zeros((ny, n))
-    By = np.zeros((ny, n))
-    for j in range(ny):
-        pol = grid.plane(j)
-        Bmag[j], By[j] = bfield(pol.dof[:, 0], pol.dof[:, 1], grid.ycoords[j])
+    def bfield_planes(R, Z, y):
+        """:func:`bfield` on every plane ``j`` at ``R[j], Z[j], y[j]``"""
+        Bm, Byj = np.zeros((ny, n)), np.zeros((ny, n))
+        for j in range(ny):
+            Bm[j], Byj[j] = bfield(R[j], Z[j], y[j])
+        return Bm, Byj
+
+    R_dof = np.array([grid.plane(j).dof[:, 0] for j in range(ny)])
+    Z_dof = [grid.plane(j).dof[:, 1] for j in range(ny)]
+    Bmag, By = bfield_planes(R_dof, Z_dof, grid.ycoords)
 
     ones = np.ones(shape)
     zeros = np.zeros(shape)
@@ -1880,28 +1885,18 @@ def slab_metric(grid, field, maps):
     # volumes, in which dx*dz cancels; the dual-cell areas are in
     # dagp_us_volume.
     metric["dx"] = ones.copy()
-    metric["By"] = grid.to3d(
-        By
-        * (
-            np.array([grid.plane(j).dof[:, 0] for j in range(ny)])
-            if cylindrical
-            else 1.0
-        )
-    )
+    metric["By"] = grid.to3d(By * (R_dof if cylindrical else 1.0))
 
     # Staggered (half-step) quantities, as written by zoidberg.make_maps
     for name, post, sign in (
         ("forward", "_cell_yhigh", +1),
         ("backward", "_cell_ylow", -1),
     ):
-        Bh = np.zeros((ny, n))
-        Byh = np.zeros((ny, n))
-        for j in range(ny):
-            Bh[j], Byh[j] = bfield(
-                maps[f"{name}_half_R"][j],
-                maps[f"{name}_half_Z"][j],
-                grid.ycoords[j] + 0.5 * sign * dy[j],
-            )
+        Bh, Byh = bfield_planes(
+            maps[f"{name}_half_R"],
+            maps[f"{name}_half_Z"],
+            grid.ycoords + 0.5 * sign * dy,
+        )
         # g_22 from B_y / R (as g_22 at the nodes); By_cell_* is B_y itself
         metric[f"g_22{post}"] = grid.to3d((Bh / Byh) ** 2)
         if cylindrical:
@@ -1909,14 +1904,9 @@ def slab_metric(grid, field, maps):
         metric[f"By{post}"] = grid.to3d(Byh)
 
     for name, sign in (("forward", +1), ("backward", -1)):
-        Bm = np.zeros((ny, n))
-        Byp = np.zeros((ny, n))
-        for j in range(ny):
-            Bm[j], Byp[j] = bfield(
-                maps[f"{name}_R"][j],
-                maps[f"{name}_Z"][j],
-                grid.ycoords[j] + sign * dy[j],
-            )
+        Bm, Byp = bfield_planes(
+            maps[f"{name}_R"], maps[f"{name}_Z"], grid.ycoords + sign * dy
+        )
         pg_22 = grid.to3d((Bm / Byp) ** 2)
         metric.update(
             {
