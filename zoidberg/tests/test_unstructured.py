@@ -14,6 +14,7 @@ from ._test_unstructured_helpers import (
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    euler_characteristic,
     needs_fork,
     periodic_slab,
     strip,
@@ -34,16 +35,16 @@ def test_volumes_tile_domain(make):
     pol = make()
     vol = pol.dual_volumes()
     assert np.all(vol > 0)
-    assert np.isclose(vol.sum(), pol.total_area(), rtol=1e-12)
+    assert np.isclose(vol.sum(), pol._total_area(), rtol=1e-12)
 
 
 def test_euler_characteristic():
-    assert periodic_slab().euler_characteristic() == 0  # torus
-    assert strip().euler_characteristic() == 0  # annulus / periodic strip
+    assert euler_characteristic(periodic_slab()) == 0  # torus
+    assert euler_characteristic(strip()) == 0  # annulus / periodic strip
     disc = us.UnstructuredPoloidalGrid.slab(
         6, 8, 1.0, 1.0, periodic_Z=False, jitter=0.2, seed=1
     )
-    assert disc.euler_characteristic() == 1
+    assert euler_characteristic(disc) == 1
 
 
 def test_face_orientation_closes_cells():
@@ -778,7 +779,7 @@ def test_gmsh_polygon_walls():
         outer, hole, mesh_size=0.05, polygon=True, centroid_dofs=False
     )
     w_in, w_out = pol.walls
-    assert pol.euler_characteristic() == 0
+    assert euler_characteristic(pol) == 0
     assert len(w_out) == int(np.ceil(4.001 / 0.05))
     for corners, wall in ((outer[[0, 1, 2, 4]], w_out), (hole, w_in)):
         d = np.linalg.norm(pol.points[wall][None] - corners[:, None], axis=2)

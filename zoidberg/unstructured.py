@@ -900,17 +900,6 @@ class UnstructuredPoloidalGrid:
         b = tri[:, 2] - tri[:, 0]
         return 0.5 * np.sum(np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]))
 
-    def total_area(self):
-        return self._total_area()
-
-    def euler_characteristic(self):
-        """V - E + F (2 on a sphere/disc+outside, 1 for a disc, 0 on a torus)."""
-        edges = set()
-        for t in self.triangles:
-            for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
-                edges.add((min(a, b), max(a, b)))
-        return self.n_nodes - len(edges) + len(self.triangles)
-
     # ------------------------------------------------------------------
     # Dual mesh
 

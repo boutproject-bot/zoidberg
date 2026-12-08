@@ -52,6 +52,15 @@ def _curved_annulus(shift=0.0, n=200):
     return outer, inner
 
 
+def euler_characteristic(pol):
+    """V - E + F of a plane (1 for a disc, 0 on a torus or an annulus)."""
+    edges = set()
+    for t in pol.triangles:
+        for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+            edges.add((min(a, b), max(a, b)))
+    return pol.n_nodes - len(edges) + len(pol.triangles)
+
+
 def _csr_from(data, name, shape):
     from scipy.sparse import csr_matrix
 
