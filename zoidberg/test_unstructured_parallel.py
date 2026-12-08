@@ -1214,6 +1214,54 @@ def test_fork_pool_refuses_without_fork(monkeypatch, methods, platform):
         us_common._fork_pool(2)
 
 
+@pytest.mark.parametrize(
+    "call, argument",
+    [
+        ("trace_maps", "processes"),
+        ("dagp_unstructured", "processes"),
+        ("k2_divergence", "processes"),
+        ("k2_divergence", "trace_processes"),
+        ("build_grid_data", "processes"),
+        ("build_grid_data", "trace_processes"),
+        ("add_k2_to_file", "processes"),
+        ("add_k2_to_file", "trace_processes"),
+        ("make_test_grid", "processes"),
+        ("make_test_grid", "trace_processes"),
+    ],
+)
+def test_entry_points_refuse_workers_without_fork_at_once(
+    monkeypatch, tmp_path, call, argument
+):
+    # The error comes on entry, before any work (here: before a field-line
+    # tracer is made), and names the argument
+    import multiprocessing
+    import sys
+
+    from .unstructured_test_grids import family_grid
+
+    grid, field = family_grid("bout_mms", 8)
+
+    def work_started(*args, **kwargs):
+        raise AssertionError("work started before the fork check")
+
+    monkeypatch.setattr(fieldtracer, "FieldTracer", work_started)
+    monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: ["spawn"])
+    monkeypatch.setattr(sys, "platform", "win32")
+    kw = {argument: 2}
+    calls = {
+        "trace_maps": lambda: us.trace_maps(grid, field, **kw),
+        "dagp_unstructured": lambda: us.dagp_unstructured(grid, None, None, **kw),
+        "k2_divergence": lambda: us.k2_divergence(grid, field, None, None, **kw),
+        "build_grid_data": lambda: us.build_grid_data(grid, field, **kw),
+        "add_k2_to_file": lambda: us.add_k2_to_file(
+            str(tmp_path / "g.nc"), grid, field, **kw
+        ),
+        "make_test_grid": lambda: us.make_test_grid("bout_mms", 8, k2=True, **kw),
+    }
+    with pytest.raises(RuntimeError, match=rf"{argument} > 1 needs the 'fork'"):
+        calls[call]()
+
+
 @pytest.fixture
 def pool_sizes(monkeypatch):
     """max_workers of every worker pool created, in order"""

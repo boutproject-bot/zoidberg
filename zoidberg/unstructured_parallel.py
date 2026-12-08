@@ -31,6 +31,7 @@ from .unstructured_common import (
     _fork_pool,
     _pinv_from_svd,
     _progress,
+    _require_fork,
     is_cylindrical,
     num_coefs,
 )
@@ -177,6 +178,7 @@ def trace_maps(
         ``forward_half_R``/``forward_half_Z`` (positions half way to the
         next plane), and the same for ``backward``
     """
+    _require_fork(processes=processes)
     tracer = fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
     ny, n = grid.ny, grid.n_nodes
     dy = grid.dy()
@@ -1418,6 +1420,7 @@ def k2_divergence(
         Statistics (refinement level, tube-volume mode, number of pieces,
         self-check results, times)
     """
+    _require_fork(processes=processes, trace_processes=trace_processes)
     t_start = time.time()
     if order not in (0, 1, 2):
         raise ValueError("k2 order must be 0, 1 or 2")

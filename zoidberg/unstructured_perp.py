@@ -24,6 +24,7 @@ from .unstructured_common import (
     _drop_trees,
     _fork_pool,
     _progress,
+    _require_fork,
     num_coefs,
 )
 
@@ -682,6 +683,7 @@ def dagp_unstructured(
         calling process (the per-plane warnings of worker processes are
         not seen there)
     """
+    _require_fork(processes=processes)
     evolving = grid.evolving
     # Planes are processed one at a time and their blocks released after use
     # (planes that share one UnstructuredPoloidalGrid, or have exactly the

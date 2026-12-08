@@ -2159,6 +2159,7 @@ def build_grid_data(
         :func:`k2_divergence` (``None`` without K2), and the numbers of
         wall hits ``forward_hits`` and ``backward_hits``
     """
+    _common._require_fork(processes=processes, trace_processes=trace_processes)
     grid._check_placement()
     _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, _stacklevel + 1)
     maps = trace_maps(
@@ -2488,8 +2489,7 @@ def gmsh_planes(
     processes = operator.index(processes)
     if processes < 1:
         raise ValueError(f"processes must be at least 1, not {processes}")
-    if processes > 1:
-        _common._require_fork()
+    _common._require_fork(processes=processes)
     if inners is None:
         inners = [None] * ny
     outer_size = mesh_size if wall_size is None else wall_size
@@ -2583,6 +2583,10 @@ def add_k2_to_file(
 
     import netCDF4
 
+    _common._require_fork(
+        processes=k2_options.get("processes"),
+        trace_processes=k2_options.get("trace_processes"),
+    )
     names = [
         "cell_number",
         "total_cells",

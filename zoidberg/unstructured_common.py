@@ -9,6 +9,7 @@ For example, ``_fork_pool``, ``_csr`` and ``_csr_vars`` are bound in both
 """
 
 import functools
+import operator
 
 import numpy as np
 
@@ -95,12 +96,20 @@ def _fork_supported():
     )
 
 
-def _require_fork():
-    """Raise ``RuntimeError`` unless worker processes can be forked."""
-    if not _fork_supported():
-        raise RuntimeError(
-            "processes > 1 needs the 'fork' start method (Linux); use processes=1"
-        )
+def _require_fork(**counts):
+    """Raise ``RuntimeError`` if one of the worker counts ``counts`` (e.g.
+    ``processes=2``, ``trace_processes=None``) is above 1 and worker
+    processes cannot be forked. The message names that argument; the
+    entry points of the public functions call this before any work."""
+    for name, count in counts.items():
+        try:
+            many = count is not None and operator.index(count) > 1
+        except TypeError:
+            continue  # invalid type: reported by the caller as before
+        if many and not _fork_supported():
+            raise RuntimeError(
+                f"{name} > 1 needs the 'fork' start method (Linux); use {name}=1"
+            )
 
 
 def _fork_pool(processes):
@@ -111,7 +120,7 @@ def _fork_pool(processes):
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
 
-    _require_fork()
+    _require_fork(processes=processes)
     return ProcessPoolExecutor(
         max_workers=processes, mp_context=multiprocessing.get_context("fork")
     )
