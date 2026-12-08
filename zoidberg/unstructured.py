@@ -541,7 +541,6 @@ class UnstructuredPoloidalGrid:
         n_inner=None,
         n_nodes=None,
         relax=False,
-        morton=True,
         centroid_dofs=True,
         wall_size=None,
         wall_distance=None,
@@ -569,8 +568,6 @@ class UnstructuredPoloidalGrid:
         relax : bool
             Apply :meth:`centroidal_relax` (wall nodes stay fixed). Not
             needed with ``centroid_dofs``
-        morton : bool
-            Sort the interior nodes in Morton order
         centroid_dofs : bool
             Place the unknowns at the dual-cell centroids
             (:meth:`use_centroid_dofs`), which gives second-order
@@ -588,8 +585,8 @@ class UnstructuredPoloidalGrid:
             previous one are merged; every segment gets at least one wall
             node, so a contour needs at least as many wall nodes as segments
 
-        The nodes are ordered inner wall, interior, outer wall, and
-        ``walls`` is set accordingly. gmsh is imported only here.
+        The nodes are ordered inner wall, interior (in Morton order), outer
+        wall, and ``walls`` is set accordingly. gmsh is imported only here.
         """
         return cls._from_gmsh(
             outer,
@@ -599,7 +596,6 @@ class UnstructuredPoloidalGrid:
             n_inner,
             n_nodes,
             relax,
-            morton,
             centroid_dofs,
             wall_size,
             wall_distance,
@@ -616,7 +612,6 @@ class UnstructuredPoloidalGrid:
         n_inner,
         n_nodes,
         relax,
-        morton,
         centroid_dofs,
         wall_size,
         wall_distance,
@@ -696,7 +691,7 @@ class UnstructuredPoloidalGrid:
         on_wall[outer_nodes] = True
         on_wall[inner_nodes] = True
         inside = np.flatnonzero(~on_wall)
-        if morton and len(inside):
+        if len(inside):
             inside = inside[_morton_order(pts[inside, 0], pts[inside, 1])]
         perm = np.concatenate([inner_nodes, inside, outer_nodes])
         inverse = np.empty_like(perm)
@@ -728,14 +723,14 @@ class UnstructuredPoloidalGrid:
         periodic_R=False,
         periodic_Z=True,
         seed=0,
-        morton=True,
         relax=True,
         r_on_walls=False,
     ):
         """Jittered lattice on ``[R0, R0+Lx] x [Z0, Z0+Lz)``.
 
         Each lattice quadrilateral is split along a randomly chosen diagonal,
-        which gives irregular connectivity.
+        which gives irregular connectivity. The nodes are sorted in Morton
+        order.
 
         Parameters
         ----------
@@ -760,8 +755,6 @@ class UnstructuredPoloidalGrid:
             Periodic directions
         seed : int
             Seed of the random numbers
-        morton : bool
-            Sort the nodes in Morton order
         relax : bool
             Move the nodes to the centroids of their dual cells afterwards
             (:meth:`centroidal_relax`). This is needed for a second-order
@@ -817,11 +810,10 @@ class UnstructuredPoloidalGrid:
         tris = np.array(tris)
         R, Z = R.ravel(), Z.ravel()
 
-        if morton:
-            perm = _morton_order(R, Z)
-            inverse = np.empty_like(perm)
-            inverse[perm] = np.arange(len(perm))
-            R, Z, tris = R[perm], Z[perm], inverse[tris]
+        perm = _morton_order(R, Z)
+        inverse = np.empty_like(perm)
+        inverse[perm] = np.arange(len(perm))
+        R, Z, tris = R[perm], Z[perm], inverse[tris]
 
         grid = cls(
             R,
@@ -2360,7 +2352,6 @@ def _mesh_plane(outer, inner, n_nodes, first, kw):
         kw["n_inner"],
         n_nodes,
         False,
-        True,
         False,
         kw["wall_size"],
         kw["wall_distance"],
