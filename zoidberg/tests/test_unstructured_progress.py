@@ -7,7 +7,12 @@ import pytest
 
 from .. import unstructured as us
 from .. import unstructured_common as us_common
-from ._test_unstructured_helpers import _layout_grid, _TiltedSlab, needs_fork
+from ._test_unstructured_helpers import (
+    _layout_grid,
+    _TiltedSlab,
+    assert_same_data,
+    needs_fork,
+)
 
 
 class FakeBar:
@@ -38,12 +43,6 @@ def _build(**kwargs):
     return data
 
 
-def _assert_same(a, b):
-    assert a.keys() == b.keys()
-    for k in a:
-        np.testing.assert_array_equal(np.asarray(a[k]), np.asarray(b[k]), err_msg=k)
-
-
 def test_progress_does_not_change_results(monkeypatch):
     FakeBar.bars = []
     monkeypatch.setattr(us_common, "tqdm", FakeBar)
@@ -51,9 +50,9 @@ def test_progress_does_not_change_results(monkeypatch):
     shown = list(FakeBar.bars)
     off = _build(progress=False)
     assert len(FakeBar.bars) == len(shown)  # progress=False: no bar
-    _assert_same(on, off)
+    assert_same_data(on, off)
     # Default: bars on
-    _assert_same(on, _build())
+    assert_same_data(on, _build())
     assert len(FakeBar.bars) == 2 * len(shown)
 
 
@@ -73,7 +72,7 @@ def test_works_without_tqdm(monkeypatch):
     # tqdm not importable: no bar, no error, the same results
     ref = _build(progress=False)
     monkeypatch.setattr(us_common, "tqdm", None)
-    _assert_same(_build(progress=True), ref)
+    assert_same_data(_build(progress=True), ref)
 
 
 @needs_fork
@@ -84,7 +83,7 @@ def test_progress_in_worker_processes(monkeypatch):
     on = _build(progress=True, processes=2)
     for b in FakeBar.bars:
         assert b.n == b.total, b.desc
-    _assert_same(on, _build(progress=False))
+    assert_same_data(on, _build(progress=False))
 
 
 def test_gmsh_planes_progress(monkeypatch):
@@ -124,4 +123,4 @@ def test_real_tqdm_no_monitor_thread_no_fork_warning(monkeypatch):
         warnings.simplefilter("error", DeprecationWarning)  # multi-threaded fork
         on = _build(progress=True, processes=2)
     assert not any(t.name == "TqdmMonitor" for t in threading.enumerate())
-    _assert_same(on, _build(progress=False))
+    assert_same_data(on, _build(progress=False))

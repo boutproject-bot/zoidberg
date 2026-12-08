@@ -15,6 +15,7 @@ from ._test_unstructured_helpers import (
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    assert_same_data,
     euler_characteristic,
     periodic_slab,
     strip,
@@ -1121,10 +1122,7 @@ def test_wall_placement_without_dirichlet_walls():
     d_e, _ = us.build_grid_data(g_e, field, k2=True)
     d_s, _ = us.build_grid_data(g_s, field, k2=True)
     assert d_e["wall_placement"] == 0 and d_s["wall_placement"] == 0
-    assert set(d_e) == set(d_s)
-    for k in d_e:
-        a, b = np.asarray(d_e[k]), np.asarray(d_s[k])
-        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), k
+    assert_same_data(d_e, d_s)
 
 
 def test_wall_placement_balance():

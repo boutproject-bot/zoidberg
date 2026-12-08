@@ -13,6 +13,7 @@ from ._test_unstructured_helpers import (
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    assert_same_data,
     jittered_planes,
     needs_fork,
     periodic_slab,
@@ -463,10 +464,7 @@ def test_dagp_once_for_identical_planes(monkeypatch, processes):
     assert ref_stats["dagp"]["planes_computed"] == 5
     if processes == 1:
         assert len(computed) == 5
-    assert data.keys() == ref.keys()
-    for key in ref:
-        x, y = np.asarray(ref[key]), np.asarray(data[key])
-        assert x.dtype == y.dtype and x.tobytes() == y.tobytes(), key
+    assert_same_data(ref, data)
     # The matrices of the plane that differs by one bit differ
     n = data["dagp_us_n_facepoints"] // 6
     w = data["dagp_us_gradp_weights"]

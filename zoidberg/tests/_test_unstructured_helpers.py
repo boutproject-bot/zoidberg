@@ -90,6 +90,16 @@ def euler_characteristic(pol):
     return pol.n_nodes - len(edges) + len(pol.triangles)
 
 
+def assert_same_data(a, b, label=None):
+    """The dicts of grid data ``a`` and ``b`` have the same keys and bit for
+    bit equal values (dtype, shape and bytes)."""
+    assert a.keys() == b.keys(), label
+    for key in a:
+        x, y = np.asarray(a[key]), np.asarray(b[key])
+        same = x.dtype == y.dtype and x.shape == y.shape
+        assert same and x.tobytes() == y.tobytes(), (label, key)
+
+
 def _csr_from(data, name, shape):
     from scipy.sparse import csr_matrix
 

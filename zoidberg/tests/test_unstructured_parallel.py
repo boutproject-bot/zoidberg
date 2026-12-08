@@ -17,6 +17,7 @@ from ._test_unstructured_helpers import (
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    assert_same_data,
     jittered_planes,
     needs_fork,
     strip,
@@ -1080,8 +1081,7 @@ def test_field_tracer_is_used():
     # Worker processes inherit the tracer: identical grid
     _, forked, stats2 = _spiral_grid(field_tracer=_SpiralTracer(), processes=2)
     assert stats2["som"]["snapped"] == n_legs
-    for key in exact:
-        np.testing.assert_array_equal(np.asarray(forked[key]), np.asarray(exact[key]))
+    assert_same_data(forked, exact)
 
 
 class _RecordingTracer:
@@ -1109,9 +1109,7 @@ def test_field_tracer_used_by_k2(tmp_path):
     _, data, _ = us.make_test_grid("bout_mms", 8, k2=True, field_tracer=tracer)
     assert {len(y) for y in tracer.calls} == {2, 3}
     assert sum(len(y) == 3 for y in tracer.calls) == 2 * grid.ny
-    assert data.keys() == ref.keys()
-    for key in ref:
-        np.testing.assert_array_equal(np.asarray(data[key]), np.asarray(ref[key]))
+    assert_same_data(data, ref)
     # add_k2_to_file
     path = str(tmp_path / "g.nc")
     us.make_test_grid("bout_mms", 8, filename=path, k2=False)
@@ -1282,10 +1280,7 @@ def test_trace_maps_chunks_in_processes(pool_sizes, monkeypatch):
     )
     three = us.trace_maps(grid, field, processes=3)
     assert pool_sizes == [3] and n_tasks == [2, 2]
-    assert sorted(one) == sorted(three)
-    for key in one:
-        assert one[key].dtype == three[key].dtype
-        assert one[key].tobytes() == three[key].tobytes(), key
+    assert_same_data(one, three)
 
 
 def _trace_processes_grid(**kwargs):
@@ -1325,10 +1320,7 @@ def test_trace_processes(pool_sizes, monkeypatch):
         if kwargs.get("trace_processes") != 1:
             assert n_tasks[:6] == [1] * 6 and len(n_tasks) == 12, kwargs
             assert min(n_tasks[6:]) > 1, kwargs
-        assert data.keys() == ref.keys()
-        for key in ref:
-            a, b = np.asarray(ref[key]), np.asarray(data[key])
-            assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), (kwargs, key)
+        assert_same_data(ref, data, kwargs)
 
 
 @needs_fork
@@ -1345,8 +1337,7 @@ def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
     )
     _, forked, _ = _spiral_grid(field_tracer=_SpiralTracer(), trace_processes=2)
     assert pool_sizes == [2] and n_tasks == [1] * (2 * _SPIRAL_NY)
-    for key in exact:
-        np.testing.assert_array_equal(np.asarray(forked[key]), np.asarray(exact[key]))
+    assert_same_data(forked, exact)
     # Maps and K2
     pool_sizes.clear()
     n_tasks.clear()
@@ -1355,9 +1346,7 @@ def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
         "bout_mms", 8, k2=True, field_tracer=_RecordingTracer(field), trace_processes=2
     )
     assert pool_sizes == [2, 2] and n_tasks == [1] * (4 * grid.ny)
-    assert data.keys() == ref.keys()
-    for key in ref:
-        np.testing.assert_array_equal(np.asarray(data[key]), np.asarray(ref[key]))
+    assert_same_data(data, ref)
 
 
 @needs_fork
@@ -1377,10 +1366,7 @@ def test_trace_processes_many_chunks(monkeypatch):
         None, planes, field, trace_processes=3, **options
     )
     assert n_tasks == [1] * 4 + [4] * 4
-    assert data.keys() == ref.keys()
-    for key in ref:
-        a, b = np.asarray(ref[key]), np.asarray(data[key])
-        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), key
+    assert_same_data(ref, data)
 
 
 def test_concatenated_results_releases_tasks():
