@@ -947,8 +947,6 @@ def _k2_pair_task(task):
                     n_rows,
                 )
             )
-        if not parts:
-            return np.zeros(0, int), np.zeros(0, int), np.zeros(0)
         return merged(*(np.concatenate(x) for x in zip(*parts)), n_rows)
 
     T = deposit(k, o, mom, n_dst)

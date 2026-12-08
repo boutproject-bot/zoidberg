@@ -73,11 +73,6 @@ def _max_real_eigenvalue(L, dense_limit=4096, plane=None):
             )
             return np.nan
         return max_re
-    if ev.size == 0:
-        warnings.warn(
-            f"No eigenvalue converged{where}: stability not verified", stacklevel=2
-        )
-        return np.nan
     return float(np.max(ev.real)) / scale
 
 
@@ -298,8 +293,7 @@ def _plane_dagp(
     Returns a dict with
 
     - ``n_fp``; ``fi``, ``fj`` (n_fp,): the nodes ``i < j`` of the face of
-      each face point; ``owner_node`` (n_fp,): the lower of the two
-      (the assembly takes the evolving node at a wall face)
+      each face point
     - ``inds`` (n_fp, k) int32, ``w_grad`` (n_fp, k): the flux
       ``S . grad f`` through each face point (with beta)
     - ``w_val`` (n_fp, k): the value at each face point from the same fit
@@ -539,7 +533,6 @@ def _plane_dagp(
         v_inds, v_val = fit.inds, fit.value
         fallback += fit.fallback
         del fit
-    owner_node = np.minimum(fi, fj)
     # Smaller block (it is pickled to the calling process and alive during
     # the assembly): the stencils hold node numbers of this plane, which
     # fit in int32
@@ -558,7 +551,6 @@ def _plane_dagp(
         "v_val": v_val,
         "fi": fi,
         "fj": fj,
-        "owner_node": owner_node,
         "pos_i": pos_i,
         "edge": edge_fp,
         "left_inds": left_inds,
