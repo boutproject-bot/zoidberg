@@ -2551,8 +2551,9 @@ def add_k2_to_file(
     Parameters
     ----------
     filename : str
-        The grid file. It must have ``wall_layout = 1`` (other files must
-        be regenerated)
+        The grid file. It must have ``wall_layout = 1`` and
+        ``unstructured_version`` = :data:`UNSTRUCTURED_VERSION` (other files
+        must be regenerated)
     grid : UnstructuredGrid
         The grid that the file was made with (e.g. from :func:`family_grid`):
         the file stores neither the triangulations nor the field. It is
@@ -2622,6 +2623,17 @@ def add_k2_to_file(
         file_placement = 0  # absent: walls at the x ends
         if "wall_placement" in f.variables:
             file_placement = int(np.asarray(f["wall_placement"][...]))
+        file_version = 1  # absent: version 1
+        if "unstructured_version" in f.variables:
+            file_version = int(np.asarray(f["unstructured_version"][...]))
+    if file_version != UNSTRUCTURED_VERSION:
+        # The K2 matrices use the file's dy and g_22, whose definitions
+        # depend on the version: no files of mixed versions
+        raise ValueError(
+            f"{filename}: unstructured_version = {file_version}, but this zoidberg "
+            f"writes version {UNSTRUCTURED_VERSION}; regenerate the grid with this "
+            "zoidberg"
+        )
     if file_layout != 1:
         found = (
             "wall_layout is missing"

@@ -633,6 +633,33 @@ def test_grid_generation_memory_scaling():
     assert per_cell[24] < 1.2 * per_cell[16], per_cell
 
 
+@pytest.mark.parametrize("version", [None, 1])
+def test_add_k2_to_file_refuses_other_versions(tmp_path, version):
+    # A file of another grid-format version (without unstructured_version:
+    # 1) is refused, so that no file mixes versions
+    import netCDF4
+
+    path = tmp_path / "g.nc"
+    us.make_test_grid("bout_mms", 8, filename=str(path), k2=False)
+    if version is None:
+        with (
+            netCDF4.Dataset(path) as src,
+            netCDF4.Dataset(tmp_path / "old.nc", "w") as dst,
+        ):
+            for name, d in src.dimensions.items():
+                dst.createDimension(name, len(d))
+            for name, v in src.variables.items():
+                if name != "unstructured_version":
+                    dst.createVariable(name, v.dtype, v.dimensions)[...] = v[...]
+        path = tmp_path / "old.nc"
+    else:
+        with netCDF4.Dataset(path, "a") as f:
+            f["unstructured_version"][...] = version
+    grid, field = us.family_grid("bout_mms", 8)
+    with pytest.raises(ValueError, match="unstructured_version = 1.*regenerate"):
+        us.add_k2_to_file(str(path), grid, field)
+
+
 def test_lsq_blocks_and_repeated_targets_identical():
     # lsq_weights solves each target independently: processing the targets
     # in blocks and fitting repeated targets once give the same weights
