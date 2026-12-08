@@ -273,11 +273,16 @@ def _plane_dagp(
     evolving=None,
     perp_walls=True,
     plane=None,
+    upwinding=False,
+    flows=False,
 ):
     """Pieces of the perpendicular operator of one plane, in the plane's
     own node and face-point numbers.
 
     ``plane`` (index of the plane, for warnings) is only a label.
+    ``upwinding`` and ``flows``: also compute the upwind reconstructions
+    and the face-point positions of the flows (see
+    :func:`dagp_unstructured`); without them these entries are ``None``.
 
     Face points and stencils. With F dual faces (one per primal edge
     ``i < j``, :meth:`zoidberg.unstructured.UnstructuredPoloidalGrid.faces`)
@@ -302,9 +307,10 @@ def _plane_dagp(
       ``v_inds``, ``v_val`` (n_fp, kmax of the value fit) are used
       (``None`` otherwise)
     - ``left_inds``, ``left_w``, ``right_inds``, ``right_w`` (n_fp, kmax):
-      upwind reconstruction from the unknown of node ``i`` / ``j``
+      upwind reconstruction from the unknown of node ``i`` / ``j`` (only
+      with ``upwinding``)
     - ``pos_i`` (n_fp, 2): face point relative to node ``i``; ``edge``
-      (n_fp, 2): ``x_j - x_i``
+      (n_fp, 2): ``x_j - x_i`` (only with ``flows``)
     - ``vol`` (n_nodes,): dual-cell areas (times R if ``cylindrical``)
     - ``fallback``: number of fits of lower order; ``beta``: final
       stabilisation factor; ``max_re``: largest real part of the
@@ -495,17 +501,21 @@ def _plane_dagp(
         )
         del div, s_grad, w_grad_q
 
-    # Upwind reconstruction of a at each face point from either side.
-    # Offsets of the face points from the unknowns (nodes or dual-cell
-    # centroids) on the two sides
-    off_l, off_r = pos_i, pos_i - edge_fp
-    if shift is not None:
-        off_l, off_r = off_l + shift[fi], off_r + shift[fj]
-    left_inds, left_w, right_inds, right_w, r_fallback = _upwind_stencils(
-        iso, fi, fj, off_l, off_r, dict(lsq, gradient=False)
-    )
-    del off_l, off_r
-    fallback += r_fallback
+    # Upwind reconstruction of a at each face point from either side (only
+    # on request). Offsets of the face points from the unknowns (nodes or
+    # dual-cell centroids) on the two sides
+    left_inds = left_w = right_inds = right_w = None
+    if upwinding:
+        off_l, off_r = pos_i, pos_i - edge_fp
+        if shift is not None:
+            off_l, off_r = off_l + shift[fi], off_r + shift[fj]
+        left_inds, left_w, right_inds, right_w, r_fallback = _upwind_stencils(
+            iso, fi, fj, off_l, off_r, dict(lsq, gradient=False)
+        )
+        del off_l, off_r
+        fallback += r_fallback
+    if not flows:
+        pos_i = edge_fp = None
 
     # Face values of the coefficient a. By default they come from the
     # gradient fit; a separate lower-order fit is enough for second order
@@ -632,6 +642,8 @@ def dagp_unstructured(
     perp_walls=True,
     *,
     progress=True,
+    upwinding=False,
+    flows=False,
     **plane_options,
 ):
     """Global CSR matrices for ``FV::Div_a_Grad_perp_FCI_unstructured``.
@@ -674,13 +686,24 @@ def dagp_unstructured(
         remaining faces (between two evolving nodes) sum to zero over the
         evolving cells. The walls are **not** fully insulating, however:
         the least-squares stencils of the remaining faces (``gradp``,
-        ``value``, and the upwind ``left``/``right``) are still fitted over
+        ``value``, and with ``upwinding`` the upwind ``left``/``right``) are
+        still fitted over
         all nearby nodes, wall nodes included, so the Dirichlet wall values
         still enter the fluxes between evolving cells next to a wall (e.g.
         a uniform field with another wall value is not a steady state: the
         wall values redistribute the quantity between those cells, without
         changing its total). This is a known limitation; fitting those
         faces over evolving nodes only would remove it
+    upwinding : bool
+        Also compute the upwind reconstructions ``dagp_us_left`` and
+        ``dagp_us_right`` (needed only by BOUT++ calls with upwinding; they
+        are about half of the perpendicular-operator data). False (the
+        default): they are neither computed nor returned
+    flows : bool
+        Also compute the flow matrices ``dagp_us_flowR`` and
+        ``dagp_us_flowZ`` (cell average of the flux vector, needed only by
+        BOUT++ calls that ask for the flows). False (the default): they are
+        neither computed nor returned
     **plane_options
         Further options of :func:`_plane_dagp` (``extra``, ``value_order``,
         ``cylindrical``, ``stabilisation``, ...)
@@ -768,6 +791,8 @@ def dagp_unstructured(
         strict=strict,
         evolving=evolving,
         perp_walls=perp_walls,
+        upwinding=upwinding,
+        flows=flows,
         **plane_options,
     )
     # First plane index of each distinct poloidal grid, in order of use
@@ -794,7 +819,8 @@ def dagp_unstructured(
     stats["unstable_planes"] = []
     unstable_max = []  # (max_re, beta) of the unstable planes, for the warning
     stats["planes_computed"] = len(first_use)
-    row_mats = {name: ([], [], []) for name in ("gradp", "value", "left", "right")}
+    row_names = ("gradp", "value") + (("left", "right") if upwinding else ())
+    row_mats = {name: ([], [], []) for name in row_names}
     dr, dc, dv = [], [], []
     fR, fZ = [], []  # cell-averaged flux vector (rows and columns of div)
     owners = []
@@ -859,8 +885,9 @@ def dagp_unstructured(
                 add_rows("value", b["inds"][keep], b["w_val"][keep], cells)
             else:
                 add_rows("value", b["v_inds"][keep], b["v_val"][keep], cells)
-            add_rows("left", b["left_inds"][keep], b["left_w"][keep], cells)
-            add_rows("right", b["right_inds"][keep], b["right_w"][keep], cells)
+            if upwinding:
+                add_rows("left", b["left_inds"][keep], b["left_w"][keep], cells)
+                add_rows("right", b["right_inds"][keep], b["right_w"][keep], cells)
             mi, mj = evolving[fi], evolving[fj]
             dr.append(cells[fi][mi])
             dc.append(rows[mi])
@@ -868,13 +895,16 @@ def dagp_unstructured(
             dr.append(cells[fj][mj])
             dc.append(rows[mj])
             dv.append(-1.0 / b["vol"][fj][mj])
-            # The physical flux is -a grad f, so the outward flux of node i through
-            # this face point is -F (F = a S.grad f) and that of node j is +F.
-            # Cell average of the flux vector: sum (x_f - x_node) * outward / V
-            pos_i, pos_j = b["pos_i"][keep], b["pos_i"][keep] - b["edge"][keep]
-            vi, vj = b["vol"][fi], b["vol"][fj]
-            fR += [-pos_i[mi, 0] / vi[mi], pos_j[mj, 0] / vj[mj]]
-            fZ += [-pos_i[mi, 1] / vi[mi], pos_j[mj, 1] / vj[mj]]
+            if flows:
+                # The physical flux is -a grad f, so the outward flux of node i
+                # through this face point is -F (F = a S.grad f) and that of
+                # node j is +F. Cell average of the flux vector:
+                # sum (x_f - x_node) * outward / V
+                pos_i = b["pos_i"][keep]
+                pos_j = pos_i - b["edge"][keep]
+                vi, vj = b["vol"][fi], b["vol"][fj]
+                fR += [-pos_i[mi, 0] / vi[mi], pos_j[mj, 0] / vj[mj]]
+                fZ += [-pos_i[mi, 1] / vi[mi], pos_j[mj, 1] / vj[mj]]
             # Owned with an evolving node
             owner_node = np.where(mi & mj, np.minimum(fi, fj), np.where(mi, fi, fj))
             owners.append(cells[owner_node])
@@ -912,7 +942,7 @@ def dagp_unstructured(
         "dagp_us_n_facepoints": n_fp_total,
         "dagp_us_facepoint_owner": np.concatenate(owners).astype(int),
     }
-    for name in ("gradp", "value", "left", "right"):
+    for name in row_names:
         ptrs, cols, vals = row_mats.pop(name)
         out[f"dagp_us_{name}_rows"] = np.concatenate([np.zeros(1, dtype=int)] + ptrs)
         del ptrs
@@ -921,11 +951,14 @@ def dagp_unstructured(
         out[f"dagp_us_{name}_weights"] = np.concatenate(vals)
         del vals
         out[f"dagp_us_{name}_ncols"] = total_cells
-    for name, (r, c, v, nrow, ncol) in {
-        "div": (dr, dc, dv, total_cells, n_fp_total),
-        "flowR": (dr, dc, fR, total_cells, n_fp_total),
-        "flowZ": (dr, dc, fZ, total_cells, n_fp_total),
-    }.items():
-        out.update(_csr_vars(f"dagp_us_{name}", *build(r, c, v, nrow), ncols=ncol))
+    cell_mats = {"div": dv}
+    if flows:
+        cell_mats.update(flowR=fR, flowZ=fZ)
+    for name, v in cell_mats.items():
+        out.update(
+            _csr_vars(
+                f"dagp_us_{name}", *build(dr, dc, v, total_cells), ncols=n_fp_total
+            )
+        )
     out["dagp_us_volume"] = grid.to3d(volume)
     return out, stats

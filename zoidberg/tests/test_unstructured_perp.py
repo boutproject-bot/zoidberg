@@ -175,7 +175,9 @@ def test_dagp_flows_and_conservation():
     grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=False)
     cell_number = np.full(grid.shape, -1)
     cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
-    d, _ = us.dagp_unstructured(grid, cell_number, pol.n_nodes)
+    d, _ = us.dagp_unstructured(
+        grid, cell_number, pol.n_nodes, upwinding=True, flows=True
+    )
     n, nfp = pol.n_nodes, d["dagp_us_n_facepoints"]
 
     def mat(name, shape):
@@ -210,6 +212,42 @@ def test_dagp_flows_and_conservation():
     rows = np.flatnonzero((abs(L) @ outside == 0) & (abs(Rt) @ outside == 0))
     assert len(rows) > 0
     assert np.allclose((L @ alin)[rows], (Rt @ alin)[rows], atol=1e-9)
+
+
+def test_upwinding_and_flows_only_on_request():
+    # dagp_us_left/right and dagp_us_flowR/flowZ are computed only on
+    # request; the other matrices are bitwise the same either way
+    pol = us.UnstructuredPoloidalGrid.slab(8, 8, 1.0, 1.0, jitter=0.2, seed=3)
+    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=False)
+    cell_number = np.full(grid.shape, -1)
+    cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
+    runs = {}
+    for upwinding in (False, True):
+        for flows in (False, True):
+            runs[upwinding, flows], _ = us.dagp_unstructured(
+                grid, cell_number, pol.n_nodes, upwinding=upwinding, flows=flows
+            )
+    upwind = {f"dagp_us_{s}_{p}" for s in ("left", "right") for p in _CSR_PARTS}
+    flow = {f"dagp_us_{s}_{p}" for s in ("flowR", "flowZ") for p in _CSR_PARTS}
+    base = runs[False, False]
+    assert not (upwind | flow) & base.keys()
+    for (upwinding, flows), d in runs.items():
+        extra = (upwind if upwinding else set()) | (flow if flows else set())
+        assert d.keys() == base.keys() | extra
+        for k in base:
+            assert np.array_equal(d[k], base[k]), k
+    # The optional matrices themselves do not depend on the other option
+    for k in upwind:
+        assert np.array_equal(runs[True, False][k], runs[True, True][k]), k
+    for k in flow:
+        assert np.array_equal(runs[False, True][k], runs[True, True][k]), k
+    # The plane blocks hold no reconstructions or flow positions by default
+    b = us_perp._plane_dagp(pol, order=4)
+    for key in ("left_inds", "left_w", "right_inds", "right_w", "pos_i", "edge"):
+        assert b[key] is None, key
+
+
+_CSR_PARTS = ("rows", "columns", "weights", "ncols")
 
 
 def _plane_laplacian_error(pol):
@@ -265,7 +303,9 @@ def test_upwind_reconstruction_order():
         grid = us.UnstructuredGrid(pol, np.array([0.0]), 10.0, dirichlet_walls=False)
         cn = np.full(grid.shape, -1)
         cn[1:-1, 0, 0] = np.arange(pol.n_nodes)
-        d, _ = us.dagp_unstructured(grid, cn, pol.n_nodes, strict=False, order=4)
+        d, _ = us.dagp_unstructured(
+            grid, cn, pol.n_nodes, strict=False, order=4, upwinding=True
+        )
         nfp, nn = d["dagp_us_n_facepoints"], pol.n_nodes
 
         def mat(name, shape, d=d):
@@ -481,7 +521,7 @@ def test_plane_dagp_block_is_compact(value_order):
     # processes > 1): int32 stencils, and the value weights of the gradient
     # fit only without a separate value fit
     pol = us.UnstructuredPoloidalGrid.slab(8, 8, 1.0, 1.0, jitter=0.2, seed=3)
-    b = us_perp._plane_dagp(pol, order=4, value_order=value_order)
+    b = us_perp._plane_dagp(pol, order=4, value_order=value_order, upwinding=True)
     for key in ("inds", "left_inds", "right_inds"):
         assert b[key].dtype == np.int32, key
         assert b[key].min() >= 0 and b[key].max() < pol.n_nodes

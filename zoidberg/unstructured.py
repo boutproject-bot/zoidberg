@@ -139,12 +139,14 @@ Perpendicular diffusion (poloidal-plane form)
     ``dagp_us_n_facepoints``, ``dagp_us_facepoint_owner`` (stored cell
     number of the owner node of each face: the lower-numbered node, or the
     evolving node if the other one is a wall node) and ``dagp_us_volume``
-    (dual-cell area, a Field3D). Optional (written by this module, used for
-    upwinding and flows): ``dagp_us_left``/``dagp_us_right`` (upwind
-    reconstruction from the unknown on either side of each face point: its
-    order-p least-squares fit evaluated at the face point) and ``dagp_us_flowR``/
-    ``dagp_us_flowZ`` (cell average of the flux vector -a grad f,
-    ``(1/V) sum_f (x_f - x_node) * outward flux``, exact for linear f).
+    (dual-cell area, a Field3D). Written only on request
+    (``build_grid_data(..., upwinding=True)`` / ``flows=True``) and read by
+    BOUT++ only when a call uses them: ``dagp_us_left``/``dagp_us_right``
+    (upwinding: reconstruction from the unknown on either side of each face
+    point, its order-p least-squares fit evaluated at the face point) and
+    ``dagp_us_flowR``/``dagp_us_flowZ`` (flows: cell average of the flux
+    vector -a grad f, ``(1/V) sum_f (x_f - x_node) * outward flux``, exact
+    for linear f).
 
     ``div @ ((value @ a) * (gradp @ f))`` approximates
     ``div_pol(a grad_pol f)`` with node-centred, centroid-dual finite
@@ -1993,6 +1995,8 @@ def build_grid_data(
     _stacklevel=2,
     *,
     progress=True,
+    upwinding=False,
+    flows=False,
 ):
     """Compute every variable of the grid-file contract.
 
@@ -2093,6 +2097,17 @@ def build_grid_data(
         Show progress bars (``tqdm``, if installed) on stderr for the
         tracing of the maps, the perpendicular operator and K2; they do not
         change the results (``progress=False``: no bars)
+    upwinding : bool
+        Also write ``dagp_us_left``/``dagp_us_right``, the upwind
+        reconstructions of the perpendicular operator (about half of its
+        data), which BOUT++ needs only for calls of
+        ``Div_a_Grad_perp_FCI_unstructured`` with upwinding (Hermes-3 does
+        not use them). Default False: not computed, not written
+    flows : bool
+        Also write ``dagp_us_flowR``/``dagp_us_flowZ``, which BOUT++ needs
+        only for calls of ``Div_a_Grad_perp_FCI_unstructured`` that return
+        the flows (Hermes-3 does not use them). Default False: not
+        computed, not written
 
     Returns
     -------
@@ -2143,6 +2158,8 @@ def build_grid_data(
         processes=processes,
         perp_walls=perp_walls,
         progress=progress,
+        upwinding=upwinding,
+        flows=flows,
     )
     data = {}
     data.update(slab_metric(grid, field, maps))
@@ -2277,7 +2294,8 @@ def make_unstructured_grid(
         See :func:`build_grid_data`
     **grid_options
         Further options of :func:`build_grid_data` (``map_extra``,
-        ``dagp_extra``, ``value_order``, ``field_tracer``, ...);
+        ``dagp_extra``, ``value_order``, ``field_tracer``, ``upwinding``,
+        ``flows``, ...);
         ``field_tracer`` replaces zoidberg's field-line tracer (see
         :func:`trace_maps`), e.g. ``field_tracer=MyExactTracer()``
 

@@ -212,6 +212,40 @@ def test_contract_variables_finite(tmp_path):
         assert int(f["unstructured"]) == 1
 
 
+_UPWIND_FLOW_PREFIXES = (
+    "dagp_us_left_",
+    "dagp_us_right_",
+    "dagp_us_flowR_",
+    "dagp_us_flowZ_",
+)
+
+
+def test_upwinding_and_flows_written_on_request(tmp_path):
+    # The upwind reconstructions and the flows are written only on request
+    # (build_grid_data options, through make_test_grid); the other
+    # variables do not depend on the options
+    from boututils.datafile import DataFile
+
+    path = str(tmp_path / "g.nc")
+    _, base, _ = us.make_test_grid("bout_mms", 8, filename=path, k2=False)
+    assert not [k for k in base if k.startswith(_UPWIND_FLOW_PREFIXES)]
+    with DataFile(path) as f:
+        assert not [k for k in f.keys() if k.startswith(_UPWIND_FLOW_PREFIXES)]
+    for options, prefixes in (
+        ({"upwinding": True}, ("dagp_us_left_", "dagp_us_right_")),
+        ({"flows": True}, ("dagp_us_flowR_", "dagp_us_flowZ_")),
+    ):
+        _, data, _ = us.make_test_grid("bout_mms", 8, k2=False, **options)
+        extra = {k for k in data if k.startswith(_UPWIND_FLOW_PREFIXES)}
+        assert extra == {f"{p}{s}" for p in prefixes for s in _CSR_SUFFIXES}
+        assert data.keys() - extra == base.keys()
+        for k in base:
+            assert np.array_equal(data[k], base[k]), k
+
+
+_CSR_SUFFIXES = ("rows", "columns", "weights", "ncols")
+
+
 def test_walls_y_marks_boundaries():
     pol = us.UnstructuredPoloidalGrid.slab(
         6, 8, 1.0, 1.0, R0=1.5, Z0=-0.5, jitter=0.2, periodic_Z=False, seed=2
@@ -1079,8 +1113,10 @@ def test_wall_placement_slab_same_per_node():
     assert g_s.wall_placement == "spread" and g_e.wall_placement == "ends"
     assert not np.array_equal(g_e.node_x, g_s.node_x)
     _assert_spread(g_s)
-    d_e, _ = us.build_grid_data(g_e, field, k2=True)
-    d_s, _ = us.build_grid_data(g_s, field, k2=True)
+    # With the optional matrices, so that they are compared too
+    opts = {"k2": True, "upwinding": True, "flows": True}
+    d_e, _ = us.build_grid_data(g_e, field, **opts)
+    d_s, _ = us.build_grid_data(g_s, field, **opts)
     assert d_e["wall_placement"] == 0 and d_s["wall_placement"] == 1
     assert any(k.startswith("k2_") for k in d_s)
     exact, per_node = _assert_same_per_node(g_e, d_e, g_s, d_s)
@@ -1104,7 +1140,15 @@ def test_wall_placement_gmsh_same_per_node(options):
     out = {}
     for placement in ("ends", "spread"):
         grid, data, stats = us.make_unstructured_grid(
-            None, planes, field, ny=3, Ly=0.6, wall_placement=placement, **options
+            None,
+            planes,
+            field,
+            ny=3,
+            Ly=0.6,
+            wall_placement=placement,
+            upwinding=True,  # the optional matrices are compared too
+            flows=True,
+            **options,
         )
         assert stats["k2"] is not None
         out[placement] = grid, data
