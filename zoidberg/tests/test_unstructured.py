@@ -397,8 +397,9 @@ def test_gmsh_curved_walls_order():
         r_in = np.hypot((pol.R[w_in] - 2.05) / 0.15, (pol.Z[w_in] - 0.02) / 0.12)
         assert np.allclose(r_in, 1.0, atol=1e-4)
         relaxed = us.UnstructuredPoloidalGrid.from_gmsh(
-            outer, inner, mesh_size=h, relax=True
+            outer, inner, mesh_size=h, centroid_dofs=False
         )
+        relaxed.centroidal_relax(omega=1.5)
         walls = np.concatenate(pol.walls)
         assert np.array_equal(pol.points[walls], relaxed.points[walls])
         # Unknowns at the dual-cell centroids, wall nodes on the wall

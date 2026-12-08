@@ -540,7 +540,6 @@ class UnstructuredPoloidalGrid:
         n_outer=None,
         n_inner=None,
         n_nodes=None,
-        relax=False,
         centroid_dofs=True,
         wall_size=None,
         wall_distance=None,
@@ -565,9 +564,6 @@ class UnstructuredPoloidalGrid:
             domain is re-triangulated by gmsh with all nodes fixed. More
             nodes than ``n_nodes`` is an error (use :func:`gmsh_planes`,
             which takes the largest count of all planes).
-        relax : bool
-            Apply :meth:`centroidal_relax` (wall nodes stay fixed). Not
-            needed with ``centroid_dofs``
         centroid_dofs : bool
             Place the unknowns at the dual-cell centroids
             (:meth:`use_centroid_dofs`), which gives second-order
@@ -595,7 +591,6 @@ class UnstructuredPoloidalGrid:
             n_outer,
             n_inner,
             n_nodes,
-            relax,
             centroid_dofs,
             wall_size,
             wall_distance,
@@ -611,7 +606,6 @@ class UnstructuredPoloidalGrid:
         n_outer,
         n_inner,
         n_nodes,
-        relax,
         centroid_dofs,
         wall_size,
         wall_distance,
@@ -703,8 +697,6 @@ class UnstructuredPoloidalGrid:
             inverse[tri],
             walls=(np.arange(n_in), np.arange(len(perm) - n_out, len(perm))),
         )
-        if relax:
-            grid.centroidal_relax(omega=1.5)
         if centroid_dofs:
             grid.use_centroid_dofs()
         return grid, first
@@ -2352,7 +2344,6 @@ def _mesh_plane(outer, inner, n_nodes, first, kw):
         kw["n_inner"],
         n_nodes,
         False,
-        False,
         kw["wall_size"],
         kw["wall_distance"],
         kw["polygon"],
@@ -2405,7 +2396,6 @@ def gmsh_planes(
     outers,
     inners=None,
     mesh_size=None,
-    relax=False,
     multiple_of=4,
     centroid_dofs=True,
     dirichlet_walls=True,
@@ -2442,7 +2432,7 @@ def gmsh_planes(
         ``UnstructuredGrid`` warns if it is built with another
         ``dirichlet_walls`` (the wall nodes would turn into evolving nodes,
         or the reverse)
-    relax, centroid_dofs, wall_size, wall_distance, polygon
+    centroid_dofs, wall_size, wall_distance, polygon
         See :meth:`UnstructuredPoloidalGrid.from_gmsh`
     processes : int
         Number of worker processes (forked, like those of the field-line
@@ -2474,7 +2464,6 @@ def gmsh_planes(
         n_inner = int(np.ceil(max(_curve_length(c) for c in inners) / mesh_size))
     kw = {"mesh_size": mesh_size, "n_outer": n_outer, "n_inner": n_inner}
     kw.update(wall_size=wall_size, wall_distance=wall_distance, polygon=polygon)
-    kw["centroid_dofs"] = False  # set after relaxing
     jobs = {j: (o, i, None, None) for j, (o, i) in enumerate(zip(outers, inners))}
     meshed = _mesh_planes(jobs, kw, processes, progress, "meshing planes")
     planes = {j: plane for j, (plane, _) in meshed.items()}
@@ -2498,8 +2487,6 @@ def gmsh_planes(
     planes = [planes[j] for j in range(ny)]
     for p in planes:
         p._planes_dirichlet_walls = bool(dirichlet_walls)
-        if relax:
-            p.centroidal_relax(omega=1.5)
         if centroid_dofs:
             p.use_centroid_dofs()
     return planes
