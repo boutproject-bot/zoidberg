@@ -967,19 +967,28 @@ class UnstructuredPoloidalGrid:
         self._dof = None
         _drop_trees(self)
 
-    def dual_centroid_offsets(self):
-        """Offset of each node from the centroid of its dual cell."""
+    def _face_areas(self):
+        """The faces, and for each face the signed areas ``a_i``, ``a_j`` of
+        the triangles (node, start, end) of its nodes ``i`` and ``j``, with
+        its end points relative to node ``i`` (``s``, ``e``) and to node
+        ``j`` (``sj``, ``ej``; traversal reversed). Wall segments pass
+        through the node itself and have zero area."""
         f = self.faces()
         s, e = f["start"], f["end"]
-        n = self.n_nodes
-        mom = np.zeros((n, 2))
-        vol = np.zeros(n)
         a_i = 0.5 * (s[:, 0] * e[:, 1] - s[:, 1] * e[:, 0])
-        np.add.at(vol, f["i"], a_i)
-        np.add.at(mom, f["i"], a_i[:, None] * (s + e) / 3.0)
         xj_rel = self.minimum_image(self.points[f["j"]] - self.points[f["i"]])
         sj, ej = s - xj_rel, e - xj_rel
         a_j = -0.5 * (sj[:, 0] * ej[:, 1] - sj[:, 1] * ej[:, 0])
+        return f, s, e, a_i, sj, ej, a_j
+
+    def dual_centroid_offsets(self):
+        """Offset of each node from the centroid of its dual cell."""
+        f, s, e, a_i, sj, ej, a_j = self._face_areas()
+        n = self.n_nodes
+        mom = np.zeros((n, 2))
+        vol = np.zeros(n)
+        np.add.at(vol, f["i"], a_i)
+        np.add.at(mom, f["i"], a_i[:, None] * (s + e) / 3.0)
         np.add.at(vol, f["j"], a_j)
         np.add.at(mom, f["j"], a_j[:, None] * (sj + ej) / 3.0)
         return mom / vol[:, None]
@@ -1045,21 +1054,13 @@ class UnstructuredPoloidalGrid:
         end). Wall segments pass through the node itself and contribute
         nothing.
         """
-        f = self.faces()
+        f, s, e, area_i, sj, ej, area_j = self._face_areas()
         vol = np.zeros(self.n_nodes)
-        s, e = f["start"], f["end"]
-        # relative to node i
-        area_i = 0.5 * (s[:, 0] * e[:, 1] - s[:, 1] * e[:, 0])
         if cylindrical:
             # Exact integral of R over the triangle (node, start, end)
             area_i = area_i * (self.R[f["i"]] + (s[:, 0] + e[:, 0]) / 3.0)
-        np.add.at(vol, f["i"], area_i)
-        # relative to node j: positions shifted by -xj_rel, traversal reversed
-        xj_rel = self.minimum_image(self.points[f["j"]] - self.points[f["i"]])
-        sj, ej = s - xj_rel, e - xj_rel
-        area_j = -0.5 * (sj[:, 0] * ej[:, 1] - sj[:, 1] * ej[:, 0])
-        if cylindrical:
             area_j = area_j * (self.R[f["j"]] + (sj[:, 0] + ej[:, 0]) / 3.0)
+        np.add.at(vol, f["i"], area_i)
         np.add.at(vol, f["j"], area_j)
         if np.any(vol <= 0):
             raise ValueError("Non-positive dual volume; triangulation is not valid")
