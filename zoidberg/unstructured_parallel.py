@@ -1265,7 +1265,7 @@ def k2_divergence(
     Computes the grid variables ``k2_forward_rows/columns/weights`` and
     ``k2_backward_rows/columns/weights`` (CSR, ``total_cells`` rows in
     stored cell numbers, columns in stored forward/backward **leg**
-    numbers) and the scalars ``k2_order`` and ``k2_version``.
+    numbers) and the scalar ``k2_version``.
 
     Convention (drop-in replacement of BOUT++'s ``Div_minus``/``Div_plus``
     of ``PetscOperators::getParallel``). With ``dV = dy*dagp_us_volume``,
@@ -1496,6 +1496,5 @@ def k2_divergence(
         )
         out.update(_csr_vars(f"k2_{name}", ptr, cols, vals))
         stats[f"nnz_{name}"] = len(vals)
-    out["k2_order"] = int(order)
     out["k2_version"] = K2_VERSION
     return out, stats

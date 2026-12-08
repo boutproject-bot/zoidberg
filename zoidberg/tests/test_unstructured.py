@@ -210,6 +210,8 @@ def test_contract_variables_finite(tmp_path):
         assert int(f["nz"]) == 1
         assert int(f["nx"]) == pol.n_nodes + 2
         assert int(f["unstructured"]) == 1
+        # Not part of the contract (no reader): not written
+        assert "n_nodes" not in f.keys() and "k2_order" not in f.keys()
 
 
 _UPWIND_FLOW_PREFIXES = (
@@ -667,7 +669,7 @@ def test_add_k2_to_file(tmp_path):
         us.add_k2_to_file(path, grid, field, order=order)
         _, ref, _ = us.make_test_grid("bout_mms", 8, k2_order=order, k2=True)
         with DataFile(path) as f:
-            assert int(f["k2_order"]) == order
+            assert "k2_order" not in f.keys()  # no longer written
             for d in ("forward", "backward"):
                 for part in ("rows", "columns", "weights"):
                     key = f"k2_{d}_{part}"

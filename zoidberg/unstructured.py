@@ -183,9 +183,8 @@ Parallel divergence ("K2", by default only with centroid unknowns, see build_gri
     matrices, rows in stored cell numbers (``total_cells`` rows), columns in
     stored forward/backward leg numbers. The weights contain ``1/dl`` with
     the lengths ``dl = dy*sqrt(g_22)`` of the grid file (metres); BOUT++
-    rescales them to the lengths it uses. ``k2_order`` (reconstruction
-    order: 2 quadratic, 1 linear, 0 constant) and ``k2_version`` (format
-    version, checked by BOUT++). See :func:`k2_divergence` for the
+    rescales them to the lengths it uses. ``k2_version`` (format version,
+    checked by BOUT++). See :func:`k2_divergence` for the
     convention; ``build_grid_data(..., k2=False)`` omits them and
     :func:`add_k2_to_file` adds them to an existing file.
 
@@ -2217,7 +2216,6 @@ def build_grid_data(
     data["wall_node"] = wall_node
     data["MXG"] = grid.MXG
     data["MYG"] = grid.MYG
-    data["n_nodes"] = grid.n_nodes
     stats = {
         "n_nodes": grid.n_nodes,
         "ny": grid.ny,
