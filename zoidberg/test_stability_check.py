@@ -383,7 +383,7 @@ def test_unverified_planes_reported_in_stats(monkeypatch, processes):
         _, stats = us.dagp_unstructured(
             grid, cn, 2 * pols[0].n_nodes, order=4, processes=processes
         )
-    assert stats["not_verified"] == 2
+    assert stats["not_verified"] == 2 and stats["checked"] == 2
     assert np.isnan(stats["max_re"])
     msgs = [str(w.message) for w in rec]
     assert msgs.count("stability not verified on 2 planes") == 1
@@ -429,7 +429,7 @@ def test_unstable_planes_reported_in_stats(monkeypatch, processes):
         warnings.simplefilter("always")
         _, stats = us.dagp_unstructured(grid, cn, total, order=4, processes=processes)
     assert stats["unstable"] == 2 and stats["unstable_planes"] == [0, 1]
-    assert stats["not_verified"] == 0
+    assert stats["checked"] == 2 and stats["not_verified"] == 0
     assert stats["max_re"] == 1e-3 and stats["beta"] == 8.0
     grown = [w for w in rec if "growing modes" in str(w.message)]
     assert len(grown) == 1, [str(w.message) for w in grown]
@@ -444,4 +444,21 @@ def test_stable_planes_not_flagged_unstable():
         warnings.simplefilter("error")
         _, stats = us.dagp_unstructured(grid, cn, total, order=4)
     assert stats["unstable"] == 0 and stats["unstable_planes"] == []
+    assert stats["checked"] == stats["planes_computed"] == 2
     assert stats["max_re"] <= TOL
+
+
+def test_no_check_is_not_reported_as_stable(monkeypatch):
+    # stabilisation=0: no stability check runs, so the stats do not say
+    # "max_re = 0, verified": max_re is None and no plane counts as checked
+    grid, cn, total = _two_plane_grid()
+    calls = []
+    monkeypatch.setattr(
+        us_perp, "_max_real_eigenvalue", lambda *a, **k: calls.append(a) or 0.0
+    )
+    _, stats = us.dagp_unstructured(grid, cn, total, order=4, stabilisation=0)
+    assert not calls
+    assert stats["max_re"] is None
+    assert stats["checked"] == 0 and stats["planes_computed"] == 2
+    assert stats["not_verified"] == 0 and stats["unstable"] == 0
+    assert stats["beta"] == 0.0

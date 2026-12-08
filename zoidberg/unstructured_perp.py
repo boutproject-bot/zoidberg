@@ -679,9 +679,15 @@ def dagp_unstructured(
     matrices : dict
         The ``dagp_us_*`` grid variables
     stats : dict
-        ``max_re`` and ``beta``: the largest final values over the planes.
-        ``planes_computed``: the number of planes computed; ``fallback``
-        and ``not_verified`` count those only. ``not_verified`` is the
+        ``max_re`` and ``beta``: the largest final values over the planes
+        (``max_re`` over the checked planes only, ``None`` if no plane was
+        checked, as for a plane in :func:`_plane_dagp`).
+        ``planes_computed``: the number of planes computed; ``fallback``,
+        ``checked``, ``not_verified`` and ``unstable`` count those only.
+        ``checked`` is the number of planes whose stability was checked:
+        none with ``stabilisation=0``, and a plane without evolving nodes
+        is not checked; if it is less than ``planes_computed``, the other
+        planes are unchecked, not stable. ``not_verified`` is the
         number of planes whose final stability check did not converge (0
         normally); if it is not 0, ``max_re`` is NaN (not "stable") and one
         warning "stability not verified on N planes" is given in the
@@ -734,7 +740,7 @@ def dagp_unstructured(
             next_submit += 1
 
     stats = {"fallback": 0, "beta": -np.inf, "max_re": -np.inf, "not_verified": 0}
-    stats["unstable"] = 0
+    stats["checked"] = stats["unstable"] = 0
     stats["unstable_planes"] = []
     unstable_max = []  # (max_re, beta) of the unstable planes, for the warning
     stats["planes_computed"] = len(first_use)
@@ -783,7 +789,9 @@ def dagp_unstructured(
                     stats["unstable"] += 1
                     stats["unstable_planes"].append(y)
                     unstable_max.append((b["max_re"], b["beta"]))
-                stats["max_re"] = max(stats["max_re"], b["max_re"] or 0.0)
+                if b["max_re"] is not None:  # the stability check ran
+                    stats["checked"] += 1
+                    stats["max_re"] = max(stats["max_re"], b["max_re"])
             remaining[key] -= 1
             if remaining[key] > 0:
                 cache[key] = b
@@ -830,6 +838,8 @@ def dagp_unstructured(
         if executor is not None:
             executor.shutdown()
     n_fp_total = offset
+    if not stats["checked"]:
+        stats["max_re"] = None  # no check ran: not "stable"
     if stats["not_verified"]:
         stats["max_re"] = np.nan
         warnings.warn(
