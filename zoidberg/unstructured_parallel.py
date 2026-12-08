@@ -890,10 +890,10 @@ def _k2_pair_task(task):
     )
     land = np.full(n_src, -1)
     if len(o):
-        # The piece that contains the dof, else the largest piece. The
-        # 1e300 outweighs any area, so among the containing pieces the first
-        # in STRtree order is taken (the area is only a tie marker for
-        # pieces that do not contain the dof)
+        # Among the pieces that do not contain the dof the largest area
+        # wins. For the pieces that contain it 1e300 swamps the area, so
+        # the sort (stable) keeps the first containing piece in STRtree
+        # order, not the largest
         score = mom[:, 0] + np.where(contains, 1e300, 0.0)
         best = np.lexsort((-score, o))
         first = np.ones(len(best), dtype=bool)
