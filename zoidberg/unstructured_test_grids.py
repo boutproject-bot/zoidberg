@@ -117,8 +117,9 @@ def family_spec(family, n, **kwargs):
         :func:`zoidberg.unstructured.make_unstructured_grid`
     """
     centroid_dofs = kwargs.pop("centroid_dofs", False)
-    if family == "bout_mms_cyl_sheared":
-        p = _family_params(BOUT_MMS_CYL_SHEARED, kwargs)
+    if family in ("bout_mms_cyl", "bout_mms_cyl_sheared"):
+        sheared = family == "bout_mms_cyl_sheared"
+        p = _family_params(BOUT_MMS_CYL_SHEARED if sheared else BOUT_MMS_CYL, kwargs)
         pol = us.UnstructuredPoloidalGrid.slab(
             n + 1,
             n,
@@ -133,36 +134,13 @@ def family_spec(family, n, **kwargs):
             seed=p["seed"] + n,
             r_on_walls=True,
         )
-        field = ShearedCylinderField(p["Bz0"], p["Bzprime"], p["Rc"])
-        layout = {
-            "ny": p["ny"] or n,
-            "Ly": 2.0 * np.pi,
-            "yperiodic": True,
-            "dirichlet_walls": p["dirichlet_walls"],
-        }
-    elif family == "bout_mms_cyl":
-        p = _family_params(BOUT_MMS_CYL, kwargs)
-        pol = us.UnstructuredPoloidalGrid.slab(
-            n + 1,
-            n,
-            p["Lx"],
-            p["Lz"],
-            R0=p["R0"],
-            Z0=0.0,
-            jitter=p["jitter"],
-            jitter_dirs="rz",
-            periodic_R=False,
-            periodic_Z=True,
-            seed=p["seed"] + n,
-            r_on_walls=True,
-        )
-        field = Screwpinch(xcentre=p["R0"] + 0.5 * p["Lx"], shear=0.0, Btor=1.0)
-        layout = {
-            "ny": p["ny"],
-            "Ly": 2.0 * np.pi,
-            "yperiodic": True,
-            "dirichlet_walls": True,
-        }
+        layout = {"Ly": 2.0 * np.pi, "yperiodic": True}
+        if sheared:
+            field = ShearedCylinderField(p["Bz0"], p["Bzprime"], p["Rc"])
+            layout.update(ny=p["ny"] or n, dirichlet_walls=p["dirichlet_walls"])
+        else:
+            field = Screwpinch(xcentre=p["R0"] + 0.5 * p["Lx"], shear=0.0, Btor=1.0)
+            layout.update(ny=p["ny"], dirichlet_walls=True)
     elif family == "bout_mms_iso":
         p = _family_params(BOUT_MMS_ISO, kwargs)
         pol = us.UnstructuredPoloidalGrid.slab(
@@ -274,16 +252,7 @@ def family_grid(family, n, wall_placement="spread", **kwargs):
     field : MagneticField
     """
     pol, field, layout = family_spec(family, n, **kwargs)
-    ny = layout.pop("ny")
-    grid = us.UnstructuredGrid(
-        pol,
-        np.linspace(0.0, layout["Ly"], ny, endpoint=False),
-        layout["Ly"],
-        yperiodic=layout["yperiodic"],
-        dirichlet_walls=layout["dirichlet_walls"],
-        wall_placement=wall_placement,
-    )
-    return grid, field
+    return us._uniform_grid(pol, wall_placement=wall_placement, **layout), field
 
 
 __all__ = [

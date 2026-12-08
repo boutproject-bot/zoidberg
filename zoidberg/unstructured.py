@@ -2239,6 +2239,13 @@ def write_unstructured(filename, grid, data):
         mw._final()
 
 
+def _uniform_grid(poloidal, ny, Ly, **kwargs):
+    """:class:`UnstructuredGrid` of ``ny`` planes uniformly spaced in y from 0
+    (``kwargs``: its options)"""
+    ycoords = np.linspace(0.0, Ly, ny, endpoint=False)
+    return UnstructuredGrid(poloidal, ycoords, Ly, **kwargs)
+
+
 def make_unstructured_grid(
     filename,
     poloidal,
@@ -2290,10 +2297,9 @@ def make_unstructured_grid(
     stats : dict
         Statistics of :func:`build_grid_data`
     """
-    ycoords = np.linspace(0.0, Ly, ny, endpoint=False)
-    grid = UnstructuredGrid(
+    grid = _uniform_grid(
         poloidal,
-        ycoords,
+        ny,
         Ly,
         yperiodic=yperiodic,
         walls_y=walls_y,
