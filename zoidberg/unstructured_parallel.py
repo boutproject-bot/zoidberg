@@ -16,7 +16,6 @@ them must patch the module that makes the call (for a grid build,
 
 import copy
 import itertools
-import time
 import warnings
 from typing import NamedTuple
 
@@ -857,7 +856,6 @@ def _k2_pair_task(task):
     src, dst = task["src"], task["dst"]
     has_leg = task["has_leg"]  # source nodes with an interior leg
     order = task["order"]
-    t0 = time.time()
     o, k, mom, contains, pulled_area = _k2_pieces(src, task["td"], task["od"])
     n_src, n_dst = src.n_nodes, dst.n_nodes
     cellmom = _k2_cell_moments(src)
@@ -966,7 +964,6 @@ def _k2_pair_task(task):
             int(p): int(np.sum(used == p)) for p in np.unique(used[has_leg])
         },
         "reconstruction_error": check,
-        "time": time.time() - t0,
     }
     return PairResult(deposit=T, own=Own, stats=stats)
 
@@ -1391,10 +1388,9 @@ def k2_divergence(
         The ``k2_*`` grid variables
     stats : dict
         Statistics (refinement level, tube-volume mode, number of pieces,
-        self-check results, times)
+        self-check results)
     """
     _require_fork(processes=processes, trace_processes=trace_processes)
-    t_start = time.time()
     if order not in (0, 1, 2):
         raise ValueError("k2 order must be 0, 1 or 2")
     total_cells = int(data["total_cells"])
@@ -1410,11 +1406,9 @@ def k2_divergence(
 
     # --- Pull back the destination dual triangles of every plane pair
     pairs = _k2_pairs(grid, maps)
-    t_trace = time.time()
     pulled, levels, max_dev = _k2_pull_back(
         grid, pairs, trace, refine, trace_processes, progress
     )
-    t_trace = time.time() - t_trace
 
     # --- Pieces and local matrices of the pairs, identical pairs once
     which = _k2_identical_pairs(grid, pairs, pulled)
@@ -1435,9 +1429,7 @@ def k2_divergence(
         for it, p in enumerate(pairs)
         if which[it] == it
     }
-    t_pairs = time.time()
     results = _k2_pair_results(tasks, processes, progress)
-    t_pairs = time.time() - t_pairs
 
     # --- Assemble in stored indices
     out = {}
@@ -1524,7 +1516,4 @@ def k2_divergence(
         stats[f"nnz_{name}"] = len(vals)
     out["k2_order"] = int(order)
     out["k2_version"] = K2_VERSION
-    stats["time_trace"] = t_trace
-    stats["time_pairs"] = t_pairs
-    stats["time"] = time.time() - t_start
     return out, stats
