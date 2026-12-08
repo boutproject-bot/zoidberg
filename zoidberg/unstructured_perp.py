@@ -138,6 +138,30 @@ def _kept_face_points(evolving, fi, fj, perp_walls):
     return evolving[fi] & evolving[fj]
 
 
+def _check_two_point(d_dot_s, f, evolving, perp_walls, plane=None):
+    """``ValueError`` if ``d . S`` (``d_dot_s``, one value per face of
+    ``f``) is not positive on a face that :func:`dagp_unstructured` keeps:
+    the two-point coefficient ``c = |S|^2 / (d . S)`` of the stabilisation
+    would then be infinite or negative (anti-diffusive). With unknowns at
+    the nodes ``d . S > 0`` except on degenerate triangles; with centroid
+    unknowns it needs the two unknowns of a face on either side of it.
+    ``evolving``: mask of the evolving nodes."""
+    bad = np.flatnonzero(
+        _kept_face_points(evolving, f["i"], f["j"], perp_walls) & ~(d_dot_s > 0)
+    )
+    if bad.size:
+        k = bad[0]
+        where = "" if plane is None else f"plane {plane}, "
+        raise ValueError(
+            f"Stabilisation: d . S = {d_dot_s[k]:.3g} <= 0 ({where}face {k} "
+            f"between nodes {f['i'][k]} and {f['j'][k]}; {bad.size} such "
+            f"faces): the unknowns of a face (d: their difference, S: the "
+            f"face normal) are not on either side of it. Use a finer or "
+            f"less graded mesh, or unknowns at the nodes "
+            f"(use_centroid_dofs(False))"
+        )
+
+
 def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=None):
     """Raise the stabilisation factor of a plane until its perpendicular
     operator is stable.
@@ -313,7 +337,9 @@ def _plane_dagp(
     around ``m``, with the same options as the gradient fit, so the
     bracket is the compact two-point difference minus its prediction by
     the fit: it vanishes for polynomials up to ``order`` and is
-    O(h^(order + 1)) for smooth f.
+    O(h^(order + 1)) for smooth f. ``d . S`` must be positive on every
+    face that :func:`dagp_unstructured` keeps (``ValueError`` otherwise;
+    with centroid unknowns it can fail on strongly distorted cells).
     Accuracy is unchanged, but the compact difference damps grid-scale
     modes. Without it the operator has eigenvalues with positive
     real part on irregular meshes, so explicit or implicit time stepping
@@ -416,7 +442,11 @@ def _plane_dagp(
 
     if stabilisation:
         mid = pol.wrap(xi + 0.5 * edge) if mid_s is None else mid_s
-        c = np.sum(normal**2, axis=1) / np.sum(edge_s * normal, axis=1)
+        if evolving is None:
+            evolving = np.ones(pol.n_nodes, dtype=bool)
+        d_dot_s = np.sum(edge_s * normal, axis=1)
+        _check_two_point(d_dot_s, f, evolving, perp_walls, plane)
+        c = np.sum(normal**2, axis=1) / d_dot_s
         if cylindrical:
             c = c * mid[:, 0]
         # Prediction P(x_j) - P(x_i) of the order-p fit around the
@@ -465,8 +495,6 @@ def _plane_dagp(
         )
         # Evolving block: wall rows dropped, wall values fixed (their
         # columns only add a source), dropped face points removed
-        if evolving is None:
-            evolving = np.ones(n, dtype=bool)
         kept = _kept_face_points(evolving, fi, fj, perp_walls)
         block = None if evolving.all() and kept.all() else (evolving, kept)
         w_grad, beta, max_re = _stabilise(
@@ -699,6 +727,15 @@ def dagp_unstructured(
         data); if it is not 0, one warning "Perpendicular operator still
         has growing modes on N planes" naming them is given in the calling
         process, with one process or several
+
+    Raises
+    ------
+    ValueError
+        If ``d . S <= 0`` on a kept face of a plane with stabilisation
+        (``d``: difference of the two unknowns of the face, ``S``: its
+        normal; possible with centroid unknowns on strongly distorted
+        cells), as the two-point coefficient ``|S|^2 / (d . S)`` would be
+        infinite or negative
     """
     _require_fork(processes=processes)
     evolving = grid.evolving

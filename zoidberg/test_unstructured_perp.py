@@ -775,3 +775,43 @@ def test_facepoint_owner_is_a_cell_of_the_face(dirichlet_walls, perp_walls):
     # Faces between two evolving nodes: two different candidates
     two = count == 2
     assert two.sum() > 100 and np.all(first[two] != last[two])
+
+
+@pytest.mark.parametrize("factor", [0.0, -0.1])
+def test_stabilisation_rejects_unknowns_on_one_side(factor):
+    # d . S <= 0 on a kept face (the unknown of node j moved to the side
+    # of node i, or onto the unknown of i): the two-point coefficient
+    # c = |S|^2 / (d . S) would be infinite or anti-diffusive, so the
+    # stabilisation refuses the plane and names the face
+    pol = us.UnstructuredPoloidalGrid.slab(
+        8, 8, 1.0, 1.0, jitter=0.2, jitter_dirs="rz", seed=3
+    ).use_centroid_dofs()
+    f = pol.faces()
+    k = len(f["i"]) // 2
+    i, j = f["i"][k], f["j"][k]
+    dof = pol.dof.copy()
+    dof[j] = pol.wrap(dof[i] + factor * pol.minimum_image(dof[j] - dof[i]))
+    pol._dof = dof
+    with pytest.raises(ValueError, match=r"d \. S = .*<= 0 \(plane 7, face"):
+        us_perp._plane_dagp(pol, order=2, strict=False, plane=7)
+    # Without the stabilisation the two-point flux is not used
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        us_perp._plane_dagp(pol, order=2, strict=False, stabilisation=0)
+
+
+def test_stabilisation_check_only_kept_faces():
+    # A face between two Dirichlet wall nodes is dropped: its d . S does
+    # not matter (perp_walls) unless one of its nodes evolves
+    face = {"i": np.array([0, 1]), "j": np.array([1, 2])}
+    d_dot_s = np.array([-1.0, 1.0])
+    evolving = np.array([False, False, True])
+    us_perp._check_two_point(d_dot_s, face, evolving, perp_walls=True)
+    with pytest.raises(ValueError, match="face 0 between nodes 0 and 1"):
+        us_perp._check_two_point(d_dot_s, face, np.ones(3, bool), perp_walls=True)
+    with pytest.raises(ValueError, match="d . S = nan"):
+        us_perp._check_two_point(
+            np.array([1.0, np.nan]), face, evolving, perp_walls=True
+        )
+    # perp_walls=False also drops the faces between a wall and an evolving node
+    us_perp._check_two_point(np.array([1.0, np.nan]), face, evolving, perp_walls=False)
