@@ -1,4 +1,4 @@
-"""Grid volumes against analytic volumes (VOL-MMS), structured and
+"""Grid volumes against analytic volumes, structured and
 unstructured grids.
 
 Field: cylindrical (y = toroidal angle phi), divergence-free, with ``B_phi``
@@ -167,7 +167,7 @@ def _structured_fv_errors(planes, modify=lambda d, vol: vol):
     return np.array(errors)
 
 
-# Bounds: about 2x the errors measured on 2026-12-08 (VOL-CHECK-1)
+# Bounds: about 2x the measured errors
 J_BOUNDS = np.array([2e-3, 5e-4, 1.3e-4])
 FV_BOUNDS = np.array([6e-4, 1.2e-4, 3e-5, 7e-6])
 

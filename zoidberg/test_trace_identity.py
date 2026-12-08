@@ -1,4 +1,5 @@
-"""Speed-ups of the field-line tracing must not change a single bit."""
+"""Field-line tracing gives bitwise identical results (chunking, worker
+processes, speed-ups)."""
 
 import numpy as np
 import pytest

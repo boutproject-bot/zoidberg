@@ -170,7 +170,7 @@ def _per_node(grid, var):
 @pytest.mark.parametrize("kind", ["cylindrical", "cartesian"])
 @pytest.mark.parametrize("centroid_dofs", [False, True])
 def test_metric_varying_along_field_lines(kind, centroid_dofs):
-    # N1/B3: every written metric variable against the analytic field, at
+    # Every written metric variable against the analytic field, at
     # the unknowns, at the traced half steps (*_cell_ylow/yhigh) and at the
     # traced end points (forward_*/backward_*)
     pol, grid, field = _grid_and_field(kind, centroid_dofs)
@@ -251,7 +251,7 @@ def _expected_xt_prime(grid, hit, evolving):
 @pytest.mark.parametrize("kind", ["cylindrical", "cartesian"])
 @pytest.mark.parametrize("dirichlet_walls", [True, False])
 def test_hit_side_unmarked_slab(kind, dirichlet_walls):
-    # B3: walls at R_MIN and R_MAX (unmarked), Z periodic. In both fields
+    # Walls at R_MIN and R_MAX (unmarked), Z periodic. In both fields
     # the lines move to larger R with y, so a line leaves the mesh exactly
     # if its analytic end point lies beyond a wall: forward through the
     # outer wall (hit +1, xt_prime = nx), backward through the inner wall
@@ -314,7 +314,7 @@ class _RadialSlabField(MagneticField):
 @pytest.mark.parametrize("dirichlet_walls", [True, False])
 @pytest.mark.parametrize("near_wall_hits", [False, True])
 def test_hit_side_marked_annulus(dirichlet_walls, near_wall_hits):
-    # B3: gmsh annulus between the circles rho = RHO_IN (inner wall) and
+    # A gmsh annulus between the circles rho = RHO_IN (inner wall) and
     # rho = RHO_OUT (outer wall) around (XC, ZC), radial field lines. A line
     # ends beyond the outer wall if rho0 exp(+a dy) > RHO_OUT (hit +1) and
     # in the hole if rho0 exp(-a dy) < RHO_IN (hit -1), at every poloidal

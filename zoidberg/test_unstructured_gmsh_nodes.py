@@ -129,7 +129,7 @@ def test_fallback_forced_by_patched_gmsh(monkeypatch):
     grid = P.from_gmsh(outer, INNER, n_nodes=n_base + ADD, **KW)
     assert grid.n_nodes == n_base + ADD
     assert calls == [5, 5, 3]
-    # Still wrong after the fallback: raise as before
+    # Still wrong after the fallback: raise
 
     def short(*args, **kwargs):
         pts, tri, wall_nodes = orig(*args, **kwargs)

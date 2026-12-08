@@ -531,7 +531,7 @@ def test_dagp_once_for_identical_planes(monkeypatch, processes):
     assert stats["dagp"]["planes_computed"] == 3
     if processes == 1:
         assert [id(p) for p in computed] == [id(a), id(c), id(d)]
-    # Every object on its own (as before planes with the same data were found)
+    # Every object on its own (no sharing of planes with the same data)
     computed.clear()
     monkeypatch.setattr(us_perp, "_same_plane", lambda p, q: p is q)
     _, ref, ref_stats = us.make_unstructured_grid(

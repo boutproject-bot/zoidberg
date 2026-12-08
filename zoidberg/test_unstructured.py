@@ -612,8 +612,7 @@ def test_grid_generation_memory_scaling():
     # Peak memory of grid generation per cell, at two sizes, in fresh
     # processes (VmHWM minus the resident memory after the imports). The
     # perpendicular-operator assembly works plane by plane and the
-    # least-squares fits in blocks, so the peak is about 34 kB per cell
-    # (before: 77 kB per cell, 4.0 GB for the 3 mm Dommaschk grid) and
+    # least-squares fits in blocks, so the peak is about 34 kB per cell and
     # does not grow faster than the number of cells.
     import subprocess
     import sys
@@ -1427,7 +1426,7 @@ def test_add_k2_to_file_wall_placement(tmp_path):
 
 
 def test_dirichlet_walls_defaults_are_true():
-    # Q-IMPL-1b: all three entry points default to dirichlet_walls=True
+    # All three entry points default to dirichlet_walls=True
     import inspect
 
     for f in (us.make_unstructured_grid, us.gmsh_planes):
@@ -1674,9 +1673,9 @@ def test_wall_options_silent_when_effective(options):
     assert _wall_warnings("dirichlet_marked", **options) == []
 
 
-def test_tcv_x21_wall_options_silent():
-    # Hermes-3 TCV-X21: Dirichlet walls, planes with marked walls,
-    # map_walls=False and near_wall_hits=True
+def test_wall_options_for_crossed_walls_silent():
+    # Dirichlet walls, planes with marked walls, map_walls=False and
+    # near_wall_hits=True (the options for walls that field lines cross)
     assert (
         _wall_warnings("dirichlet_marked", map_walls=False, near_wall_hits=True) == []
     )
