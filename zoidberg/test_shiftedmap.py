@@ -884,7 +884,30 @@ def test_faces_skew(tmp_path):
             weight.extend(rng.random(3) - 0.5)
         start.append(len(stencil))
     viso = 0.5 + rng.random(len(v["us_face_L"]))
+    vperp = 0.2 + 0.3 * rng.random(len(v["us_face_L"]))
+    # The corrected parallel conduction beside skewed cells
+    kparn = v["us_face_kpar"] * (0.8 + 0.4 * rng.random(len(v["us_face_L"])))
+    vpar = (rng.random(len(v["us_face_L"])) - 0.5) * v["us_face_kpar"]
+    ncell = len(v["us_kind"])
+    b_r, b_z = 0.1 + 0.2 * rng.random(ncell), 0.2 * rng.random(ncell) - 0.1
+    # The ends of the faces, in either order
+    nface, nvertex = len(v["us_face_L"]), 2 * len(v["us_face_L"])
+    corner_r, corner_z = rng.random(nvertex), rng.random(nvertex)
+    v1, v2 = rng.permutation(nvertex).reshape(2, nface)
     with Dataset(tmp_path / "flat.nc", "a") as d:
+        d.createDimension("us_vertex", nvertex)
+        for var, value in (("us_vertex_R", corner_r), ("us_vertex_Z", corner_z)):
+            d.createVariable(var, "f8", ("us_vertex",))[...] = value
+        for var, value in (("us_face_v1", v1), ("us_face_v2", v2)):
+            d.createVariable(var, "i4", ("us_face",))[...] = value
+        d.createVariable("us_face_vperp", "f8", ("us_face",))[...] = vperp
+        d.createVariable("us_face_kparn", "f8", ("us_face",))[...] = kparn
+        d.createVariable("us_face_vpar", "f8", ("us_face",))[...] = vpar
+        for var, value in (("us_bR", b_r), ("us_bZ", b_z)):
+            if var in d.variables:
+                d[var][...] = value
+            else:
+                d.createVariable(var, "f8", d["us_R"].dimensions)[...] = value
         d.createDimension("us_faceptr", len(start))
         d.createDimension("us_stencil", len(stencil))
         d.createVariable("us_face_sptr", "i4", ("us_faceptr",))[...] = start
@@ -894,6 +917,13 @@ def test_faces_skew(tmp_path):
     out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
     flat, _ = read_faces_grid(tmp_path / "list.nc")
     source, boundary = out["cells"], out["boundary"]
+    # The distance along the field to the neighbour comes from kparn
+    area = np.abs(v["us_face_flux"]) / v["us_face_B"]
+    where = {int(c): p for p, c in enumerate(source) if boundary[p] == 0}
+    for f in np.where((np.abs(v["us_face_flux"]) > 0) & (v["us_face_kind"] == 0))[0]:
+        side = "yhigh" if v["us_face_flux"][f] > 0 else "ylow"
+        step = np.sqrt(flat[f"g_22_cell_{side}"][where[v["us_face_L"][f]]])
+        assert np.isclose(step, area[f] / kparn[f], rtol=1e-13)
     face_of = {
         tuple(sorted(pair)): f
         for f, pair in enumerate(zip(v["us_face_L"], v["us_face_R"]))
@@ -908,25 +938,69 @@ def test_faces_skew(tmp_path):
     ):
         nb = number(flat, name, kind)
         got = np.zeros(len(source))
+        got_radial = np.zeros(len(source))
+        got_exb = np.zeros(len(source))
+        got_par = np.zeros(len(source))
         k = 0
         while f"xmap_{name}_skew_{k}_w" in flat:
             at = number(flat, f"{name}_skew_{k}", "xmap")
             w = flat[f"xmap_{name}_skew_{k}_w"]
             got += np.where(w != 0, w * u[source[np.maximum(at, 0)]], 0.0)
+            exb = flat[f"xmap_{name}_skew_{k}_exb"]
+            got_exb += np.where(at >= 0, exb * u[source[np.maximum(at, 0)]], 0.0)
+            if kind == "pmap":
+                par = flat[f"xmap_{name}_skew_{k}_par"]
+                got_par += np.where(at >= 0, par * u[source[np.maximum(at, 0)]], 0.0)
+                wr = flat[f"xmap_{name}_skew_{k}_wr"]
+                got_radial += np.where(wr != 0, wr * u[source[np.maximum(at, 0)]], 0.0)
+            # The toroidal angle along the field line to the cell of the entry
+            for p in np.where((at >= 0) & (boundary == 0))[0]:
+                c, e = source[p], source[at[p]]
+                along = (
+                    (v["us_R"][e] - v["us_R"][c]) * b_r[c]
+                    + (v["us_Z"][e] - v["us_Z"][c]) * b_z[c]
+                ) / (b_r[c] ** 2 + b_z[c] ** 2)
+                angle = along * v["us_Bt"][c] / (v["us_B"][c] * v["us_R"][c])
+                assert flat[f"xmap_{name}_skew_{k}_dzeta"][p] == pytest.approx(angle)
             k += 1
         for p in np.where((boundary == 0) & (flat[f"xmap_{name}_coef"] != 0))[0]:
             if boundary[nb[p]] != 0:
                 # The boundary cell at the core: no correction
-                assert got[p] == 0.0
+                assert got[p] == 0.0 and got_exb[p] == 0.0
                 continue
             f = face_of[tuple(sorted((source[p], source[nb[p]])))]
             around = np.array(stencil[start[f] : start[f + 1]])
-            expected = 0.0
+            expected, expected_exb = 0.0, 0.0
             if v["us_face_kind"][f] == 0 and ghost not in around:
                 sign = 1.0 if v["us_face_L"][f] == source[p] else -1.0
-                expected = (
-                    sign * viso[f] * np.dot(weight[start[f] : start[f + 1]], u[around])
+                difference = np.dot(weight[start[f] : start[f + 1]], u[around])
+                expected = sign * viso[f] * difference
+                if kind == "pmap":
+                    assert got_radial[p] == pytest.approx(
+                        sign * vperp[f] * difference, abs=1e-14
+                    )
+                    # Relative to the two-point coefficient, which is kparn
+                    assert got_par[p] == pytest.approx(
+                        sign * vpar[f] / kparn[f] * difference, abs=1e-14
+                    )
+                # E x B: the potential at the end ahead, going anticlockwise
+                # round this cell (normal out of it), minus that at the other
+                normal = sign * np.array([v["us_face_nR"][f], v["us_face_nZ"][f]])
+                ahead = np.array([-normal[1], normal[0]])
+                ends = np.array(
+                    [
+                        corner_r[v2[f]] - corner_r[v1[f]],
+                        corner_z[v2[f]] - corner_z[v1[f]],
+                    ]
+                )
+                toroidal = v["us_R"] * v["us_Bt"] / v["us_B"] ** 2
+                expected_exb = (
+                    np.sign(ends @ ahead)
+                    * 0.5
+                    * (toroidal[source[p]] + toroidal[source[nb[p]]])
+                    * difference
                 )
                 checked += 1
             assert got[p] == pytest.approx(expected, abs=1e-14)
+            assert got_exb[p] == pytest.approx(expected_exb, abs=1e-14)
     assert checked > 10

@@ -401,7 +401,23 @@ def recast_faces(source, target, myg=2, radial_only=False):
         entries) and its weight, with the sign for the flow into the cell.
         BOUT++ bounds the correction as the flat-cell form does. Only faces
         between two cells; a face whose ends touch a ghost cell keeps the
-        two-point flow.
+        two-point flow. On the faces along the field ``_wr`` is the same
+        with ``us_face_vperp``, the partner of the radial coefficients, for
+        the parts of a field that vary in z in the potential solve; with
+        ``us_bR`` and ``us_bZ`` in the source, ``_dzeta`` is the toroidal
+        angle along the field line from the stored cell to the entry's cell.
+        With the vertices of the faces (``us_face_v1``, ``us_face_v2``,
+        ``us_vertex_R``, ``us_vertex_Z``), ``_exb`` gives the poloidal E x B
+        flow out of the cell through the face (see ``xmap_{side}_exb_poloidal``)
+        from the same difference: R Bt / B^2 times the potential at the end
+        ahead, going anticlockwise round the cell in (R, Z), minus that at
+        the other end. Unlike the two-point flow it is consistent on
+        triangles. With ``us_face_vpar`` (and ``us_face_kparn``, the
+        coefficient of the two-point term then used for the distance along
+        the field), ``_par`` on the faces along the field is the correction
+        of the parallel gradient beside triangles and skewed cells:
+        ``us_face_vpar`` / ``us_face_kparn`` times the difference between the
+        ends of the face, which BOUT++ adds to the neighbour's value.
 
     The cells at the core boundary get a boundary cell each (``xmap_boundary``
     = 1), stored above them, with half the coefficient of the boundary face,
@@ -523,10 +539,12 @@ def recast_faces(source, target, myg=2, radial_only=False):
     # next to an X-point the line between two cell centres can point against
     # the field), the distance is NO_CONDUCTION, which leaves the flow of
     # particles through the face and removes the conduction.
-    kpar = v["us_face_kpar"]
+    # Beside triangles and skewed cells the source may give the coefficient
+    # of the corrected form (us_face_kparn, with us_face_vpar; see _par)
+    kpar = v.get("us_face_kparn", v["us_face_kpar"])
     step = {}
     for name, face in (("forward", forward), ("backward", backward)):
-        with np.errstate(divide="ignore"):
+        with np.errstate(divide="ignore", invalid="ignore"):
             step[name] = np.where(
                 kpar[face] > 0, area[face] / kpar[face], NO_CONDUCTION
             )
@@ -696,9 +714,46 @@ def recast_faces(source, target, myg=2, radial_only=False):
     if all(f"us_face_{name}" in v for name in ("sptr", "scell", "sw")):
         # Correction for skewed faces: the flat-cell form's difference
         # between the two ends of a face, with the sign for the flow into
-        # the stored cell
+        # the stored cell, times the face's coefficient for the whole
+        # gradient across the field (_w) and, on the faces along the field,
+        # for its part across the flux surfaces (_wr, as the radial
+        # coefficients). _dzeta: the toroidal angle along the field line from
+        # the stored cell to each cell of the stencil, for fields that vary
+        # in z: (offset . b_pol) / |b_pol|^2 Bt / (B R), the step of the
+        # neighbours along the field (pmap_*_dzeta) to first order
         skewed = v["us_face_vperp" if radial_only else "us_face_viso"]
+        radial_part = v.get("us_face_vperp", skewed)
         start, stencil, weight = v["us_face_sptr"], v["us_face_scell"], v["us_face_sw"]
+        with_angle = "us_bR" in v and "us_bZ" in v
+        # _exb: the poloidal E x B flow out of the cell, R Bt / B^2 times the
+        # difference between the ends of the face, the end ahead going
+        # anticlockwise round the cell in (R, Z) first (turn orders the ends)
+        with_exb = all(
+            f"us_{name}" in v
+            for name in (
+                "face_v1",
+                "face_v2",
+                "vertex_R",
+                "vertex_Z",
+                "face_nR",
+                "face_nZ",
+            )
+        )
+        # _par, on the faces along the field: the correction of the parallel
+        # gradient beside triangles and skewed cells, us_face_vpar times the
+        # difference between the ends of the face, over the coefficient of the
+        # two-point term (us_face_kparn): added to the neighbour's value
+        with_par = "us_face_vpar" in v
+        if with_exb:
+            ahead_r = (
+                v["us_vertex_R"][v["us_face_v2"]] - v["us_vertex_R"][v["us_face_v1"]]
+            )
+            ahead_z = (
+                v["us_vertex_Z"][v["us_face_v2"]] - v["us_vertex_Z"][v["us_face_v1"]]
+            )
+            turn = -np.sign(ahead_r * v["us_face_nZ"] - ahead_z * v["us_face_nR"])
+            with np.errstate(divide="ignore", invalid="ignore"):  # ghost cells
+                toroidal = v["us_R"] * v["us_Bt"] / v["us_B"] ** 2
         for name, face in (
             ("inner", inner),
             ("outer", outer),
@@ -706,7 +761,9 @@ def recast_faces(source, target, myg=2, radial_only=False):
             ("backward", backward),
         ):
             entries = [{} for _ in range(n)]
-            for p in np.where(domain & (values[f"xmap_{name}_coef"][:, 0] != 0))[0]:
+            whole_of, radial_of, exb_of = np.zeros(n), np.zeros(n), np.zeros(n)
+            par_of = np.zeros(n)
+            for p in np.where(domain)[0]:
                 f = face[source_cell[p]]
                 if f < 0 or fkind[f] != 0:
                     continue
@@ -714,16 +771,47 @@ def recast_faces(source, target, myg=2, radial_only=False):
                 if np.any(position[around] < 0):
                     continue
                 sign = 1.0 if left[f] == source_cell[p] else -1.0
+                if values[f"xmap_{name}_coef"][p, 0] != 0:
+                    whole_of[p], radial_of[p] = skewed[f], radial_part[f]
+                if with_exb:
+                    pair = left[f] + right[f] - source_cell[p]
+                    exb_of[p] = (
+                        turn[f] * 0.5 * (toroidal[source_cell[p]] + toroidal[pair])
+                    )
+                if with_par and name in ("forward", "backward") and kpar[f] > 0:
+                    par_of[p] = v["us_face_vpar"][f] / kpar[f]
                 for c, w in zip(position[around], weight[start[f] : start[f + 1]]):
-                    entries[p][c] = entries[p].get(c, 0.0) + sign * skewed[f] * w
+                    entries[p][c] = entries[p].get(c, 0.0) + sign * w
             for k in range(max(len(e) for e in entries)):
-                at = [sorted(e)[k] if k < len(e) else -1 for e in entries]
-                x, y = stored(np.array(at))
+                at = np.array([sorted(e)[k] if k < len(e) else -1 for e in entries])
+                x, y = stored(at)
+                difference = np.array(
+                    [e[c] if c >= 0 else 0.0 for e, c in zip(entries, at)]
+                )
                 values[f"xmap_{name}_skew_{k}_x"] = x[:, None]
                 values[f"xmap_{name}_skew_{k}_y"] = y[:, None]
-                values[f"xmap_{name}_skew_{k}_w"] = np.array(
-                    [e[c] if c >= 0 else 0.0 for e, c in zip(entries, at)]
-                )[:, None]
+                values[f"xmap_{name}_skew_{k}_w"] = (whole_of * difference)[:, None]
+                if with_exb:
+                    values[f"xmap_{name}_skew_{k}_exb"] = (exb_of * difference)[:, None]
+                if name in ("forward", "backward"):
+                    values[f"xmap_{name}_skew_{k}_wr"] = (radial_of * difference)[
+                        :, None
+                    ]
+                    if with_par:
+                        values[f"xmap_{name}_skew_{k}_par"] = (par_of * difference)[
+                            :, None
+                        ]
+                if with_angle:
+                    there = source_cell[np.maximum(at, 0)]
+                    b_r, b_z = v["us_bR"][cell], v["us_bZ"][cell]
+                    along = (
+                        (v["us_R"][there] - v["us_R"][cell]) * b_r
+                        + (v["us_Z"][there] - v["us_Z"][cell]) * b_z
+                    ) / np.maximum(b_r**2 + b_z**2, 1e-300)
+                    pitch = v["us_Bt"][cell] / (v["us_B"][cell] * v["us_R"][cell])
+                    values[f"xmap_{name}_skew_{k}_dzeta"] = np.where(
+                        at >= 0, along * pitch, 0.0
+                    )[:, None]
 
     geometry = ("us_face_length", "us_face_Bp", "us_face_nR", "us_face_nZ")
     inner_or_core = np.where(core_face >= 0, core_face, inner)
