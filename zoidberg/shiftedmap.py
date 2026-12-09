@@ -363,6 +363,28 @@ def recast_faces(source, target, myg=2, radial_only=False):
         with the normal from L to R) and the poloidal part of the unit
         vector along the field in each cell (``us_bR``, ``us_bZ``).
 
+    ``xmap_inner_exb_poloidal``, ``xmap_outer_exb_poloidal``, ``xmap_forward_exb_poloidal``, ``xmap_backward_exb_poloidal``
+        For the E x B flow from the potential at one z [m / T], which is
+        all of it for a potential that does not vary in z: the flow out of
+        the cell through the face, per unit of density and of toroidal
+        angle, is this times a difference of the potential between the two
+        ends of the face. For the faces towards the inner and outer
+        neighbour that is the difference along the field, (potential on the
+        forward face - potential on the backward face), averaged over the
+        two cells at the face; for the faces towards the forward and
+        backward neighbour it is the difference across the flux surfaces,
+        (potential on the outer face - potential on the inner face),
+        averaged likewise. The coefficient is R Bt / B^2 on the face with a
+        sign, opposite in the two cells at a face. Written with the
+        coefficients above.
+
+    ``xmap_inner_face``, ``xmap_outer_face``, ``xmap_forward_face``, ``xmap_backward_face``
+        Where each face is between the centre of the cell (0) and that of
+        the neighbour (1), for values on the face: cell + this *
+        (neighbour - cell). BOUT++ takes the potential on the faces from it
+        and, with a slope limiter, the advected field. One half without ``us_face_Rmid`` and
+        ``us_face_Zmid`` in the source, and at the core boundary.
+
     ``xmap_forward_radial_coef``, ``xmap_backward_radial_coef``
         The part of the two coefficients along the field that belongs to the
         gradient across the flux surfaces (``us_face_tperp``), for fields
@@ -687,6 +709,47 @@ def recast_faces(source, target, myg=2, radial_only=False):
             crossed = (fkind[f] == 0) | ((fkind[f] == 1) & (name == "inner"))
             has = (face[cell] >= 0) & domain & crossed
             values[f"xmap_{name}_exb"] = np.where(has, flow, 0.0)[:, None]
+        # The rest of the E x B flow, from the potential at one z: through a
+        # face on a flux surface from its difference along the field between
+        # the two ends of the face, through a face the field crosses from its
+        # difference across the flux surfaces. Both are R Bt / B^2 times the
+        # difference between the ends of the face (the circulation of
+        # potential * b / B along the two toroidal edges of the face), with
+        # signs that go around the cell. Which way round follows from the
+        # faces on flux surfaces: outer faces have xmap_outer_exb of one sign.
+        sense = np.sum(values["xmap_outer_exb"]) - np.sum(values["xmap_inner_exb"])
+        sense = 1.0 if sense >= 0 else -1.0
+        with np.errstate(divide="ignore", invalid="ignore"):  # ghost cells
+            toroidal = v["us_R"] * v["us_Bt"] / v["us_B"] ** 2
+        for name, face, sign in (
+            ("inner", inner_or_core, 1.0),
+            ("outer", outer, -1.0),
+            ("forward", forward, 1.0),
+            ("backward", backward, -1.0),
+        ):
+            f = np.maximum(face[cell], 0)
+            partner = np.where(
+                fkind[f] == 0, np.where(left[f] == cell, right[f], left[f]), cell
+            )
+            crossed = (fkind[f] == 0) | ((fkind[f] == 1) & (name == "inner"))
+            has = (face[cell] >= 0) & domain & crossed
+            values[f"xmap_{name}_exb_poloidal"] = np.where(
+                has, sense * sign * 0.5 * (toroidal[cell] + toroidal[partner]), 0.0
+            )[:, None]
+            # Where the face is between the two cell centres, along its normal
+            between = np.full(len(cell), 0.5)
+            if "us_face_Rmid" in v and "us_face_Zmid" in v:
+                normal = v["us_face_nR"][f], v["us_face_nZ"][f]
+                to_face = (v["us_face_Rmid"][f] - v["us_R"][cell]) * normal[0] + (
+                    v["us_face_Zmid"][f] - v["us_Z"][cell]
+                ) * normal[1]
+                to_cell = (v["us_R"][partner] - v["us_R"][cell]) * normal[0] + (
+                    v["us_Z"][partner] - v["us_Z"][cell]
+                ) * normal[1]
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    fraction = np.clip(to_face / to_cell, 0.0, 1.0)
+                between = np.where((partner != cell) & (to_cell != 0), fraction, 0.5)
+            values[f"xmap_{name}_face"] = np.where(has, between, 0.5)[:, None]
 
     needed = (
         "us_face_curl",

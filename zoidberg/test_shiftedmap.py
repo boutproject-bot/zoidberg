@@ -795,3 +795,70 @@ def test_faces_curvature(tmp_path):
         assert np.isclose(flat["curl_z"][u], expected, rtol=1e-12, atol=1e-14)
         checked += 1
     assert checked == NR * NP
+
+
+def test_faces_exb_poloidal(tmp_path):
+    """The coefficient of the E x B flow from the potential at one z is
+    R Bt / B^2 on the face, opposite in the two cells at a face, with signs
+    that go around each cell; and where each face is between the two cell
+    centres"""
+    v, _ = write_faces(tmp_path / "flat.nc")
+    rng = np.random.default_rng(5)
+    t = 0.3 + 0.4 * rng.random(len(v["us_face_L"]))
+    with Dataset(tmp_path / "flat.nc", "a") as d:
+        for axis in "RZ":
+            here = v[f"us_{axis}"][v["us_face_L"]]
+            there = v[f"us_{axis}"][v["us_face_R"]]
+            d.createVariable(f"us_face_{axis}mid", "f8", ("us_face",))[...] = (
+                here + t * (there - here)
+            )
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    flat, ncolumns = read_faces_grid(tmp_path / "list.nc")
+    source, boundary = out["cells"], out["boundary"]
+    toroidal = v["us_R"] * v["us_Bt"] / v["us_B"] ** 2
+    opposite = {"inner": "outer", "forward": "backward"}
+    opposite |= {b: a for a, b in opposite.items()}
+    checked = 0
+    signs = {}
+    for name, kind in (
+        ("inner", "xmap"),
+        ("outer", "xmap"),
+        ("forward", "pmap"),
+        ("backward", "pmap"),
+    ):
+        nb = number(flat, name, kind)
+        x = flat[f"{kind}_{name}_x"]
+        coefficient = flat[f"xmap_{name}_exb_poloidal"]
+        where = flat[f"xmap_{name}_face"]
+        for u in range(len(source)):
+            if not (0 <= x[u] < ncolumns and boundary[u] == 0):
+                assert coefficient[u] == 0.0 and where[u] == 0.5
+                continue
+            c = int(source[u])
+            signs.setdefault(u, {})[name] = np.sign(coefficient[u])
+            if boundary[nb[u]] == 1:
+                assert np.isclose(abs(coefficient[u]), toroidal[c], rtol=1e-13)
+                assert where[u] == 0.5
+                continue
+            partner = int(source[nb[u]])
+            mean = 0.5 * (toroidal[c] + toroidal[partner])
+            assert np.isclose(abs(coefficient[u]), mean, rtol=1e-13)
+            back = opposite[name]
+            assert flat[f"xmap_{back}_exb_poloidal"][nb[u]] == -coefficient[u]
+            face = [
+                k
+                for k in range(len(v["us_face_L"]))
+                if {int(v["us_face_L"][k]), int(v["us_face_R"][k])} == {c, partner}
+            ]
+            expected = t[face[0]] if v["us_face_L"][face[0]] == c else 1 - t[face[0]]
+            assert np.isclose(where[u], expected, rtol=1e-12)
+            assert np.isclose(
+                where[u] + flat[f"xmap_{back}_face"][nb[u]], 1.0, rtol=1e-12
+            )
+            checked += 1
+    assert checked == 2 * (NR * (NP - 1) + (NR - 1) * NP)
+    # Around each cell: inner and forward one way, outer and backward the other
+    for found in signs.values():
+        first = found.get("inner", found.get("forward"))
+        for name, sign in found.items():
+            assert sign == (first if name in ("inner", "forward") else -first)
