@@ -411,8 +411,9 @@ def recast_faces(source, target, myg=2, radial_only=False):
         flow out of the cell through the face (see ``xmap_{side}_exb_poloidal``)
         from the same difference: R Bt / B^2 times the potential at the end
         ahead, going anticlockwise round the cell in (R, Z), minus that at
-        the other end. Unlike the two-point flow it is consistent on
-        triangles. With ``us_face_vpar`` (and ``us_face_kparn``, the
+        the other end (``us_face_drift``, the flat-cell code's coefficient
+        with that order, if the source has it). Unlike the two-point flow it
+        is consistent on triangles. With ``us_face_vpar`` (and ``us_face_kparn``, the
         coefficient of the two-point term then used for the distance along
         the field), ``_par`` on the faces along the field is the correction
         of the parallel gradient beside triangles and skewed cells:
@@ -776,7 +777,9 @@ def recast_faces(source, target, myg=2, radial_only=False):
                 if with_exb:
                     pair = left[f] + right[f] - source_cell[p]
                     exb_of[p] = (
-                        turn[f] * 0.5 * (toroidal[source_cell[p]] + toroidal[pair])
+                        v["us_face_drift"][f]
+                        if "us_face_drift" in v
+                        else turn[f] * 0.5 * (toroidal[source_cell[p]] + toroidal[pair])
                     )
                 if with_par and name in ("forward", "backward") and kpar[f] > 0:
                     par_of[p] = v["us_face_vpar"][f] / kpar[f]

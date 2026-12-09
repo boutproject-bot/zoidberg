@@ -864,7 +864,8 @@ def test_faces_exb_poloidal(tmp_path):
             assert sign == (first if name in ("inner", "forward") else -first)
 
 
-def test_faces_skew(tmp_path):
+@pytest.mark.parametrize("drift", [False, True])
+def test_faces_skew(tmp_path, drift):
     """The correction for skewed faces: for each stored cell and side, the
     entries give the flat-cell difference between the two ends of the face
     times us_face_viso, with the sign for the flow into the cell. A face
@@ -888,6 +889,7 @@ def test_faces_skew(tmp_path):
     # The corrected parallel conduction beside skewed cells
     kparn = v["us_face_kpar"] * (0.8 + 0.4 * rng.random(len(v["us_face_L"])))
     vpar = (rng.random(len(v["us_face_L"])) - 0.5) * v["us_face_kpar"]
+    face_drift = rng.random(len(v["us_face_L"])) - 0.5
     ncell = len(v["us_kind"])
     b_r, b_z = 0.1 + 0.2 * rng.random(ncell), 0.2 * rng.random(ncell) - 0.1
     # The ends of the faces, in either order
@@ -902,6 +904,9 @@ def test_faces_skew(tmp_path):
             d.createVariable(var, "i4", ("us_face",))[...] = value
         d.createVariable("us_face_vperp", "f8", ("us_face",))[...] = vperp
         d.createVariable("us_face_kparn", "f8", ("us_face",))[...] = kparn
+        if drift:
+            # The flat-cell code's coefficient of the E x B flow out of L
+            d.createVariable("us_face_drift", "f8", ("us_face",))[...] = face_drift
         d.createVariable("us_face_vpar", "f8", ("us_face",))[...] = vpar
         for var, value in (("us_bR", b_r), ("us_bZ", b_z)):
             if var in d.variables:
@@ -1000,6 +1005,8 @@ def test_faces_skew(tmp_path):
                     * (toroidal[source[p]] + toroidal[source[nb[p]]])
                     * difference
                 )
+                if drift:
+                    expected_exb = sign * face_drift[f] * difference
                 checked += 1
             assert got[p] == pytest.approx(expected, abs=1e-14)
             assert got_exb[p] == pytest.approx(expected_exb, abs=1e-14)
