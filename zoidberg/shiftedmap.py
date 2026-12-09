@@ -391,6 +391,18 @@ def recast_faces(source, target, myg=2, radial_only=False):
         that vary in z: there the direction within the flux surface is the z
         direction (see ``g33``).
 
+    ``xmap_{side}_skew_{k}_x``, ``_y``, ``_w``, for k = 0, 1, ...
+        With ``us_face_sptr``, ``us_face_scell`` and ``us_face_sw`` in the
+        source: the correction for skewed faces of the flat-cell form,
+        ``us_face_viso`` (``us_face_vperp`` with ``radial_only``) times the
+        difference of the field between the two ends of the face, each end
+        a weighted sum over the cells around it. Entry k is a cell (stored
+        position as in ``xmap_inner_x``, ``_y``; -1 where a cell has fewer
+        entries) and its weight, with the sign for the flow into the cell.
+        BOUT++ bounds the correction as the flat-cell form does. Only faces
+        between two cells; a face whose ends touch a ghost cell keeps the
+        two-point flow.
+
     The cells at the core boundary get a boundary cell each (``xmap_boundary``
     = 1), stored above them, with half the coefficient of the boundary face,
     so that a Dirichlet condition on the boundary cell puts its value on the
@@ -401,8 +413,8 @@ def recast_faces(source, target, myg=2, radial_only=False):
     Not yet handled: a cell with a wall face and a cell on the same side
     along the field keeps the cell as its neighbour, and the flow through
     that part of the wall is left out; the fraction of the wall flux this
-    leaves out is returned. Faces across the field are treated with two
-    points (no correction for skewed faces).
+    leaves out is returned. Without the stencils in the source, faces across
+    the field are treated with two points (no correction for skewed faces).
 
     Returns
     -------
@@ -680,6 +692,38 @@ def recast_faces(source, target, myg=2, radial_only=False):
         values[f"xmap_{name}_coef"] = np.where(
             domain[:, None], values[f"xmap_{name}_coef"], 0.0
         )
+
+    if all(f"us_face_{name}" in v for name in ("sptr", "scell", "sw")):
+        # Correction for skewed faces: the flat-cell form's difference
+        # between the two ends of a face, with the sign for the flow into
+        # the stored cell
+        skewed = v["us_face_vperp" if radial_only else "us_face_viso"]
+        start, stencil, weight = v["us_face_sptr"], v["us_face_scell"], v["us_face_sw"]
+        for name, face in (
+            ("inner", inner),
+            ("outer", outer),
+            ("forward", forward),
+            ("backward", backward),
+        ):
+            entries = [{} for _ in range(n)]
+            for p in np.where(domain & (values[f"xmap_{name}_coef"][:, 0] != 0))[0]:
+                f = face[source_cell[p]]
+                if f < 0 or fkind[f] != 0:
+                    continue
+                around = stencil[start[f] : start[f + 1]]
+                if np.any(position[around] < 0):
+                    continue
+                sign = 1.0 if left[f] == source_cell[p] else -1.0
+                for c, w in zip(position[around], weight[start[f] : start[f + 1]]):
+                    entries[p][c] = entries[p].get(c, 0.0) + sign * skewed[f] * w
+            for k in range(max(len(e) for e in entries)):
+                at = [sorted(e)[k] if k < len(e) else -1 for e in entries]
+                x, y = stored(np.array(at))
+                values[f"xmap_{name}_skew_{k}_x"] = x[:, None]
+                values[f"xmap_{name}_skew_{k}_y"] = y[:, None]
+                values[f"xmap_{name}_skew_{k}_w"] = np.array(
+                    [e[c] if c >= 0 else 0.0 for e, c in zip(entries, at)]
+                )[:, None]
 
     geometry = ("us_face_length", "us_face_Bp", "us_face_nR", "us_face_nZ")
     inner_or_core = np.where(core_face >= 0, core_face, inner)

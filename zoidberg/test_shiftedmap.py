@@ -862,3 +862,71 @@ def test_faces_exb_poloidal(tmp_path):
         first = found.get("inner", found.get("forward"))
         for name, sign in found.items():
             assert sign == (first if name in ("inner", "forward") else -first)
+
+
+def test_faces_skew(tmp_path):
+    """The correction for skewed faces: for each stored cell and side, the
+    entries give the flat-cell difference between the two ends of the face
+    times us_face_viso, with the sign for the flow into the cell. A face
+    whose stencil reaches a ghost cell gets none"""
+    v, _ = write_faces(tmp_path / "flat.nc")
+    rng = np.random.default_rng(11)
+    real = np.where(v["us_kind"] == 0)[0]
+    ghost = np.where(v["us_kind"] != 0)[0][0]
+    start, stencil, weight = [0], [], []
+    interior = np.where(v["us_face_kind"] == 0)[0]
+    for f, kind in enumerate(v["us_face_kind"]):
+        if kind == 0:
+            around = rng.choice(real, 3, replace=False)
+            if f == interior[0]:
+                around[0] = ghost
+            stencil.extend(around)
+            weight.extend(rng.random(3) - 0.5)
+        start.append(len(stencil))
+    viso = 0.5 + rng.random(len(v["us_face_L"]))
+    with Dataset(tmp_path / "flat.nc", "a") as d:
+        d.createDimension("us_faceptr", len(start))
+        d.createDimension("us_stencil", len(stencil))
+        d.createVariable("us_face_sptr", "i4", ("us_faceptr",))[...] = start
+        d.createVariable("us_face_scell", "i4", ("us_stencil",))[...] = stencil
+        d.createVariable("us_face_sw", "f8", ("us_stencil",))[...] = weight
+        d.createVariable("us_face_viso", "f8", ("us_face",))[...] = viso
+    out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
+    flat, _ = read_faces_grid(tmp_path / "list.nc")
+    source, boundary = out["cells"], out["boundary"]
+    face_of = {
+        tuple(sorted(pair)): f
+        for f, pair in enumerate(zip(v["us_face_L"], v["us_face_R"]))
+    }
+    u = rng.random(len(v["us_kind"]))
+    checked = 0
+    for name, kind in (
+        ("inner", "xmap"),
+        ("outer", "xmap"),
+        ("forward", "pmap"),
+        ("backward", "pmap"),
+    ):
+        nb = number(flat, name, kind)
+        got = np.zeros(len(source))
+        k = 0
+        while f"xmap_{name}_skew_{k}_w" in flat:
+            at = number(flat, f"{name}_skew_{k}", "xmap")
+            w = flat[f"xmap_{name}_skew_{k}_w"]
+            got += np.where(w != 0, w * u[source[np.maximum(at, 0)]], 0.0)
+            k += 1
+        for p in np.where((boundary == 0) & (flat[f"xmap_{name}_coef"] != 0))[0]:
+            if boundary[nb[p]] != 0:
+                # The boundary cell at the core: no correction
+                assert got[p] == 0.0
+                continue
+            f = face_of[tuple(sorted((source[p], source[nb[p]])))]
+            around = np.array(stencil[start[f] : start[f + 1]])
+            expected = 0.0
+            if v["us_face_kind"][f] == 0 and ghost not in around:
+                sign = 1.0 if v["us_face_L"][f] == source[p] else -1.0
+                expected = (
+                    sign * viso[f] * np.dot(weight[start[f] : start[f + 1]], u[around])
+                )
+                checked += 1
+            assert got[p] == pytest.approx(expected, abs=1e-14)
+    assert checked > 10
