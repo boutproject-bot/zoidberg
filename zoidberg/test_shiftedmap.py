@@ -284,7 +284,13 @@ NR, NP = 3, 4
 
 
 def write_faces(
-    path, shuffle=None, extra_wall=0.0, branch=False, no_conduction=None, outer_wall=False
+    path,
+    shuffle=None,
+    extra_wall=0.0,
+    branch=False,
+    no_conduction=None,
+    outer_wall=False,
+    crossing=0.0,
 ):
     """Returns the variables written, and the cell numbers [r, p]"""
     rng = np.random.default_rng(7)
@@ -336,6 +342,10 @@ def write_faces(
     if branch:
         # A second cell on the outer side of cell [0, 2]
         faces.append((cells[0, 2], cells[2, 2], 0, 0.0, 0.0, 1.0, 1.0))
+    if crossing > 0.0:
+        # The field also leaves cell [0, 1] into cell [1, 2]: two cells on
+        # one side along the field
+        faces.append((cells[0, 1], cells[1, 2], 0, crossing, 1.0, 0.1, 0.2))
     nall = ncells + len(ghosts)
     r_of = np.zeros(nall, int)
     r_of[cells.ravel()] = np.repeat(np.arange(NR), NP)
@@ -668,6 +678,13 @@ def test_faces_refusals(tmp_path):
     write_faces(tmp_path / "flat.nc")
     with pytest.raises(ValueError, match="myg must be 1 or 2"):
         shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc", myg=3)
+    # Two faces to cells on one side along the field: with the smaller flux
+    # the second face is used by neither cell, with the larger one it would
+    # connect cells one way
+    for crossing, message in ((0.05, "is not used"), (0.6, "does not have it")):
+        write_faces(tmp_path / "flat.nc", crossing=crossing)
+        with pytest.raises(ValueError, match=message):
+            shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
 
 
 def test_faces_exb(tmp_path):

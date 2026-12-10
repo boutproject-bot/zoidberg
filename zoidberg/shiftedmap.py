@@ -433,10 +433,13 @@ def recast_faces(source, target, myg=2, radial_only=False):
     padding cell (``xmap_boundary`` = 4) completes the last column. Wall
     faces crossed by the field are targets.
 
-    Not yet handled: a cell with a wall face and a cell on the same side
-    along the field keeps the cell as its neighbour, and the flow through
-    that part of the wall is left out; the fraction of the wall flux this
-    leaves out is returned. Without the stencils in the source, faces across
+    Each face between two cells must be the same face seen from both (the
+    forward face of one is the backward face of the other, the outer face of
+    one the inner face of the other): a cell with two faces to cells on one
+    side along the field is refused. Not yet handled: a cell with a wall face
+    and a cell on the same side along the field keeps the cell as its
+    neighbour, and the flow through that part of the wall is left out; the
+    fraction of the wall flux this leaves out is returned. Without the stencils in the source, faces across
     the field are treated with two points (no correction for skewed faces).
 
     Returns
@@ -514,6 +517,44 @@ def recast_faces(source, target, myg=2, radial_only=False):
                     wall_left_out += abs(flux[f])
         if forward[c] < 0 or backward[c] < 0:
             raise ValueError(f"cell {c}: the field does not pass through it")
+
+    # Each face between two cells must be the same face seen from both: the
+    # forward face of one cell the backward face of the other, the outer face
+    # of one the inner face of the other. BOUT++ pairs the flows through a
+    # face from the two cells, and the angles along the field line to the
+    # neighbours are then opposite. A cell with two faces to cells on one
+    # side along the field keeps only one of them: refuse such meshes rather
+    # than lose the flow through the other face or connect the cells one way
+    cells = np.arange(ncell)
+    problems = []
+    for name, face, partner in (
+        ("forward", forward, backward),
+        ("backward", backward, forward),
+        ("inner", inner, outer),
+        ("outer", outer, inner),
+    ):
+        f = np.maximum(face, 0)
+        beyond = np.where(left[f] == cells, right[f], left[f])
+        one_way = real & (face >= 0) & (fkind[f] == 0) & (partner[beyond] != face)
+        problems += [
+            f"cell {c}: its {name} neighbour {beyond[c]} does not have it as its "
+            "neighbour on the other side"
+            for c in np.where(one_way)[0]
+        ]
+    kept = np.zeros(len(left), bool)
+    for face in (forward, backward, inner, outer):
+        kept[face[face >= 0]] = True
+    between = (fkind == 0) & real[left] & real[right]
+    problems += [
+        f"face {f} between cells {left[f]} and {right[f]} is not used"
+        for f in np.where(between & ~kept)[0]
+    ]
+    if problems:
+        raise ValueError(
+            f"{len(problems)} face(s) are not shared by the two cells at them "
+            "(only one face to a cell on each side is supported): "
+            + "; ".join(problems[:5])
+        )
 
     # Stored order: each cell at the core boundary followed by its boundary
     # cell (they share a column of the two rows), then the other cells
