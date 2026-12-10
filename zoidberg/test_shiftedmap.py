@@ -283,7 +283,9 @@ def test_radial_neighbours(tmp_path):
 NR, NP = 3, 4
 
 
-def write_faces(path, shuffle=None, extra_wall=0.0, branch=False, no_conduction=None):
+def write_faces(
+    path, shuffle=None, extra_wall=0.0, branch=False, no_conduction=None, outer_wall=False
+):
     """Returns the variables written, and the cell numbers [r, p]"""
     rng = np.random.default_rng(7)
     ncells = NR * NP
@@ -324,6 +326,10 @@ def write_faces(path, shuffle=None, extra_wall=0.0, branch=False, no_conduction=
                 faces.append((cells[r + 1, p], c, 0, 0.0, 0.0, t, 1.5 * t))
             if r == 0:
                 faces.append((c, ghost(1), 1, 0.0, 0.0, 0.7 + 0.1 * p, 0.9 + 0.1 * p))
+    if outer_wall:
+        # A wall along the outermost flux surface: the field does not cross it
+        for p in range(NP):
+            faces.append((cells[NR - 1, p], ghost(2), 2, 0.0, 0.0, 0.0, 0.0))
     if extra_wall > 0.0:
         # Cell [1, 1] also touches the wall on the side the field leaves through
         faces.append((cells[1, 1], ghost(2), 2, extra_wall, 0.0, 0.0, 0.0))
@@ -868,19 +874,33 @@ def test_faces_exb_poloidal(tmp_path):
 def test_faces_skew(tmp_path, drift):
     """The correction for skewed faces: for each stored cell and side, the
     entries give the flat-cell difference between the two ends of the face
-    times us_face_viso, with the sign for the flow into the cell. A face
-    whose stencil reaches a ghost cell gets none"""
-    v, _ = write_faces(tmp_path / "flat.nc")
+    times us_face_viso, with the sign for the flow into the cell, on the
+    faces between cells and on the core faces. A ghost cell holds the value
+    on its face: at the core the list has it as the mean of the boundary
+    cell and the cell it bounds, at a wall along a flux surface as the
+    cell's own value. A face whose stencil reaches a target gets none, and
+    E x B only the faces between cells without ghost cells"""
+    v, _ = write_faces(tmp_path / "flat.nc", outer_wall=True)
     rng = np.random.default_rng(11)
+    fkind, flux = v["us_face_kind"], v["us_face_flux"]
     real = np.where(v["us_kind"] == 0)[0]
-    ghost = np.where(v["us_kind"] != 0)[0][0]
+    ghost_face = {int(v["us_face_R"][f]): f for f in np.where(fkind != 0)[0]}
+    target = [g for g, f in ghost_face.items() if fkind[f] == 2 and flux[f] != 0]
+    core = [g for g, f in ghost_face.items() if fkind[f] == 1]
+    wall = [g for g, f in ghost_face.items() if fkind[f] == 2 and flux[f] == 0]
     start, stencil, weight = [0], [], []
-    interior = np.where(v["us_face_kind"] == 0)[0]
-    for f, kind in enumerate(v["us_face_kind"]):
+    interior = np.where(fkind == 0)[0]
+    for f, kind in enumerate(fkind):
         if kind == 0:
             around = rng.choice(real, 3, replace=False)
             if f == interior[0]:
-                around[0] = ghost
+                around[0] = target[0]
+            elif f in interior[1::2]:
+                around[:2] = core[f % len(core)], wall[f % len(wall)]
+        elif kind == 1:
+            # The ends of a core face are on the core boundary
+            around = [v["us_face_R"][f], *rng.choice(real, 2, replace=False)]
+        if kind != 2:
             stencil.extend(around)
             weight.extend(rng.random(3) - 0.5)
         start.append(len(stencil))
@@ -934,7 +954,15 @@ def test_faces_skew(tmp_path, drift):
         for f, pair in enumerate(zip(v["us_face_L"], v["us_face_R"]))
     }
     u = rng.random(len(v["us_kind"]))
-    checked = 0
+    for g in wall:
+        u[g] = u[v["us_face_L"][ghost_face[g]]]
+    # A boundary cell as BOUT++'s Dirichlet condition sets it: its mean with
+    # the cell it bounds is the value on the face
+    core_ghost = {int(v["us_face_L"][ghost_face[g]]): g for g in core}
+    stored = u[source]
+    for p in np.where(boundary == 1)[0]:
+        stored[p] = 2 * u[core_ghost[source[p]]] - u[source[p]]
+    checked = with_ghosts = 0
     for name, kind in (
         ("inner", "xmap"),
         ("outer", "xmap"),
@@ -950,14 +978,15 @@ def test_faces_skew(tmp_path, drift):
         while f"xmap_{name}_skew_{k}_w" in flat:
             at = number(flat, f"{name}_skew_{k}", "xmap")
             w = flat[f"xmap_{name}_skew_{k}_w"]
-            got += np.where(w != 0, w * u[source[np.maximum(at, 0)]], 0.0)
+            value = stored[np.maximum(at, 0)]
+            got += np.where(w != 0, w * value, 0.0)
             exb = flat[f"xmap_{name}_skew_{k}_exb"]
-            got_exb += np.where(at >= 0, exb * u[source[np.maximum(at, 0)]], 0.0)
+            got_exb += np.where(at >= 0, exb * value, 0.0)
             if kind == "pmap":
                 par = flat[f"xmap_{name}_skew_{k}_par"]
-                got_par += np.where(at >= 0, par * u[source[np.maximum(at, 0)]], 0.0)
+                got_par += np.where(at >= 0, par * value, 0.0)
                 wr = flat[f"xmap_{name}_skew_{k}_wr"]
-                got_radial += np.where(wr != 0, wr * u[source[np.maximum(at, 0)]], 0.0)
+                got_radial += np.where(wr != 0, wr * value, 0.0)
             # The toroidal angle along the field line to the cell of the entry
             for p in np.where((at >= 0) & (boundary == 0))[0]:
                 c, e = source[p], source[at[p]]
@@ -970,16 +999,17 @@ def test_faces_skew(tmp_path, drift):
             k += 1
         for p in np.where((boundary == 0) & (flat[f"xmap_{name}_coef"] != 0))[0]:
             if boundary[nb[p]] != 0:
-                # The boundary cell at the core: no correction
-                assert got[p] == 0.0 and got_exb[p] == 0.0
-                continue
-            f = face_of[tuple(sorted((source[p], source[nb[p]])))]
+                # The boundary cell at the core: the core face
+                f = ghost_face[core_ghost[source[p]]]
+            else:
+                f = face_of[tuple(sorted((source[p], source[nb[p]])))]
             around = np.array(stencil[start[f] : start[f + 1]])
             expected, expected_exb = 0.0, 0.0
-            if v["us_face_kind"][f] == 0 and ghost not in around:
+            if not set(around) & set(target):
                 sign = 1.0 if v["us_face_L"][f] == source[p] else -1.0
                 difference = np.dot(weight[start[f] : start[f + 1]], u[around])
                 expected = sign * viso[f] * difference
+                with_ghosts += v["us_kind"][around].any()
                 if kind == "pmap":
                     assert got_radial[p] == pytest.approx(
                         sign * vperp[f] * difference, abs=1e-14
@@ -1007,7 +1037,9 @@ def test_faces_skew(tmp_path, drift):
                 )
                 if drift:
                     expected_exb = sign * face_drift[f] * difference
+                if v["us_kind"][around].any():
+                    expected_exb = 0.0
                 checked += 1
             assert got[p] == pytest.approx(expected, abs=1e-14)
             assert got_exb[p] == pytest.approx(expected_exb, abs=1e-14)
-    assert checked > 10
+    assert checked > 10 and with_ghosts > 5

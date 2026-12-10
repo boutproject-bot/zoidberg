@@ -399,9 +399,15 @@ def recast_faces(source, target, myg=2, radial_only=False):
         a weighted sum over the cells around it. Entry k is a cell (stored
         position as in ``xmap_inner_x``, ``_y``; -1 where a cell has fewer
         entries) and its weight, with the sign for the flow into the cell.
-        BOUT++ bounds the correction as the flat-cell form does. Only faces
-        between two cells; a face whose ends touch a ghost cell keeps the
-        two-point flow. On the faces along the field ``_wr`` is the same
+        BOUT++ bounds the correction as the flat-cell form does. Faces
+        between two cells, and the core face on the inner side of a cell at
+        the core. A ghost cell of the source holds the value on its face; an
+        entry that reaches one takes that value from the list: at the core
+        the mean of the boundary cell and the cell it bounds, at a wall
+        along a flux surface (no flow on the list) the cell's own value. A
+        face whose stencil reaches a target keeps the two-point flow, and
+        ``_exb`` is written only for faces between two cells whose stencils
+        have no ghost cell. On the faces along the field ``_wr`` is the same
         with ``us_face_vperp``, the partner of the radial coefficients, for
         the parts of a field that vary in z in the potential solve; with
         ``us_bR`` and ``us_bZ`` in the source, ``_dzeta`` is the toroidal
@@ -755,6 +761,37 @@ def recast_faces(source, target, myg=2, radial_only=False):
             turn = -np.sign(ahead_r * v["us_face_nZ"] - ahead_z * v["us_face_nR"])
             with np.errstate(divide="ignore", invalid="ignore"):  # ghost cells
                 toroidal = v["us_R"] * v["us_Bt"] / v["us_B"] ** 2
+        # A ghost cell of the source holds the value on its face. On the list
+        # that is, at the core, the mean of the boundary cell and the cell it
+        # bounds (as BOUT++'s boundary conditions set the boundary cell) and,
+        # at a wall along a flux surface, where the list has no flow, the
+        # cell's own value (zero gradient, the flat-cell code's ghost value
+        # unless a component sets another). At a target the value is in the
+        # parallel slices, which the sums do not reach: a face whose stencil
+        # needs one keeps the two-point flow
+        ghost_face = np.full(ncell, -1)
+        on_boundary = np.where(fkind != 0)[0]
+        ghost_face[right[on_boundary]] = on_boundary
+
+        def ends_of(f):
+            """Weight of each stored cell in the difference between the ends of face f"""
+            out = {}
+            for s, w in zip(stencil[start[f] : start[f + 1]], weight[start[f] : start[f + 1]]):
+                g = ghost_face[s]
+                if real[s]:
+                    terms = ((position[s], w),)
+                elif g < 0 or crossed[g]:
+                    return None
+                elif fkind[g] == 1:
+                    terms = ((guard[left[g]], 0.5 * w), (position[left[g]], 0.5 * w))
+                else:
+                    terms = ((position[left[g]], w),)
+                for at, part in terms:
+                    if at < 0:
+                        return None
+                    out[at] = out.get(at, 0.0) + part
+            return out
+
         for name, face in (
             ("inner", inner),
             ("outer", outer),
@@ -765,16 +802,20 @@ def recast_faces(source, target, myg=2, radial_only=False):
             whole_of, radial_of, exb_of = np.zeros(n), np.zeros(n), np.zeros(n)
             par_of = np.zeros(n)
             for p in np.where(domain)[0]:
-                f = face[source_cell[p]]
-                if f < 0 or fkind[f] != 0:
+                # A cell at the core has the core face on its inner side
+                c = source_cell[p]
+                f = core_face[c] if name == "inner" and core_face[c] >= 0 else face[c]
+                if f < 0 or fkind[f] == 2:
                     continue
-                around = stencil[start[f] : start[f + 1]]
-                if np.any(position[around] < 0):
+                around = ends_of(f)
+                if around is None:
                     continue
-                sign = 1.0 if left[f] == source_cell[p] else -1.0
+                sign = 1.0 if left[f] == c else -1.0
                 if values[f"xmap_{name}_coef"][p, 0] != 0:
                     whole_of[p], radial_of[p] = skewed[f], radial_part[f]
-                if with_exb:
+                # E x B: only between cells, from stencils without ghost cells
+                plain = fkind[f] == 0 and real[stencil[start[f] : start[f + 1]]].all()
+                if with_exb and plain:
                     pair = left[f] + right[f] - source_cell[p]
                     exb_of[p] = (
                         v["us_face_drift"][f]
@@ -783,8 +824,8 @@ def recast_faces(source, target, myg=2, radial_only=False):
                     )
                 if with_par and name in ("forward", "backward") and kpar[f] > 0:
                     par_of[p] = v["us_face_vpar"][f] / kpar[f]
-                for c, w in zip(position[around], weight[start[f] : start[f + 1]]):
-                    entries[p][c] = entries[p].get(c, 0.0) + sign * w
+                for at, w in around.items():
+                    entries[p][at] = entries[p].get(at, 0.0) + sign * w
             for k in range(max(len(e) for e in entries)):
                 at = np.array([sorted(e)[k] if k < len(e) else -1 for e in entries])
                 x, y = stored(at)
