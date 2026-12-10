@@ -291,13 +291,18 @@ def write_faces(
     no_conduction=None,
     outer_wall=False,
     crossing=0.0,
+    polygons=False,
 ):
-    """Returns the variables written, and the cell numbers [r, p]"""
+    """Returns the variables written, and the cell numbers [r, p]. With
+    ``polygons`` the cells are quadrilaterals that share their vertices
+    (skewed, of different sizes), with the vertices of each cell; the
+    geometry of the faces and the cell centres follow from them"""
     rng = np.random.default_rng(7)
     ncells = NR * NP
     order = np.arange(ncells) if shuffle is None else shuffle
     cells = order.reshape(NR, NP)
     faces = []  # L, R, kind, flux, kpar, tperp, tiso
+    ends = []  # the two vertices of each face, (r, p) on the grid of vertices
     ghosts = []
 
     def ghost(kind):
@@ -324,14 +329,19 @@ def write_faces(
                 )
             else:
                 faces.append((c, ghost(2), 2, flux, 0.0, 0.0, 0.0))
+            ends.append(((r, p + 1), (r + 1, p + 1)))
             if p == 0:
                 # The field enters through this wall face: negative flux from L to R
                 faces.append((c, ghost(2), 2, -flux, 0.0, 0.0, 0.0))
+                ends.append(((r, 0), (r + 1, 0)))
             if r + 1 < NR:
                 t = 1.0 + 0.2 * r + 0.3 * p
                 faces.append((cells[r + 1, p], c, 0, 0.0, 0.0, t, 1.5 * t))
+                ends.append(((r + 1, p), (r + 1, p + 1)))
             if r == 0:
                 faces.append((c, ghost(1), 1, 0.0, 0.0, 0.7 + 0.1 * p, 0.9 + 0.1 * p))
+                ends.append(((0, p), (0, p + 1)))
+    assert not polygons or len(ends) == len(faces), "polygons: the plain layout only"
     if outer_wall:
         # A wall along the outermost flux surface: the field does not cross it
         for p in range(NP):
@@ -372,17 +382,66 @@ def write_faces(
     v["us_face_Bp"] = 0.2 + 0.3 * rng.random(len(faces))
     angle = 2 * np.pi * rng.random(nall)
     v["us_bR"], v["us_bZ"] = 0.1 * np.cos(angle), 0.1 * np.sin(angle)
-    # Flux of curl(b / B) through each face, from L to R; none through a wall
-    v["us_face_curl"] = np.where(
-        v["us_face_kind"] == 2, 0.0, rng.random(len(faces)) - 0.5
-    )
+    dims = {}
+    if polygons:
+        # Vertices on a skewed grid, moved at random; the field runs along p
+        def vertex(r, p):
+            return r * (NP + 1) + p
+
+        grid_r, grid_p = np.meshgrid(
+            np.arange(NR + 1), np.arange(NP + 1), indexing="ij"
+        )
+        corner_r = 1.0 + 0.1 * grid_r + 0.02 * grid_p + 0.02 * rng.random(grid_r.shape)
+        corner_z = 0.15 * grid_p + 0.04 * grid_r + 0.01 * grid_r**2
+        corner_z = corner_z + 0.02 * rng.random(grid_r.shape)
+        v["us_vertex_R"], v["us_vertex_Z"] = corner_r.ravel(), corner_z.ravel()
+        rows = np.array(
+            [
+                [vertex(r, p), vertex(r + 1, p), vertex(r + 1, p + 1), vertex(r, p + 1)]
+                for r in range(NR)
+                for p in range(NP)
+            ]
+        )
+        v["us_cell_vertices"] = rows
+        v["us_logical"] = np.concatenate([cells.ravel(), np.arange(ncells, nall)])
+        v["us_face_v1"] = np.array([vertex(*a) for a, _ in ends])
+        v["us_face_v2"] = np.array([vertex(*b) for _, b in ends])
+        # Cell centres: the mean of the vertices; a ghost cell on its face
+        boundary_face = v["us_face_kind"] != 0
+        for axis in "RZ":
+            corner = v[f"us_vertex_{axis}"]
+            mid = 0.5 * (corner[v["us_face_v1"]] + corner[v["us_face_v2"]])
+            v[f"us_{axis}"][cells.ravel()] = corner[rows].mean(axis=1)
+            v[f"us_{axis}"][v["us_face_R"][boundary_face]] = mid[boundary_face]
+        # Length and normal (from L to R) of each face
+        along_r = v["us_vertex_R"][v["us_face_v2"]] - v["us_vertex_R"][v["us_face_v1"]]
+        along_z = v["us_vertex_Z"][v["us_face_v2"]] - v["us_vertex_Z"][v["us_face_v1"]]
+        v["us_face_length"] = np.hypot(along_r, along_z)
+        normal_r = along_z / v["us_face_length"]
+        normal_z = -along_r / v["us_face_length"]
+        left, right = v["us_face_L"], v["us_face_R"]
+        towards = (v["us_R"][right] - v["us_R"][left]) * normal_r
+        towards += (v["us_Z"][right] - v["us_Z"][left]) * normal_z
+        v["us_face_nR"] = np.sign(towards) * normal_r
+        v["us_face_nZ"] = np.sign(towards) * normal_z
+        dims = {
+            "us_vertex_R": ("us_vertex",),
+            "us_vertex_Z": ("us_vertex",),
+            "us_cell_vertices": ("us_real", "us_nv"),
+            "us_logical": ("us_logical",),
+        }
     with Dataset(path, "w") as d:
         d.createDimension("us_cell", nall)
         d.createDimension("us_face", len(faces))
+        if polygons:
+            d.createDimension("us_vertex", len(v["us_vertex_R"]))
+            d.createDimension("us_real", ncells)
+            d.createDimension("us_nv", 4)
+            d.createDimension("us_logical", nall)
         for name, value in v.items():
-            dim = "us_face" if name.startswith("us_face") else "us_cell"
+            dim = ("us_face",) if name.startswith("us_face") else ("us_cell",)
             kind = "i4" if value.dtype.kind == "i" else "f8"
-            d.createVariable(name, kind, (dim,))[...] = value
+            d.createVariable(name, kind, dims.get(name, dim))[...] = value
     return v, cells
 
 
@@ -757,67 +816,110 @@ def test_faces_exb(tmp_path):
     assert "xmap_inner_exb" not in flat and "xmap_inner_coef" in flat
 
 
-def test_faces_curvature(tmp_path):
-    """Each cell gets the flux of curl(b / B) out through its faces, and
-    curl_z: minus the circulation of b_pol / B around the cell, minus the
-    fluxes through the faces along the field times the toroidal angle from
-    the cell centre to the face"""
-    v, cells = write_faces(tmp_path / "flat.nc")
+def test_faces_exb_ends(tmp_path):
+    """The poloidal E x B flow out of a cell through a face from the values
+    at its ends (_exb): K times the value at the end ahead going
+    anticlockwise round the cell, less K times the value at the other end,
+    with K = R Bt / B^2 and the vertex values of the flat-cell code; at the
+    core a ghost cell is the mean of the boundary cell and the cell it
+    bounds. Written for the faces between cells and the core faces. Summed
+    over the faces of a cell that has them on all its faces, the values at
+    the ends cancel, and so do the sums of the weights"""
+    v, cells = write_faces(tmp_path / "flat.nc", polygons=True)
     out = shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list.nc")
-    flat, _ = read_faces_grid(tmp_path / "list.nc")
-    where = {int(s): u for u, s in enumerate(out["cells"]) if out["boundary"][u] == 0}
-    left, right, kind = v["us_face_L"], v["us_face_R"], v["us_face_kind"]
-    forward, backward = along_the_field(v, cells)
+    flat, ncolumns = read_faces_grid(tmp_path / "list.nc")
+    source, boundary = out["cells"], out["boundary"]
+    left, right, fkind = v["us_face_L"], v["us_face_R"], v["us_face_kind"]
+    v1, v2 = v["us_face_v1"], v["us_face_v2"]
 
-    def outward(face, c):
-        return v["us_face_curl"][face] if left[face] == c else -v["us_face_curl"][face]
+    # The vertex weights sum to one and, away from the core boundary (inverse
+    # distance between the ghost cells there), give linear functions exactly
+    weights = shiftedmap.vertex_weights(v)
+    on_core = set(v1[fkind == 1]) | set(v2[fkind == 1])
+    for vertex, (ids, w) in enumerate(weights):
+        assert w.sum() == pytest.approx(1.0, abs=1e-13)
+        if vertex not in on_core:
+            for axis in "RZ":
+                at = np.dot(w, v[f"us_{axis}"][ids])
+                assert at == pytest.approx(v[f"us_vertex_{axis}"][vertex], abs=1e-12)
 
-    radial = {"inner": {}, "outer": {}}
-    for f in np.where(v["us_face_flux"] == 0)[0]:
-        if kind[f] == 1:
-            radial["inner"][int(left[f])] = f
-        elif kind[f] == 0:
-            # write_faces puts the cell of the outer tube first
-            radial["inner"][int(left[f])] = f
-            radial["outer"][int(right[f])] = f
+    rng = np.random.default_rng(3)
+    u = rng.random(len(v["us_kind"]))
+    toroidal = v["us_R"] * v["us_Bt"] / v["us_B"] ** 2
+    # The list's values: at the core the boundary cell such that its mean
+    # with the cell it bounds is the ghost cell's value
+    core_ghost = {int(left[f]): int(right[f]) for f in np.where(fkind == 1)[0]}
+    stored = u[source]
+    for p in np.where(boundary == 1)[0]:
+        stored[p] = 2 * u[core_ghost[source[p]]] - u[source[p]]
+
+    def at_vertex(vertex, f):
+        ids, w = weights[vertex]
+        return np.dot(w, f[ids])
+
+    face_of = {tuple(sorted(pair)): f for f, pair in enumerate(zip(left, right))}
+    total, weight_sums = np.zeros(len(source)), np.zeros(len(source))
+    sides_with = np.zeros(len(source), int)
     checked = 0
-    for c in cells.ravel():
-        c = int(c)
-        u = where[c]
-        along = {"forward": forward[c], "backward": backward[c]}
-        for name, face in along.items():
-            expected = outward(face, c) if kind[face] == 0 else 0.0
-            assert np.isclose(
-                flat[f"xmap_{name}_curl"][u], expected, rtol=1e-13, atol=1e-15
+    for name, kind in (
+        ("inner", "xmap"),
+        ("outer", "xmap"),
+        ("forward", "pmap"),
+        ("backward", "pmap"),
+    ):
+        nb = number(flat, name, kind)
+        x = flat[f"{kind}_{name}_x"]
+        got, sums = np.zeros(len(source)), np.zeros(len(source))
+        k = 0
+        while f"xmap_{name}_skew_{k}_exb" in flat:
+            at = number(flat, f"{name}_skew_{k}", "xmap")
+            exb = flat[f"xmap_{name}_skew_{k}_exb"]
+            got += np.where(at >= 0, exb * stored[np.maximum(at, 0)], 0.0)
+            sums += np.where(at >= 0, exb, 0.0)
+            k += 1
+        assert k > 0
+        for p in range(len(source)):
+            if boundary[p] != 0 or not 0 <= x[p] < ncolumns:
+                assert got[p] == 0.0 and sums[p] == 0.0
+                continue
+            c = int(source[p])
+            if boundary[nb[p]] == 1:
+                f = [g for g in np.where(fkind == 1)[0] if left[g] == c][0]
+            else:
+                f = face_of[tuple(sorted((c, int(source[nb[p]]))))]
+            # Which end is ahead going anticlockwise round the cell
+            centre = np.array([v["us_R"][c], v["us_Z"][c]])
+            a, b = (
+                np.array([v["us_vertex_R"][e], v["us_vertex_Z"][e]]) - centre
+                for e in (v1[f], v2[f])
             )
-        for name in ("inner", "outer"):
-            expected = outward(radial[name][c], c) if c in radial[name] else 0.0
-            assert np.isclose(
-                flat[f"xmap_{name}_curl"][u], expected, rtol=1e-13, atol=1e-15
+            behind, ahead = (
+                (v1[f], v2[f]) if a[0] * b[1] - a[1] * b[0] > 0 else (v2[f], v1[f])
             )
-        # Circulation of b_pol / B, counter-clockwise: tangent (-n_Z, n_R)
-        # for the outward normal n
-        circulation = 0.0
-        for f in np.where((left == c) | (right == c))[0]:
-            sign = 1.0 if left[f] == c else -1.0
-            other = (right[f] if left[f] == c else left[f]) if kind[f] == 0 else c
-            b_r = 0.5 * (v["us_bR"][c] + v["us_bR"][other])
-            b_z = 0.5 * (v["us_bZ"][c] + v["us_bZ"][other])
-            circulation += (
-                sign
-                * (-v["us_face_nZ"][f] * b_r + v["us_face_nR"][f] * b_z)
-                * v["us_face_length"][f]
-                / v["us_face_B"][f]
-            )
-        expected = -circulation
-        for name, face in along.items():
-            if kind[face] == 0:
-                # half the toroidal angle to the neighbour along the field
-                expected -= outward(face, c) * 0.5 * flat[f"pmap_{name}_dzeta"][u]
-                assert flat[f"pmap_{name}_dzeta"][u] != 0.0
-        assert np.isclose(flat["curl_z"][u], expected, rtol=1e-12, atol=1e-14)
-        checked += 1
-    assert checked == NR * NP
+            k_ahead, k_behind = at_vertex(ahead, toroidal), at_vertex(behind, toroidal)
+            expected = k_ahead * at_vertex(ahead, u) - k_behind * at_vertex(behind, u)
+            assert got[p] == pytest.approx(expected, abs=1e-13)
+            assert sums[p] == pytest.approx(k_ahead - k_behind, abs=1e-13)
+            assert abs(sums[p]) > 1e-3
+            checked += 1
+        total += got
+        weight_sums += sums
+        sides_with += sums != 0
+    # Every face between cells from both sides, and the core faces
+    assert checked == 2 * (NR * (NP - 1) + (NR - 1) * NP) + NP
+    # Cells with a face on each side that has them (no wall face)
+    closed = (boundary == 0) & (sides_with == 4)
+    assert closed.sum() == (NR - 1) * (NP - 2)
+    assert np.abs(total[closed]).max() < 1e-13
+    assert np.abs(weight_sums[closed]).max() < 1e-13
+    assert np.abs(total[(boundary == 0) & ~closed]).max() > 1e-3
+
+    # Without the vertices of the cells there are none
+    with Dataset(tmp_path / "flat.nc", "a") as d:
+        d.renameVariable("us_cell_vertices", "unused")
+    shiftedmap.recast_faces(tmp_path / "flat.nc", tmp_path / "list2.nc")
+    flat, _ = read_faces_grid(tmp_path / "list2.nc")
+    assert "xmap_inner_skew_0_exb" not in flat and "xmap_inner_exb" in flat
 
 
 def test_faces_exb_poloidal(tmp_path):
@@ -887,16 +989,15 @@ def test_faces_exb_poloidal(tmp_path):
             assert sign == (first if name in ("inner", "forward") else -first)
 
 
-@pytest.mark.parametrize("drift", [False, True])
-def test_faces_skew(tmp_path, drift):
+def test_faces_skew(tmp_path):
     """The correction for skewed faces: for each stored cell and side, the
     entries give the flat-cell difference between the two ends of the face
     times us_face_viso, with the sign for the flow into the cell, on the
     faces between cells and on the core faces. A ghost cell holds the value
     on its face: at the core the list has it as the mean of the boundary
     cell and the cell it bounds, at a wall along a flux surface as the
-    cell's own value. A face whose stencil reaches a target gets none, and
-    E x B only the faces between cells without ghost cells"""
+    cell's own value. A face whose stencil reaches a target gets none.
+    Without the vertices of the cells no E x B flows (_exb)"""
     v, _ = write_faces(tmp_path / "flat.nc", outer_wall=True)
     rng = np.random.default_rng(11)
     fkind, flux = v["us_face_kind"], v["us_face_flux"]
@@ -926,7 +1027,6 @@ def test_faces_skew(tmp_path, drift):
     # The corrected parallel conduction beside skewed cells
     kparn = v["us_face_kpar"] * (0.8 + 0.4 * rng.random(len(v["us_face_L"])))
     vpar = (rng.random(len(v["us_face_L"])) - 0.5) * v["us_face_kpar"]
-    face_drift = rng.random(len(v["us_face_L"])) - 0.5
     ncell = len(v["us_kind"])
     b_r, b_z = 0.1 + 0.2 * rng.random(ncell), 0.2 * rng.random(ncell) - 0.1
     # The ends of the faces, in either order
@@ -941,9 +1041,6 @@ def test_faces_skew(tmp_path, drift):
             d.createVariable(var, "i4", ("us_face",))[...] = value
         d.createVariable("us_face_vperp", "f8", ("us_face",))[...] = vperp
         d.createVariable("us_face_kparn", "f8", ("us_face",))[...] = kparn
-        if drift:
-            # The flat-cell code's coefficient of the E x B flow out of L
-            d.createVariable("us_face_drift", "f8", ("us_face",))[...] = face_drift
         d.createVariable("us_face_vpar", "f8", ("us_face",))[...] = vpar
         for var, value in (("us_bR", b_r), ("us_bZ", b_z)):
             if var in d.variables:
@@ -989,7 +1086,6 @@ def test_faces_skew(tmp_path, drift):
         nb = number(flat, name, kind)
         got = np.zeros(len(source))
         got_radial = np.zeros(len(source))
-        got_exb = np.zeros(len(source))
         got_par = np.zeros(len(source))
         k = 0
         while f"xmap_{name}_skew_{k}_w" in flat:
@@ -997,8 +1093,7 @@ def test_faces_skew(tmp_path, drift):
             w = flat[f"xmap_{name}_skew_{k}_w"]
             value = stored[np.maximum(at, 0)]
             got += np.where(w != 0, w * value, 0.0)
-            exb = flat[f"xmap_{name}_skew_{k}_exb"]
-            got_exb += np.where(at >= 0, exb * value, 0.0)
+            assert f"xmap_{name}_skew_{k}_exb" not in flat
             if kind == "pmap":
                 par = flat[f"xmap_{name}_skew_{k}_par"]
                 got_par += np.where(at >= 0, par * value, 0.0)
@@ -1021,7 +1116,7 @@ def test_faces_skew(tmp_path, drift):
             else:
                 f = face_of[tuple(sorted((source[p], source[nb[p]])))]
             around = np.array(stencil[start[f] : start[f + 1]])
-            expected, expected_exb = 0.0, 0.0
+            expected = 0.0
             if not set(around) & set(target):
                 sign = 1.0 if v["us_face_L"][f] == source[p] else -1.0
                 difference = np.dot(weight[start[f] : start[f + 1]], u[around])
@@ -1035,28 +1130,6 @@ def test_faces_skew(tmp_path, drift):
                     assert got_par[p] == pytest.approx(
                         sign * vpar[f] / kparn[f] * difference, abs=1e-14
                     )
-                # E x B: the potential at the end ahead, going anticlockwise
-                # round this cell (normal out of it), minus that at the other
-                normal = sign * np.array([v["us_face_nR"][f], v["us_face_nZ"][f]])
-                ahead = np.array([-normal[1], normal[0]])
-                ends = np.array(
-                    [
-                        corner_r[v2[f]] - corner_r[v1[f]],
-                        corner_z[v2[f]] - corner_z[v1[f]],
-                    ]
-                )
-                toroidal = v["us_R"] * v["us_Bt"] / v["us_B"] ** 2
-                expected_exb = (
-                    np.sign(ends @ ahead)
-                    * 0.5
-                    * (toroidal[source[p]] + toroidal[source[nb[p]]])
-                    * difference
-                )
-                if drift:
-                    expected_exb = sign * face_drift[f] * difference
-                if v["us_kind"][around].any():
-                    expected_exb = 0.0
                 checked += 1
             assert got[p] == pytest.approx(expected, abs=1e-14)
-            assert got_exb[p] == pytest.approx(expected_exb, abs=1e-14)
     assert checked > 10 and with_ghosts > 5

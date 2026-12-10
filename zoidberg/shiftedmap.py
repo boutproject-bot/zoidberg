@@ -82,6 +82,84 @@ TOPOLOGY = ("ixseps1", "ixseps2", "jyseps1_1", "jyseps2_1", "jyseps1_2", "jyseps
 TOPOLOGY += ("ny_inner", "y_boundary_guards")
 
 
+def vertex_weights(v):
+    """Weights of the cells for the value at each vertex of a flat-cell grid,
+    as the flat-cell operators take them: a weighted least-squares linear fit
+    through the centres of the cells that share the vertex (weight 1 / r^2),
+    refused with fewer than three cells, a condition number above 1e6 or a
+    weight larger than 3; then the fit through those cells and their
+    neighbours across faces; then inverse distance. A vertex of the core
+    boundary takes the ghost cells of its core faces by inverse distance.
+
+    ``v`` holds the ``us_*`` variables, with ``us_cell_vertices`` (the
+    vertices of the cells of the domain, -1 where a cell has fewer) and
+    ``us_logical`` (the cell of each of its rows). Returns, for each vertex,
+    the cells (numbers in the file) and their weights, which sum to one.
+    """
+    real = v["us_kind"] == 0
+    rows = v["us_cell_vertices"]
+    of_row = v["us_logical"][: len(rows)]
+    centre = np.column_stack([v["us_R"], v["us_Z"]])
+    corner = np.column_stack([v["us_vertex_R"], v["us_vertex_Z"]])
+    left, right = v["us_face_L"], v["us_face_R"]
+    fkind, v1, v2 = v["us_face_kind"], v["us_face_v1"], v["us_face_v2"]
+    nvertex = len(corner)
+    around = [[] for _ in range(nvertex)]
+    for c, row in zip(of_row, rows):
+        for vertex in row[row >= 0]:
+            around[vertex].append(int(c))
+    neighbours = {}
+    for a, b in zip(left, right):
+        if real[a] and real[b]:
+            neighbours.setdefault(int(a), set()).add(int(b))
+            neighbours.setdefault(int(b), set()).add(int(a))
+    core_ghosts = [[] for _ in range(nvertex)]
+    on_core = np.zeros(nvertex, bool)
+    for f in np.where(fkind == 1)[0]:
+        for vertex in (v1[f], v2[f]):
+            core_ghosts[vertex].append(int(right[f]))
+            on_core[vertex] = True
+
+    def fit(ids, at):
+        offset = centre[ids] - at
+        scale = np.hypot(*offset.T).max()
+        basis = np.column_stack([np.ones(len(ids)), offset / scale])
+        w = 1.0 / np.maximum((offset**2).sum(1) / scale**2, 1e-12)
+        normal = basis.T @ (w[:, None] * basis)
+        if len(ids) < 3 or np.linalg.cond(normal) > 1e6:
+            return None
+        weights = np.linalg.solve(normal, basis.T * w)[0]
+        return weights if np.abs(weights).max() < 3.0 else None
+
+    def inverse_distance(ids, at):
+        distance = np.maximum(np.hypot(*(centre[ids] - at).T), 1e-300)
+        return (1 / distance) / (1 / distance).sum()
+
+    result = []
+    for vertex in range(nvertex):
+        if on_core[vertex]:
+            ids = np.array(core_ghosts[vertex])
+            result.append((ids, inverse_distance(ids, corner[vertex])))
+            continue
+        ids = np.array(sorted(around[vertex]), int)
+        if len(ids) == 0:
+            result.append((ids, np.zeros(0)))
+            continue
+        weights = fit(ids, corner[vertex])
+        if weights is None:
+            wider = set(ids.tolist())
+            for c in ids:
+                wider |= neighbours.get(int(c), set())
+            wide = np.array(sorted(wider), int)
+            weights = fit(wide, corner[vertex])
+            if weights is not None:
+                ids = wide
+        if weights is None:
+            weights = inverse_distance(ids, corner[vertex])
+        result.append((ids, np.asarray(weights, float)))
+    return result
+
+
 def single_null_neighbours(topology, zshift, shift_angle, step):
     """For each cell (x, y) of a single-null grid: the y index of its
     neighbour along y + step in BOUT++'s topology (-1 at a target), and the
@@ -405,21 +483,28 @@ def recast_faces(source, target, myg=2, radial_only=False):
         entry that reaches one takes that value from the list: at the core
         the mean of the boundary cell and the cell it bounds, at a wall
         along a flux surface (no flow on the list) the cell's own value. A
-        face whose stencil reaches a target keeps the two-point flow, and
-        ``_exb`` is written only for faces between two cells whose stencils
-        have no ghost cell. On the faces along the field ``_wr`` is the same
+        face whose stencil reaches a target keeps the two-point flow. On the
+        faces along the field ``_wr`` is the same
         with ``us_face_vperp``, the partner of the radial coefficients, for
         the parts of a field that vary in z in the potential solve; with
         ``us_bR`` and ``us_bZ`` in the source, ``_dzeta`` is the toroidal
         angle along the field line from the stored cell to the entry's cell.
-        With the vertices of the faces (``us_face_v1``, ``us_face_v2``,
-        ``us_vertex_R``, ``us_vertex_Z``), ``_exb`` gives the poloidal E x B
-        flow out of the cell through the face (see ``xmap_{side}_exb_poloidal``)
-        from the same difference: R Bt / B^2 times the potential at the end
-        ahead, going anticlockwise round the cell in (R, Z), minus that at
-        the other end (``us_face_drift``, the flat-cell code's coefficient
-        with that order, if the source has it). Unlike the two-point flow it
-        is consistent on triangles. With ``us_face_vpar`` (and ``us_face_kparn``, the
+        With the vertices of the faces and of the cells (``us_face_v1``,
+        ``us_face_v2``, ``us_vertex_R``, ``us_vertex_Z``,
+        ``us_cell_vertices``, ``us_logical``), ``_exb`` gives the poloidal
+        E x B flow out of the cell through the face per unit of toroidal
+        angle (see ``xmap_{side}_exb_poloidal``), on the same faces and with
+        the entries of all the weights merged: ``K2 * (potential at end 2 -
+        potential on the face) - K1 * (potential at end 1 - potential on the
+        face)``, with ``K = R Bt / B^2`` and end 2 ahead going anticlockwise
+        round the cell in (R, Z). The weights give the first two terms;
+        BOUT++ subtracts their sum times the potential on the face. The
+        values at the ends are those of the flat-cell code (see
+        ``vertex_weights``), K by the same weights. Summed over the faces of
+        a cell the values at the ends cancel: the divergence of the flows is
+        then the flux of curl(b / B) through each face (the difference of K
+        between its ends) times the potential on it, the compression of the
+        E x B flow, on any cell shape. With ``us_face_vpar`` (and ``us_face_kparn``, the
         coefficient of the two-point term then used for the distance along
         the field), ``_par`` on the faces along the field is the correction
         of the parallel gradient beside triangles and skewed cells:
@@ -759,144 +844,194 @@ def recast_faces(source, target, myg=2, radial_only=False):
             domain[:, None], values[f"xmap_{name}_coef"], 0.0
         )
 
-    if all(f"us_face_{name}" in v for name in ("sptr", "scell", "sw")):
+    # Stencils over the cells around the ends of the faces, for the faces
+    # between cells and the core faces (on the inner side of a cell at the
+    # core). _dzeta: the toroidal angle along the field line from the stored
+    # cell to each cell of the stencil, for fields that vary in z:
+    # (offset . b_pol) / |b_pol|^2 Bt / (B R), the step of the neighbours
+    # along the field (pmap_*_dzeta) to first order
+    with_skew = all(f"us_face_{name}" in v for name in ("sptr", "scell", "sw"))
+    with_angle = "us_bR" in v and "us_bZ" in v
+    with_exb = all(
+        f"us_{name}" in v
+        for name in (
+            "face_v1",
+            "face_v2",
+            "vertex_R",
+            "vertex_Z",
+            "face_nR",
+            "face_nZ",
+            "cell_vertices",
+            "logical",
+        )
+    )
+    # A ghost cell of the source holds the value on its face. On the list
+    # that is, at the core, the mean of the boundary cell and the cell it
+    # bounds (as BOUT++'s boundary conditions set the boundary cell) and, at
+    # a wall along a flux surface, where the list has no flow, the cell's own
+    # value (zero gradient, the flat-cell code's ghost value unless a
+    # component sets another). At a target the value is in the parallel
+    # slices, which the sums do not reach: a face whose stencil needs one
+    # keeps the two-point flow
+    ghost_face = np.full(ncell, -1)
+    on_boundary = np.where(fkind != 0)[0]
+    ghost_face[right[on_boundary]] = on_boundary
+
+    def on_list(s, w):
+        """The stored cells and their weights for weight w on source cell s; None at a target"""
+        g = ghost_face[s]
+        if real[s]:
+            terms = ((position[s], w),)
+        elif g < 0 or crossed[g]:
+            return None
+        elif fkind[g] == 1:
+            terms = ((guard[left[g]], 0.5 * w), (position[left[g]], 0.5 * w))
+        else:
+            terms = ((position[left[g]], w),)
+        return None if any(at < 0 for at, _ in terms) else terms
+
+    sides = (
+        ("inner", inner),
+        ("outer", outer),
+        ("forward", forward),
+        ("backward", backward),
+    )
+
+    def faces_of_side(face, name):
+        """The face of each stored cell on a side (-1 if none): between cells,
+        or the core face on the inner side of a cell at the core"""
+        c = source_cell[domain]
+        f = face[c]
+        if name == "inner":
+            f = np.where(core_face[c] >= 0, core_face[c], f)
+        f = np.where((f >= 0) & (fkind[np.maximum(f, 0)] != 2), f, -1)
+        out = np.full(n, -1)
+        out[domain] = f
+        return out
+
+    skew_entries, exb_entries, coefficients = {}, {}, {}
+    if with_skew:
         # Correction for skewed faces: the flat-cell form's difference
         # between the two ends of a face, with the sign for the flow into
         # the stored cell, times the face's coefficient for the whole
         # gradient across the field (_w) and, on the faces along the field,
         # for its part across the flux surfaces (_wr, as the radial
-        # coefficients). _dzeta: the toroidal angle along the field line from
-        # the stored cell to each cell of the stencil, for fields that vary
-        # in z: (offset . b_pol) / |b_pol|^2 Bt / (B R), the step of the
-        # neighbours along the field (pmap_*_dzeta) to first order
+        # coefficients). _par, on the faces along the field: the correction
+        # of the parallel gradient beside triangles and skewed cells,
+        # us_face_vpar times the difference between the ends of the face,
+        # over the coefficient of the two-point term (us_face_kparn): added
+        # to the neighbour's value
         skewed = v["us_face_vperp" if radial_only else "us_face_viso"]
         radial_part = v.get("us_face_vperp", skewed)
         start, stencil, weight = v["us_face_sptr"], v["us_face_scell"], v["us_face_sw"]
-        with_angle = "us_bR" in v and "us_bZ" in v
-        # _exb: the poloidal E x B flow out of the cell, R Bt / B^2 times the
-        # difference between the ends of the face, the end ahead going
-        # anticlockwise round the cell in (R, Z) first (turn orders the ends)
-        with_exb = all(
-            f"us_{name}" in v
-            for name in (
-                "face_v1",
-                "face_v2",
-                "vertex_R",
-                "vertex_Z",
-                "face_nR",
-                "face_nZ",
-            )
-        )
-        # _par, on the faces along the field: the correction of the parallel
-        # gradient beside triangles and skewed cells, us_face_vpar times the
-        # difference between the ends of the face, over the coefficient of the
-        # two-point term (us_face_kparn): added to the neighbour's value
         with_par = "us_face_vpar" in v
-        if with_exb:
-            ahead_r = (
-                v["us_vertex_R"][v["us_face_v2"]] - v["us_vertex_R"][v["us_face_v1"]]
-            )
-            ahead_z = (
-                v["us_vertex_Z"][v["us_face_v2"]] - v["us_vertex_Z"][v["us_face_v1"]]
-            )
-            turn = -np.sign(ahead_r * v["us_face_nZ"] - ahead_z * v["us_face_nR"])
-            with np.errstate(divide="ignore", invalid="ignore"):  # ghost cells
-                toroidal = v["us_R"] * v["us_Bt"] / v["us_B"] ** 2
-        # A ghost cell of the source holds the value on its face. On the list
-        # that is, at the core, the mean of the boundary cell and the cell it
-        # bounds (as BOUT++'s boundary conditions set the boundary cell) and,
-        # at a wall along a flux surface, where the list has no flow, the
-        # cell's own value (zero gradient, the flat-cell code's ghost value
-        # unless a component sets another). At a target the value is in the
-        # parallel slices, which the sums do not reach: a face whose stencil
-        # needs one keeps the two-point flow
-        ghost_face = np.full(ncell, -1)
-        on_boundary = np.where(fkind != 0)[0]
-        ghost_face[right[on_boundary]] = on_boundary
 
         def ends_of(f):
             """Weight of each stored cell in the difference between the ends of face f"""
             out = {}
-            for s, w in zip(stencil[start[f] : start[f + 1]], weight[start[f] : start[f + 1]]):
-                g = ghost_face[s]
-                if real[s]:
-                    terms = ((position[s], w),)
-                elif g < 0 or crossed[g]:
+            for s, w in zip(
+                stencil[start[f] : start[f + 1]], weight[start[f] : start[f + 1]]
+            ):
+                terms = on_list(s, w)
+                if terms is None:
                     return None
-                elif fkind[g] == 1:
-                    terms = ((guard[left[g]], 0.5 * w), (position[left[g]], 0.5 * w))
-                else:
-                    terms = ((position[left[g]], w),)
                 for at, part in terms:
-                    if at < 0:
-                        return None
                     out[at] = out.get(at, 0.0) + part
             return out
 
-        for name, face in (
-            ("inner", inner),
-            ("outer", outer),
-            ("forward", forward),
-            ("backward", backward),
-        ):
+        for name, face in sides:
             entries = [{} for _ in range(n)]
-            whole_of, radial_of, exb_of = np.zeros(n), np.zeros(n), np.zeros(n)
-            par_of = np.zeros(n)
-            for p in np.where(domain)[0]:
-                # A cell at the core has the core face on its inner side
-                c = source_cell[p]
-                f = core_face[c] if name == "inner" and core_face[c] >= 0 else face[c]
-                if f < 0 or fkind[f] == 2:
+            whole_of, radial_of, par_of = np.zeros(n), np.zeros(n), np.zeros(n)
+            for p, f in enumerate(faces_of_side(face, name)):
+                if f < 0:
                     continue
                 around = ends_of(f)
                 if around is None:
                     continue
-                sign = 1.0 if left[f] == c else -1.0
+                sign = 1.0 if left[f] == source_cell[p] else -1.0
                 if values[f"xmap_{name}_coef"][p, 0] != 0:
                     whole_of[p], radial_of[p] = skewed[f], radial_part[f]
-                # E x B: only between cells, from stencils without ghost cells
-                plain = fkind[f] == 0 and real[stencil[start[f] : start[f + 1]]].all()
-                if with_exb and plain:
-                    pair = left[f] + right[f] - source_cell[p]
-                    exb_of[p] = (
-                        v["us_face_drift"][f]
-                        if "us_face_drift" in v
-                        else turn[f] * 0.5 * (toroidal[source_cell[p]] + toroidal[pair])
-                    )
                 if with_par and name in ("forward", "backward") and kpar[f] > 0:
                     par_of[p] = v["us_face_vpar"][f] / kpar[f]
                 for at, w in around.items():
                     entries[p][at] = entries[p].get(at, 0.0) + sign * w
-            for k in range(max(len(e) for e in entries)):
-                at = np.array([sorted(e)[k] if k < len(e) else -1 for e in entries])
-                x, y = stored(at)
-                difference = np.array(
-                    [e[c] if c >= 0 else 0.0 for e, c in zip(entries, at)]
-                )
-                values[f"xmap_{name}_skew_{k}_x"] = x[:, None]
-                values[f"xmap_{name}_skew_{k}_y"] = y[:, None]
-                values[f"xmap_{name}_skew_{k}_w"] = (whole_of * difference)[:, None]
-                if with_exb:
-                    values[f"xmap_{name}_skew_{k}_exb"] = (exb_of * difference)[:, None]
-                if name in ("forward", "backward"):
-                    values[f"xmap_{name}_skew_{k}_wr"] = (radial_of * difference)[
+            skew_entries[name] = entries
+            coefficients[name] = {"w": whole_of}
+            if name in ("forward", "backward"):
+                coefficients[name]["wr"] = radial_of
+                if with_par:
+                    coefficients[name]["par"] = par_of
+
+    if with_exb:
+        # _exb: the poloidal E x B flow out of the cell through the face, per
+        # unit of toroidal angle: the circulation of potential * b / B along
+        # the two toroidal edges of the face, with the potential on the face
+        # taken out (BOUT++ subtracts the sum of the weights times it):
+        #   K2 (potential2 - face) - K1 (potential1 - face), K = R Bt / B^2,
+        # with end 2 ahead going anticlockwise round the cell in (R, Z) (turn
+        # orders the ends). The potential and K at each end are the vertex
+        # values of the flat-cell code. Summed over the faces of a cell the
+        # ends cancel, so that the divergence of these flows is the flux of
+        # curl(b / B) through the faces (sum of K differences) times the
+        # potential on each face: n times it is the compression, and the
+        # flows are consistent with it on any cell shape
+        ahead_r = v["us_vertex_R"][v["us_face_v2"]] - v["us_vertex_R"][v["us_face_v1"]]
+        ahead_z = v["us_vertex_Z"][v["us_face_v2"]] - v["us_vertex_Z"][v["us_face_v1"]]
+        turn = -np.sign(ahead_r * v["us_face_nZ"] - ahead_z * v["us_face_nR"])
+        with np.errstate(divide="ignore", invalid="ignore"):  # unused ghost cells
+            toroidal = v["us_R"] * v["us_Bt"] / v["us_B"] ** 2
+        at_vertex, k_vertex = [], []
+        for ids, weights in vertex_weights(v):
+            k_vertex.append(float(np.dot(weights, toroidal[ids])) if len(ids) else 0.0)
+            terms = [on_list(s, w) for s, w in zip(ids, weights)]
+            at_vertex.append(
+                None if any(t is None for t in terms) else [x for t in terms for x in t]
+            )
+        for name, face in sides:
+            entries = [{} for _ in range(n)]
+            for p, f in enumerate(faces_of_side(face, name)):
+                if f < 0:
+                    continue
+                ends = (v["us_face_v2"][f], 1.0), (v["us_face_v1"][f], -1.0)
+                if any(at_vertex[vertex] is None for vertex, _ in ends):
+                    continue
+                sign = 1.0 if left[f] == source_cell[p] else -1.0
+                for vertex, end in ends:
+                    factor = sign * turn[f] * end * k_vertex[vertex]
+                    for at, w in at_vertex[vertex]:
+                        entries[p][at] = entries[p].get(at, 0.0) + factor * w
+            exb_entries[name] = entries
+
+    for name, _ in sides:
+        skew = skew_entries.get(name, [{}] * n)
+        exb = exb_entries.get(name, [{}] * n)
+        keys = [sorted(set(a) | set(b)) for a, b in zip(skew, exb)]
+        for k in range(max(len(e) for e in keys)):
+            at = np.array([e[k] if k < len(e) else -1 for e in keys])
+            x, y = stored(at)
+            values[f"xmap_{name}_skew_{k}_x"] = x[:, None]
+            values[f"xmap_{name}_skew_{k}_y"] = y[:, None]
+            if name in skew_entries:
+                difference = np.array([e.get(c, 0.0) for e, c in zip(skew, at)])
+                for tag, coefficient in coefficients[name].items():
+                    values[f"xmap_{name}_skew_{k}_{tag}"] = (coefficient * difference)[
                         :, None
                     ]
-                    if with_par:
-                        values[f"xmap_{name}_skew_{k}_par"] = (par_of * difference)[
-                            :, None
-                        ]
-                if with_angle:
-                    there = source_cell[np.maximum(at, 0)]
-                    b_r, b_z = v["us_bR"][cell], v["us_bZ"][cell]
-                    along = (
-                        (v["us_R"][there] - v["us_R"][cell]) * b_r
-                        + (v["us_Z"][there] - v["us_Z"][cell]) * b_z
-                    ) / np.maximum(b_r**2 + b_z**2, 1e-300)
-                    pitch = v["us_Bt"][cell] / (v["us_B"][cell] * v["us_R"][cell])
-                    values[f"xmap_{name}_skew_{k}_dzeta"] = np.where(
-                        at >= 0, along * pitch, 0.0
-                    )[:, None]
+            if name in exb_entries:
+                values[f"xmap_{name}_skew_{k}_exb"] = np.array(
+                    [e.get(c, 0.0) for e, c in zip(exb, at)]
+                )[:, None]
+            if with_angle:
+                there = source_cell[np.maximum(at, 0)]
+                b_r, b_z = v["us_bR"][cell], v["us_bZ"][cell]
+                along = (
+                    (v["us_R"][there] - v["us_R"][cell]) * b_r
+                    + (v["us_Z"][there] - v["us_Z"][cell]) * b_z
+                ) / np.maximum(b_r**2 + b_z**2, 1e-300)
+                pitch = v["us_Bt"][cell] / (v["us_B"][cell] * v["us_R"][cell])
+                values[f"xmap_{name}_skew_{k}_dzeta"] = np.where(
+                    at >= 0, along * pitch, 0.0
+                )[:, None]
 
     geometry = ("us_face_length", "us_face_Bp", "us_face_nR", "us_face_nZ")
     inner_or_core = np.where(core_face >= 0, core_face, inner)
@@ -967,74 +1102,6 @@ def recast_faces(source, target, myg=2, radial_only=False):
                     fraction = np.clip(to_face / to_cell, 0.0, 1.0)
                 between = np.where((partner != cell) & (to_cell != 0), fraction, 0.5)
             values[f"xmap_{name}_face"] = np.where(has, between, 0.5)[:, None]
-
-    needed = (
-        "us_face_curl",
-        "us_face_length",
-        "us_face_nR",
-        "us_face_nZ",
-        "us_bR",
-        "us_bZ",
-    )
-    if all(name in v for name in needed):
-        # Flux of curl(b / B) out of the cell through each face (us_face_curl
-        # is the flux from L to R), for the divergence of the diamagnetic
-        # current and the compression of the E x B flow:
-        #   curl(b / B) . grad f = [sum over faces of flux * f + curl_z * df/dz] / volume
-        # The values of f on the faces along the field are taken where the
-        # field line of the cell arrives, at a toroidal angle that differs by
-        # the angle to the face; the flux through those faces times that
-        # angle therefore belongs to curl_z. This part is the curvature that
-        # drives interchange modes. The other part of curl_z is the flux
-        # through the cell's cross-section, minus the circulation of
-        # b_pol / B around it counter-clockwise in (R, Z).
-        fluxes = {}
-        for name, face in (
-            ("inner", inner_or_core),
-            ("outer", outer),
-            ("forward", forward),
-            ("backward", backward),
-        ):
-            f = np.maximum(face, 0)
-            outward = np.where(left[f] == np.arange(ncell), 1.0, -1.0)
-            inside = (fkind[f] == 0) | ((fkind[f] == 1) & (name == "inner"))
-            fluxes[name] = np.where(
-                (face >= 0) & real & inside, outward * v["us_face_curl"][f], 0.0
-            )
-            values[f"xmap_{name}_curl"] = np.where(domain, fluxes[name][cell], 0.0)[
-                :, None
-            ]
-        circulation = np.zeros(ncell)
-        for f in range(len(left)):
-            partner = right[f] if fkind[f] == 0 else left[f]
-            b_r = 0.5 * (v["us_bR"][left[f]] + v["us_bR"][partner])
-            b_z = 0.5 * (v["us_bZ"][left[f]] + v["us_bZ"][partner])
-            # along the face with the cell L on the left
-            along = (
-                (-v["us_face_nZ"][f] * b_r + v["us_face_nR"][f] * b_z)
-                * v["us_face_length"][f]
-                / v["us_face_B"][f]
-            )
-            for c, sign in ((left[f], 1.0), (right[f], -1.0)):
-                if real[c]:
-                    circulation[c] += sign * along
-        to_face = {}
-        for name, sign in (("forward", 1.0), ("backward", -1.0)):
-            face = forward if name == "forward" else backward
-            beyond = np.where(left[face] == np.arange(ncell), right[face], left[face])
-            with np.errstate(divide="ignore", invalid="ignore"):  # ghost cells
-                own = v["us_Bt"] / (v["us_B"] * v["us_R"])
-            pitch = 0.5 * (own + np.where(real[beyond], own[beyond], own))
-            # Toroidal angle from the cell centre to the face along the field
-            to_face[name] = 0.5 * sign * advance[name] * pitch
-        curl_z = (
-            -circulation
-            - fluxes["forward"] * to_face["forward"]
-            - fluxes["backward"] * to_face["backward"]
-        )
-        values["curl_z"] = np.where(domain, np.where(real, curl_z, 0.0)[cell], 0.0)[
-            :, None
-        ]
 
     with Dataset(target, "w") as d:
         d.createDimension("x", columns)
