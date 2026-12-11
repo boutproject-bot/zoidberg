@@ -74,12 +74,17 @@ Meshing
     (same number of nodes and of wall nodes in every plane). gmsh is only
     imported there.
 
-Flag
-    ``unstructured = 1`` (int).
+Flag and format version
+    ``unstructured = 1`` (int, a flag). ``unstructured_version``
+    (int, :data:`UNSTRUCTURED_VERSION`): version of this contract, written
+    in every file. Version 2: ``dagp_us_left/right`` and
+    ``dagp_us_flowR/flowZ`` only on request, no ``k2_order`` and
+    ``n_nodes``, ``By = Byfunc``, ``dy = Ly/ny`` exactly. Files without it
+    are version 1 and should be regenerated.
 
 Cell and leg numbering (as :func:`zoidberg.weights.assign_cell_space_numbers`)
-    ``n_nodes``: nodes per plane (with Dirichlet walls including the wall
-    nodes).
+    ``n_nodes`` (not written): nodes per plane (with Dirichlet walls
+    including the wall nodes).
     ``total_cells``: size of the cell space (rows of the divergence matrices).
     ``cell_number``: stored cell number of each node (``-1`` for padding).
     ``forward_cell_number`` / ``backward_cell_number``: parallel-boundary
@@ -137,13 +142,16 @@ Perpendicular diffusion (poloidal-plane form)
     is global over all planes and block-diagonal in y. Cell indices are
     stored cell numbers; face-point indices are global. Also written:
     ``dagp_us_n_facepoints``, ``dagp_us_facepoint_owner`` (stored cell
-    number of the lower-numbered node of each face) and ``dagp_us_volume``
-    (dual-cell area, a Field3D). Optional (written by this module, used for
-    upwinding and flows): ``dagp_us_left``/``dagp_us_right`` (upwind
-    reconstruction from the unknown on either side of each face point: its
-    order-p least-squares fit evaluated at the face point) and ``dagp_us_flowR``/
-    ``dagp_us_flowZ`` (cell average of the flux vector -a grad f,
-    ``(1/V) sum_f (x_f - x_node) * outward flux``, exact for linear f).
+    number of the owner node of each face: the lower-numbered node, or the
+    evolving node if the other one is a wall node) and ``dagp_us_volume``
+    (dual-cell area, a Field3D). Written only on request
+    (``build_grid_data(..., upwinding=True)`` / ``flows=True``) and read by
+    BOUT++ only when a call uses them: ``dagp_us_left``/``dagp_us_right``
+    (upwinding: reconstruction from the unknown on either side of each face
+    point, its order-p least-squares fit evaluated at the face point) and
+    ``dagp_us_flowR``/``dagp_us_flowZ`` (flows: cell average of the flux
+    vector -a grad f, ``(1/V) sum_f (x_f - x_node) * outward flux``, exact
+    for linear f).
 
     ``div @ ((value @ a) * (gradp @ f))`` approximates
     ``div_pol(a grad_pol f)`` with node-centred, centroid-dual finite
@@ -160,17 +168,24 @@ Perpendicular diffusion (poloidal-plane form)
 
 Metric
     ``dx = dz = 1`` (Coordinates requires uniform dx, dz for FCI; the
-    dual-cell areas are in ``dagp_us_volume``), ``dy = Ly/ny``. ``g11 = g33 = 1``,
-    ``g13 = g12 = g23 = 0`` and the matching covariant components.
-    ``g_22 = (|B|/B_y)^2`` for Cartesian (Slab-type) fields and
-    ``(R |B|/B_y)^2`` for cylindrical ones (y the toroidal angle), as in
-    zoidberg's structured metric; ``g22 = 1/g_22``; ``Bxy = |B|``.
-    ``d2x = d2y = d2z = 0``. Parallel slices ``forward_*``/``backward_*`` of
+    dual-cell areas are in ``dagp_us_volume``), ``dy = Ly/ny`` exactly, the
+    same in every plane (the maps are traced over exactly this spacing).
+    ``g11 = g33 = 1``, ``g13 = g12 = g23 = 0`` and the matching covariant
+    components. ``g_22 = (h |B|/B_y)^2`` at the node, with ``B_y`` the
+    physical y component (``Byfunc``), ``h = 1`` for Cartesian (Slab-type)
+    fields and ``h = R`` for cylindrical ones (y the toroidal angle); this
+    is the local form of zoidberg's structured metric (which writes the
+    traced arc length for non-Slab fields). ``g22 = 1/g_22``;
+    ``Bxy = |B|``. ``d2x = d2y = d2z = 0``. Parallel slices
+    ``forward_*``/``backward_*`` of
     ``g_11, g_22, g_33, g_13, g11, g22, g33, g13, dy, Bxy`` are evaluated at
-    the traced end points. ``By``, ``By_cell_ylow/yhigh`` and
-    ``g_22_cell_ylow/yhigh`` (half-step positions) as for structured grids.
-    For cylindrical fields the perpendicular operator weights volumes and
-    fluxes by R.
+    the traced end points. ``By``, ``By_cell_ylow/yhigh``: ``B_y``
+    (``Byfunc``, as in structured zoidberg) at the node and at the traced
+    half-step positions; BOUT++ uses only their ratios. ``g_22_cell_ylow/yhigh``:
+    the ``g_22`` formula at the half-step positions. For cylindrical fields
+    the perpendicular operator weights volumes and fluxes by R, so the
+    field's major radius must be R: fields with ``Rfunc(R, Z, y) != R``
+    at the nodes (e.g. ``CurvedSlab``) are refused.
 
 Parallel divergence ("K2", by default only with centroid unknowns, see build_grid_data)
     K2: the flux-reconstructed conservative parallel divergence used by
@@ -180,9 +195,8 @@ Parallel divergence ("K2", by default only with centroid unknowns, see build_gri
     matrices, rows in stored cell numbers (``total_cells`` rows), columns in
     stored forward/backward leg numbers. The weights contain ``1/dl`` with
     the lengths ``dl = dy*sqrt(g_22)`` of the grid file (metres); BOUT++
-    rescales them to the lengths it uses. ``k2_order`` (reconstruction
-    order: 2 quadratic, 1 linear, 0 constant) and ``k2_version`` (format
-    version, checked by BOUT++). See :func:`k2_divergence` for the
+    rescales them to the lengths it uses. ``k2_version`` (format version,
+    checked by BOUT++). See :func:`k2_divergence` for the
     convention; ``build_grid_data(..., k2=False)`` omits them and
     :func:`add_k2_to_file` adds them to an existing file.
 
@@ -245,7 +259,10 @@ Sentinels
 """
 
 import itertools
+import operator
 import warnings
+from concurrent.futures import as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import KW_ONLY, dataclass
 from dataclasses import field as dc_field
 from dataclasses import replace as dc_replace
@@ -254,6 +271,7 @@ from typing import ClassVar, NamedTuple
 import numpy as np
 from scipy.spatial import KDTree
 
+from . import unstructured_common as _common  # (_progress: not bound here)
 from .unstructured_common import (
     StencilFallbackWarning,
     _drop_trees,
@@ -263,6 +281,16 @@ from .unstructured_common import (
 )
 from .unstructured_parallel import k2_divergence, som_weights, trace_maps
 from .unstructured_perp import dagp_unstructured
+
+#: Version of the grid-file contract, written as ``unstructured_version``
+#: (files without it are version 1)
+UNSTRUCTURED_VERSION = 2
+
+# Largest condition number of an accepted least-squares fit
+# (UnstructuredPoloidalGrid.lsq_weights). An ill-conditioned stencil (e.g.
+# next to a wall, where the nearest nodes span too few layers) first grows
+# to k0 + 6 and k0 + 14 nodes, then drops in order
+_LSQ_MAX_COND = 1e8
 
 
 class Stencil(NamedTuple):
@@ -313,10 +341,19 @@ def _morton_order(R, Z, bits=16):
     return np.argsort(key, kind="stable")
 
 
+def _segment_lengths(c):
+    """Segment lengths of the closed polygon through the points ``c[:, 2]``."""
+    return np.hypot(*np.diff(np.vstack([c, c[:1]]), axis=0).T)
+
+
 def _curve_length(c):
     """Length of the closed polygon through the points ``c[:, 2]``."""
-    d = np.diff(np.vstack([c, c[:1]]), axis=0)
-    return float(np.sum(np.hypot(d[:, 0], d[:, 1])))
+    return float(np.sum(_segment_lengths(c)))
+
+
+def _wall_count(curves, h):
+    """Number of wall nodes of spacing ``h`` on the longest of ``curves``."""
+    return int(np.ceil(max(_curve_length(c) for c in curves) / h))
 
 
 def _merge_close_points(pts, tol):
@@ -334,7 +371,7 @@ def _merge_close_points(pts, tol):
 def _segment_counts(pts, n):
     """Nodes per segment of the closed polygon ``pts`` (proportional to the
     segment lengths, at least one each), ``n`` in total."""
-    seg = np.hypot(*np.diff(np.vstack([pts, pts[:1]]), axis=0).T)
+    seg = _segment_lengths(pts)
     if n < len(seg):
         raise ValueError(f"{n} wall nodes for a polygon with {len(seg)} segments")
     share = n * seg / seg.sum()
@@ -354,6 +391,7 @@ def _gmsh_mesh(
     wall_size=None,
     wall_distance=None,
     polygon=False,
+    algorithm=5,
 ):
     """Triangulate the region bounded by closed curves with gmsh.
 
@@ -417,7 +455,9 @@ def _gmsh_mesh(
             big = 10.0 * max(np.ptp(np.vstack(loops), axis=0))
             gmsh.option.setNumber("Mesh.MeshSizeMin", big)
             gmsh.option.setNumber("Mesh.MeshSizeMax", big)
-        gmsh.option.setNumber("Mesh.Algorithm", 5)  # Delaunay
+        # 5: Delaunay; 3: initial mesh only (boundary and embedded nodes, no
+        # refinement)
+        gmsh.option.setNumber("Mesh.Algorithm", algorithm)
         gmsh.model.mesh.generate(2)
         _, conn = gmsh.model.mesh.getElementsByType(2, surface)
         tags, coords, _ = gmsh.model.mesh.getNodes()
@@ -524,27 +564,6 @@ class UnstructuredPoloidalGrid:
     # Constructors
 
     @classmethod
-    def from_meshio(cls, path, **kwargs):
-        """Read a (non-periodic) triangle mesh with meshio.
-
-        Without ``walls=``, the walls are the lines of minimum and maximum
-        R (as for any unmarked mesh); a UserWarning says so, unless the mesh
-        is periodic in R (``period_R``), where there are no walls.
-        """
-        import meshio
-
-        if kwargs.get("walls") is None and kwargs.get("period_R") is None:
-            warnings.warn(
-                f"from_meshio({path!r}): no walls= given; the walls are taken "
-                "to be the lines of minimum and maximum R",
-                UserWarning,
-                stacklevel=2,
-            )
-        mesh = meshio.read(path)
-        tri = mesh.cells_dict["triangle"]
-        return cls(mesh.points[:, 0], mesh.points[:, 1], tri, **kwargs)
-
-    @classmethod
     def from_gmsh(
         cls,
         outer,
@@ -553,8 +572,7 @@ class UnstructuredPoloidalGrid:
         n_outer=None,
         n_inner=None,
         n_nodes=None,
-        relax=False,
-        morton=True,
+        *,
         centroid_dofs=True,
         wall_size=None,
         wall_distance=None,
@@ -579,11 +597,6 @@ class UnstructuredPoloidalGrid:
             domain is re-triangulated by gmsh with all nodes fixed. More
             nodes than ``n_nodes`` is an error (use :func:`gmsh_planes`,
             which takes the largest count of all planes).
-        relax : bool
-            Apply :meth:`centroidal_relax` (wall nodes stay fixed). Not
-            needed with ``centroid_dofs``
-        morton : bool
-            Sort the interior nodes in Morton order
         centroid_dofs : bool
             Place the unknowns at the dual-cell centroids
             (:meth:`use_centroid_dofs`), which gives second-order
@@ -601,9 +614,42 @@ class UnstructuredPoloidalGrid:
             previous one are merged; every segment gets at least one wall
             node, so a contour needs at least as many wall nodes as segments
 
-        The nodes are ordered inner wall, interior, outer wall, and
-        ``walls`` is set accordingly. gmsh is imported only here.
+        The nodes are ordered inner wall, interior (in Morton order), outer
+        wall, and ``walls`` is set accordingly. gmsh is imported only here.
         """
+        return cls._from_gmsh(
+            outer,
+            inner,
+            mesh_size,
+            n_outer,
+            n_inner,
+            n_nodes,
+            centroid_dofs,
+            wall_size,
+            wall_distance,
+            polygon,
+        )[0]
+
+    @classmethod
+    def _from_gmsh(
+        cls,
+        outer,
+        inner,
+        mesh_size,
+        n_outer,
+        n_inner,
+        n_nodes,
+        centroid_dofs,
+        wall_size,
+        wall_distance,
+        polygon,
+        first=None,
+    ):
+        """:meth:`from_gmsh`; returns ``(grid, first)`` with the raw result
+        ``(points, triangles, wall_nodes)`` of the first gmsh meshing, which
+        ``first`` gives instead of repeating that meshing (it is
+        deterministic: :func:`gmsh_planes` meshes a plane first without
+        ``n_nodes`` and then again with it)."""
         outer = np.asarray(outer, dtype=float)
         loops = [outer] if inner is None else [outer, np.asarray(inner, dtype=float)]
         if mesh_size is None:
@@ -613,7 +659,7 @@ class UnstructuredPoloidalGrid:
         counts = [n_outer, n_inner][: len(loops)]
         sizes = [mesh_size if wall_size is None else wall_size, mesh_size]
         counts = [
-            int(np.ceil(_curve_length(c) / h)) if n is None else int(n)
+            _wall_count([c], h) if n is None else int(n)
             for c, n, h in zip(loops, counts, sizes)
         ]
         if polygon:
@@ -621,14 +667,16 @@ class UnstructuredPoloidalGrid:
             # (repeated points, tiny segments of CAD cuts) would give
             # slivers along the wall
             loops = [_merge_close_points(c, 0.05 * mesh_size) for c in loops]
-        pts, tri, wall_nodes = _gmsh_mesh(
-            loops,
-            counts,
-            mesh_size,
-            wall_size=wall_size,
-            wall_distance=wall_distance,
-            polygon=polygon,
-        )
+        if first is None:
+            first = _gmsh_mesh(
+                loops,
+                counts,
+                mesh_size,
+                wall_size=wall_size,
+                wall_distance=wall_distance,
+                polygon=polygon,
+            )
+        pts, tri, wall_nodes = first
         if n_nodes is not None and len(pts) != n_nodes:
             if len(pts) > n_nodes:
                 raise ValueError(
@@ -637,15 +685,25 @@ class UnstructuredPoloidalGrid:
             on_wall = np.zeros(len(pts), dtype=bool)
             on_wall[np.concatenate(wall_nodes)] = True
             P = pts[tri]
-            area = 0.5 * np.abs(
-                (P[:, 1, 0] - P[:, 0, 0]) * (P[:, 2, 1] - P[:, 0, 1])
-                - (P[:, 2, 0] - P[:, 0, 0]) * (P[:, 1, 1] - P[:, 0, 1])
-            )
+            area = np.abs(_common._tri_area_signed(P))
             largest = np.argsort(area, kind="stable")[::-1][: n_nodes - len(pts)]
             embed = np.vstack([pts[~on_wall], P[largest].mean(axis=1)])
             pts, tri, wall_nodes = _gmsh_mesh(
                 loops, counts, mesh_size, embed=embed, polygon=polygon
             )
+            if len(pts) != n_nodes:
+                # The Delaunay algorithm still refines triangles with three
+                # wall nodes (narrow parts of the domain), so it can insert
+                # nodes. The initial mesh (boundary recovery and embedded
+                # nodes only) has exactly the given nodes.
+                pts, tri, wall_nodes = _gmsh_mesh(
+                    loops,
+                    counts,
+                    mesh_size,
+                    embed=embed,
+                    polygon=polygon,
+                    algorithm=3,
+                )
             if len(pts) != n_nodes:
                 raise RuntimeError(
                     f"gmsh re-triangulation gave {len(pts)} nodes, expected {n_nodes}"
@@ -657,7 +715,7 @@ class UnstructuredPoloidalGrid:
         on_wall[outer_nodes] = True
         on_wall[inner_nodes] = True
         inside = np.flatnonzero(~on_wall)
-        if morton and len(inside):
+        if len(inside):
             inside = inside[_morton_order(pts[inside, 0], pts[inside, 1])]
         perm = np.concatenate([inner_nodes, inside, outer_nodes])
         inverse = np.empty_like(perm)
@@ -669,11 +727,9 @@ class UnstructuredPoloidalGrid:
             inverse[tri],
             walls=(np.arange(n_in), np.arange(len(perm) - n_out, len(perm))),
         )
-        if relax:
-            grid.centroidal_relax(omega=1.5)
         if centroid_dofs:
             grid.use_centroid_dofs()
-        return grid
+        return grid, first
 
     @classmethod
     def slab(
@@ -689,14 +745,15 @@ class UnstructuredPoloidalGrid:
         periodic_R=False,
         periodic_Z=True,
         seed=0,
-        morton=True,
+        *,
         relax=True,
         r_on_walls=False,
     ):
         """Jittered lattice on ``[R0, R0+Lx] x [Z0, Z0+Lz)``.
 
         Each lattice quadrilateral is split along a randomly chosen diagonal,
-        which gives irregular connectivity.
+        which gives irregular connectivity. The nodes are sorted in Morton
+        order.
 
         Parameters
         ----------
@@ -721,8 +778,6 @@ class UnstructuredPoloidalGrid:
             Periodic directions
         seed : int
             Seed of the random numbers
-        morton : bool
-            Sort the nodes in Morton order
         relax : bool
             Move the nodes to the centroids of their dual cells afterwards
             (:meth:`centroidal_relax`). This is needed for a second-order
@@ -778,11 +833,10 @@ class UnstructuredPoloidalGrid:
         tris = np.array(tris)
         R, Z = R.ravel(), Z.ravel()
 
-        if morton:
-            perm = _morton_order(R, Z)
-            inverse = np.empty_like(perm)
-            inverse[perm] = np.arange(len(perm))
-            R, Z, tris = R[perm], Z[perm], inverse[tris]
+        perm = _morton_order(R, Z)
+        inverse = np.empty_like(perm)
+        inverse[perm] = np.arange(len(perm))
+        R, Z, tris = R[perm], Z[perm], inverse[tris]
 
         grid = cls(
             R,
@@ -866,21 +920,7 @@ class UnstructuredPoloidalGrid:
         return pts[:, :1, :] + rel
 
     def _total_area(self):
-        tri = self._unwrapped_triangles()
-        a = tri[:, 1] - tri[:, 0]
-        b = tri[:, 2] - tri[:, 0]
-        return 0.5 * np.sum(np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]))
-
-    def total_area(self):
-        return self._total_area()
-
-    def euler_characteristic(self):
-        """V - E + F (2 on a sphere/disc+outside, 1 for a disc, 0 on a torus)."""
-        edges = set()
-        for t in self.triangles:
-            for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
-                edges.add((min(a, b), max(a, b)))
-        return self.n_nodes - len(edges) + len(self.triangles)
+        return np.sum(np.abs(_common._tri_area_signed(self._unwrapped_triangles())))
 
     # ------------------------------------------------------------------
     # Dual mesh
@@ -920,7 +960,6 @@ class UnstructuredPoloidalGrid:
         - ``start``, ``end``: face end points, relative to node ``i``
           (unwrapped), oriented so that the normal ``(dZ, -dR)`` of
           ``end - start`` points from ``i`` to ``j``
-        - ``boundary``: True if the edge lies on a domain wall
         """
         if self._faces is not None:
             return self._faces
@@ -942,7 +981,7 @@ class UnstructuredPoloidalGrid:
         flip = (d[:, 1] * xj_rel[:, 0] - d[:, 0] * xj_rel[:, 1]) < 0
         s2 = np.where(flip[:, None], e, s)
         e2 = np.where(flip[:, None], s, e)
-        self._faces = {"i": I, "j": J, "start": s2, "end": e2, "boundary": ~has2}
+        self._faces = {"i": I, "j": J, "start": s2, "end": e2}
         return self._faces
 
     def _invalidate(self):
@@ -950,19 +989,28 @@ class UnstructuredPoloidalGrid:
         self._dof = None
         _drop_trees(self)
 
-    def dual_centroid_offsets(self):
-        """Offset of each node from the centroid of its dual cell."""
+    def _face_areas(self):
+        """The faces, and for each face the signed areas ``a_i``, ``a_j`` of
+        the triangles (node, start, end) of its nodes ``i`` and ``j``, with
+        its end points relative to node ``i`` (``s``, ``e``) and to node
+        ``j`` (``sj``, ``ej``; traversal reversed). Wall segments pass
+        through the node itself and have zero area."""
         f = self.faces()
         s, e = f["start"], f["end"]
-        n = self.n_nodes
-        mom = np.zeros((n, 2))
-        vol = np.zeros(n)
         a_i = 0.5 * (s[:, 0] * e[:, 1] - s[:, 1] * e[:, 0])
-        np.add.at(vol, f["i"], a_i)
-        np.add.at(mom, f["i"], a_i[:, None] * (s + e) / 3.0)
         xj_rel = self.minimum_image(self.points[f["j"]] - self.points[f["i"]])
         sj, ej = s - xj_rel, e - xj_rel
         a_j = -0.5 * (sj[:, 0] * ej[:, 1] - sj[:, 1] * ej[:, 0])
+        return f, s, e, a_i, sj, ej, a_j
+
+    def dual_centroid_offsets(self):
+        """Offset of each node from the centroid of its dual cell."""
+        f, s, e, a_i, sj, ej, a_j = self._face_areas()
+        n = self.n_nodes
+        mom = np.zeros((n, 2))
+        vol = np.zeros(n)
+        np.add.at(vol, f["i"], a_i)
+        np.add.at(mom, f["i"], a_i[:, None] * (s + e) / 3.0)
         np.add.at(vol, f["j"], a_j)
         np.add.at(mom, f["j"], a_j[:, None] * (sj + ej) / 3.0)
         return mom / vol[:, None]
@@ -1013,11 +1061,8 @@ class UnstructuredPoloidalGrid:
         return it
 
     def _check_orientation(self):
-        tri = self._unwrapped_triangles()
-        a = tri[:, 1] - tri[:, 0]
-        b = tri[:, 2] - tri[:, 0]
-        cross = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
-        if not (np.all(cross > 0) or np.all(cross < 0)):
+        area = _common._tri_area_signed(self._unwrapped_triangles())
+        if not (np.all(area > 0) or np.all(area < 0)):
             raise ValueError("Triangulation became tangled")
 
     def dual_volumes(self, cylindrical=False):
@@ -1028,21 +1073,13 @@ class UnstructuredPoloidalGrid:
         end). Wall segments pass through the node itself and contribute
         nothing.
         """
-        f = self.faces()
+        f, s, e, area_i, sj, ej, area_j = self._face_areas()
         vol = np.zeros(self.n_nodes)
-        s, e = f["start"], f["end"]
-        # relative to node i
-        area_i = 0.5 * (s[:, 0] * e[:, 1] - s[:, 1] * e[:, 0])
         if cylindrical:
             # Exact integral of R over the triangle (node, start, end)
             area_i = area_i * (self.R[f["i"]] + (s[:, 0] + e[:, 0]) / 3.0)
-        np.add.at(vol, f["i"], area_i)
-        # relative to node j: positions shifted by -xj_rel, traversal reversed
-        xj_rel = self.minimum_image(self.points[f["j"]] - self.points[f["i"]])
-        sj, ej = s - xj_rel, e - xj_rel
-        area_j = -0.5 * (sj[:, 0] * ej[:, 1] - sj[:, 1] * ej[:, 0])
-        if cylindrical:
             area_j = area_j * (self.R[f["j"]] + (sj[:, 0] + ej[:, 0]) / 3.0)
+        np.add.at(vol, f["i"], area_i)
         np.add.at(vol, f["j"], area_j)
         if np.any(vol <= 0):
             raise ValueError("Non-positive dual volume; triangulation is not valid")
@@ -1092,7 +1129,6 @@ class UnstructuredPoloidalGrid:
         extra=4,
         gradient=False,
         snap_tol=1e-10,
-        max_cond=1e8,
         strict=False,
         weight_power=0.0,
         eval_offsets=None,
@@ -1119,13 +1155,11 @@ class UnstructuredPoloidalGrid:
         snap_tol : float or None
             A target within ``snap_tol`` (scaled distance) of a node gets
             the injection from that node as its value weights
-        max_cond : float
-            Largest condition number of an accepted fit. An
-            ill-conditioned stencil (e.g. next to a wall, where the nearest
-            nodes span too few layers) first grows to ``k0 + 6`` and
-            ``k0 + 14`` nodes, then drops in order
         strict : bool
-            ``ValueError`` instead of a fit of lower order
+            ``ValueError`` instead of a fit of lower order (an
+            ill-conditioned fit, condition number above
+            :data:`_LSQ_MAX_COND`, first grows to ``k0 + 6`` and ``k0 + 14``
+            nodes, then drops in order)
         weight_power : float
             Weight ``(r0 / max(r, r0))**weight_power`` of the nodes in the
             fit, with r the scaled distance and r0 the larger of the
@@ -1179,7 +1213,6 @@ class UnstructuredPoloidalGrid:
                 order=order,
                 extra=extra,
                 snap_tol=snap_tol,
-                max_cond=max_cond,
                 strict=strict,
                 weight_power=weight_power,
                 nodes=nodes,
@@ -1216,7 +1249,6 @@ class UnstructuredPoloidalGrid:
         order,
         extra,
         snap_tol,
-        max_cond,
         strict,
         weight_power,
         nodes,
@@ -1282,7 +1314,7 @@ class UnstructuredPoloidalGrid:
             su, sv, svt = np.linalg.svd(V, full_matrices=False)
             cond = sv[:, 0] / np.maximum(sv[:, -1], 1e-300)
             last = attempt == len(attempts) - 1
-            good = (cond <= max_cond) | last
+            good = (cond <= _LSQ_MAX_COND) | last
             if p < order and np.any(good) and strict:
                 raise ValueError(
                     f"{np.sum(good)} stencils ill-conditioned at order {order} "
@@ -1513,7 +1545,9 @@ class UnstructuredGrid:
         ``n_nodes`` (and, with ``dirichlet_walls``, the same wall nodes);
         their triangulations may differ (e.g. from :func:`gmsh_planes`)
     ycoords : array_like, shape (ny,)
-        y of the planes, uniformly spaced over the period ``Ly``
+        y of the planes, uniformly spaced over the period ``Ly`` (relative
+        1e-12: the maps and ``dy`` use exactly ``Ly/ny``), e.g.
+        ``np.linspace(0, Ly, ny, endpoint=False)``
     Ly : float
         Period (length) of the domain in y
     yperiodic : bool
@@ -1572,8 +1606,11 @@ class UnstructuredGrid:
         if ny > 1:
             # The maps trace one plane spacing (dy) to the next plane
             spacing = np.diff(np.append(self.ycoords, self.ycoords[0] + self.Ly))
-            if not np.allclose(spacing, spacing[0], rtol=1e-9, atol=0.0):
-                raise ValueError("The planes must be uniformly spaced in y")
+            if not np.allclose(spacing, spacing[0], rtol=1e-12, atol=0.0):
+                raise ValueError(
+                    "The planes must be uniformly spaced in y (relative "
+                    "tolerance 1e-12; the maps trace exactly Ly/ny)"
+                )
         if isinstance(self.poloidal, UnstructuredPoloidalGrid):
             self._planes = [self.poloidal] * ny
         else:
@@ -1774,12 +1811,9 @@ class UnstructuredGrid:
         return self._planes[j]
 
     def dy(self):
-        if self.ny == 1:
-            return np.array([self.Ly])
-        y = np.concatenate(
-            (self.ycoords - self.Ly, self.ycoords, self.ycoords + self.Ly)
-        )
-        return np.gradient(y)[self.ny : 2 * self.ny]
+        """Plane spacing ``Ly/ny``, the same for every plane (the planes are
+        uniform, see the class)"""
+        return np.full(self.ny, self.Ly / self.ny)
 
     def per_plane(self, a3d):
         """The per-plane node array ``(ny, n_nodes)`` of an array in the
@@ -1799,12 +1833,33 @@ class UnstructuredGrid:
 # Metric
 
 
+def _check_major_radius(grid, field):
+    """Refuse cylindrical fields whose major radius ``Rfunc`` is not R at
+    the unknowns (relative 1e-12)"""
+    if not is_cylindrical(field):
+        return
+    for j in range(grid.ny):
+        R, Z = grid.plane(j).dof[:, 0], grid.plane(j).dof[:, 1]
+        Rf = np.asarray(field.Rfunc(R, Z, grid.ycoords[j]), dtype=float)
+        if not np.allclose(Rf, R, rtol=1e-12, atol=0.0):
+            raise ValueError(
+                f"{type(field).__name__}: Rfunc(R, Z, y) differs from R on plane "
+                f"{j} (largest |Rfunc/R - 1| = {np.max(np.abs(Rf / R - 1)):.3g}). "
+                "Unstructured grids need cylindrical fields with the major "
+                "radius Rfunc = R at the nodes (the perpendicular operator and "
+                "dagp_us_volume weight by R); fields such as CurvedSlab are "
+                "not supported"
+            )
+
+
 def slab_metric(grid, field, maps):
     """Metric; see the module docstring.
 
-    Cartesian fields (Slab type): ``g_22 = (|B|/B_y)^2``. Cylindrical fields
-    (``Rfunc`` gives the major radius, y is the toroidal angle):
-    ``g_22 = (R |B|/B_y)^2``, as in :func:`zoidberg.zoidberg.get_metric`.
+    ``B_y = Byfunc`` (physical). Cartesian fields (Slab type):
+    ``g_22 = (|B|/B_y)^2``. Cylindrical fields (``Rfunc`` gives the major
+    radius, which must be R, y is the toroidal angle):
+    ``g_22 = (R |B|/B_y)^2``, the local form of
+    :func:`zoidberg.zoidberg.get_metric`. ``By``, ``By_cell_*`` = ``B_y``.
 
     Parameters
     ----------
@@ -1818,6 +1873,7 @@ def slab_metric(grid, field, maps):
     dict
         The metric variables of the grid file, each of shape ``(nx, ny, 1)``
     """
+    _check_major_radius(grid, field)
     ny, n = grid.ny, grid.n_nodes
     shape = grid.shape
     dy = grid.dy()
@@ -1825,22 +1881,26 @@ def slab_metric(grid, field, maps):
     cylindrical = is_cylindrical(field)
 
     def bfield(R, Z, y):
-        """|B| and B_y, with B_y divided by the major radius if cylindrical,
-        so that (|B|/B_y)^2 is g_22."""
-        By = field.Byfunc(R, Z, y)
-        if cylindrical:
-            By = By / field.Rfunc(R, Z, y)
-        return field.Bmag(R, Z, y), By
+        """|B|, B_y and b = B_y divided by the major radius if cylindrical
+        (B_y otherwise), so that (|B|/b)^2 is g_22."""
+        B_y = field.Byfunc(R, Z, y)
+        b = B_y / field.Rfunc(R, Z, y) if cylindrical else B_y
+        return field.Bmag(R, Z, y), B_y, b
 
-    Bmag = np.zeros((ny, n))
-    By = np.zeros((ny, n))
-    for j in range(ny):
-        pol = grid.plane(j)
-        Bmag[j], By[j] = bfield(pol.dof[:, 0], pol.dof[:, 1], grid.ycoords[j])
+    def bfield_planes(R, Z, y):
+        """:func:`bfield` on every plane ``j`` at ``R[j], Z[j], y[j]``"""
+        Bm, B_y, b = np.zeros((ny, n)), np.zeros((ny, n)), np.zeros((ny, n))
+        for j in range(ny):
+            Bm[j], B_y[j], b[j] = bfield(R[j], Z[j], y[j])
+        return Bm, B_y, b
+
+    R_dof = [grid.plane(j).dof[:, 0] for j in range(ny)]
+    Z_dof = [grid.plane(j).dof[:, 1] for j in range(ny)]
+    Bmag, B_y, b = bfield_planes(R_dof, Z_dof, grid.ycoords)
 
     ones = np.ones(shape)
     zeros = np.zeros(shape)
-    g_22 = grid.to3d((Bmag / By) ** 2)
+    g_22 = grid.to3d((Bmag / b) ** 2)
     metric = {
         "dy": grid.to3d(np.repeat(dy[:, None], n, axis=1)),
         "dz": ones.copy(),
@@ -1867,44 +1927,27 @@ def slab_metric(grid, field, maps):
     # volumes, in which dx*dz cancels; the dual-cell areas are in
     # dagp_us_volume.
     metric["dx"] = ones.copy()
-    metric["By"] = grid.to3d(
-        By
-        * (
-            np.array([grid.plane(j).dof[:, 0] for j in range(ny)])
-            if cylindrical
-            else 1.0
-        )
-    )
+    metric["By"] = grid.to3d(B_y)
 
     # Staggered (half-step) quantities, as written by zoidberg.make_maps
     for name, post, sign in (
         ("forward", "_cell_yhigh", +1),
         ("backward", "_cell_ylow", -1),
     ):
-        Bh = np.zeros((ny, n))
-        Byh = np.zeros((ny, n))
-        for j in range(ny):
-            Bh[j], Byh[j] = bfield(
-                maps[f"{name}_half_R"][j],
-                maps[f"{name}_half_Z"][j],
-                grid.ycoords[j] + 0.5 * sign * dy[j],
-            )
-        # g_22 from B_y / R (as g_22 at the nodes); By_cell_* is B_y itself
-        metric[f"g_22{post}"] = grid.to3d((Bh / Byh) ** 2)
-        if cylindrical:
-            Byh = Byh * maps[f"{name}_half_R"]
-        metric[f"By{post}"] = grid.to3d(Byh)
+        Bh, B_yh, bh = bfield_planes(
+            maps[f"{name}_half_R"],
+            maps[f"{name}_half_Z"],
+            grid.ycoords + 0.5 * sign * dy,
+        )
+        # g_22 as at the nodes; By_cell_* is B_y itself
+        metric[f"g_22{post}"] = grid.to3d((Bh / bh) ** 2)
+        metric[f"By{post}"] = grid.to3d(B_yh)
 
     for name, sign in (("forward", +1), ("backward", -1)):
-        Bm = np.zeros((ny, n))
-        Byp = np.zeros((ny, n))
-        for j in range(ny):
-            Bm[j], Byp[j] = bfield(
-                maps[f"{name}_R"][j],
-                maps[f"{name}_Z"][j],
-                grid.ycoords[j] + sign * dy[j],
-            )
-        pg_22 = grid.to3d((Bm / Byp) ** 2)
+        Bm, _, bp = bfield_planes(
+            maps[f"{name}_R"], maps[f"{name}_Z"], grid.ycoords + sign * dy
+        )
+        pg_22 = grid.to3d((Bm / bp) ** 2)
         metric.update(
             {
                 f"{name}_g_11": ones.copy(),
@@ -1986,12 +2029,16 @@ def build_grid_data(
     field_tracer=None,
     trace_processes=None,
     _stacklevel=2,
+    *,
+    progress=True,
+    upwinding=False,
+    flows=False,
 ):
     """Compute every variable of the grid-file contract.
 
     Which wall options to use: walls that field lines cross between planes
     (divertor plates, limiters): ``map_walls=False`` with
-    ``near_wall_hits=True`` (as the Hermes-3 TCV-X21 example); walls that
+    ``near_wall_hits=True`` (as for a divertor tokamak mesh); walls that
     are flux surfaces: keep the defaults (``map_walls=True``,
     ``near_wall_hits=False``), since ``near_wall_hits`` would create
     artificial wall hits (parallel boundaries) and costs about 3x. With
@@ -2055,7 +2102,8 @@ def build_grid_data(
         Number of worker processes for the field-line tracing of the maps
         (see :func:`trace_maps`) and the perpendicular operator of the
         planes (see :func:`dagp_unstructured`; each worker holds one plane,
-        about 0.3 GB for a 7000-node gmsh plane)
+        about 0.3 GB for a 7000-node gmsh plane). ``processes > 1``: Linux
+        (fork) only
     k2 : bool or "auto"
         True also computes the flux-reconstructed conservative parallel
         half-divergences ``k2_*`` (see :func:`k2_divergence`); False skips
@@ -2080,7 +2128,22 @@ def build_grid_data(
         ``trace_processes`` can be the number of cores while ``processes``
         (planes of the perpendicular operator and K2 plane pairs in memory
         at a time) stays small. The grid data do not depend on either
-        number
+        number. ``trace_processes > 1``: Linux (fork) only
+    progress : bool
+        Show progress bars (``tqdm``, if installed) on stderr for the
+        tracing of the maps, the perpendicular operator and K2; they do not
+        change the results (``progress=False``: no bars)
+    upwinding : bool
+        Also write ``dagp_us_left``/``dagp_us_right``, the upwind
+        reconstructions of the perpendicular operator (about half of its
+        data), which BOUT++ needs only for calls of
+        ``Div_a_Grad_perp_FCI_unstructured`` with upwinding (Hermes-3 does
+        not use them). Default False: not computed, not written
+    flows : bool
+        Also write ``dagp_us_flowR``/``dagp_us_flowZ``, which BOUT++ needs
+        only for calls of ``Div_a_Grad_perp_FCI_unstructured`` that return
+        the flows (Hermes-3 does not use them). Default False: not
+        computed, not written
 
     Returns
     -------
@@ -2090,9 +2153,16 @@ def build_grid_data(
         ``n_nodes``, ``ny``, the statistics ``som``, ``dagp`` and ``k2`` of
         :func:`som_weights`, :func:`dagp_unstructured` and
         :func:`k2_divergence` (``None`` without K2), and the numbers of
-        wall hits ``forward_hits`` and ``backward_hits``
+        wall hits ``forward_hits`` and ``backward_hits``. The stability of
+        the perpendicular operator is in ``dagp``: ``checked``,
+        ``not_verified`` and ``unstable`` count planes (``unstable_planes``
+        lists the unstable ones), ``max_re`` is ``None`` if no plane was
+        checked; planes that are not verified or still unstable are also
+        warned about once
     """
+    _common._require_fork(processes=processes, trace_processes=trace_processes)
     grid._check_placement()
+    _check_major_radius(grid, field)
     _warn_wall_options(grid, map_walls, near_wall_hits, perp_walls, _stacklevel + 1)
     maps = trace_maps(
         grid,
@@ -2102,6 +2172,7 @@ def build_grid_data(
         near_wall_hits=near_wall_hits,
         processes=processes if trace_processes is None else trace_processes,
         field_tracer=field_tracer,
+        progress=progress,
     )
     som, som_stats = som_weights(
         grid,
@@ -2123,6 +2194,9 @@ def build_grid_data(
         value_order=value_order,
         processes=processes,
         perp_walls=perp_walls,
+        progress=progress,
+        upwinding=upwinding,
+        flows=flows,
     )
     data = {}
     data.update(slab_metric(grid, field, maps))
@@ -2150,11 +2224,6 @@ def build_grid_data(
         xt[:, ~grid.evolving] = node_index[:, ~grid.evolving]
         data[f"{name}_xt_prime"] = grid.to3d(xt)
         data[f"{name}_zt_prime"] = np.zeros(grid.shape)
-        # The leg classification must agree with the sentinels
-        evolving = grid.evolving
-        legs = grid.per_plane(data[f"{name}_leg_interior_number"])[:, evolving]
-        if not np.array_equal(legs >= 0, hit[:, evolving] == 0):
-            raise AssertionError(f"{name}: leg classification disagrees with xt_prime")
     k2_stats = None
     if k2 == "auto":
         k2 = all(grid.plane(j).centroid_dofs for j in range(grid.ny))
@@ -2172,9 +2241,11 @@ def build_grid_data(
             map_walls=map_walls,
             field_tracer=field_tracer,
             trace_processes=trace_processes,
+            progress=progress,
         )
         data.update(k2_data)
     data["unstructured"] = 1
+    data["unstructured_version"] = UNSTRUCTURED_VERSION
     # The layout's version key (BOUT++ refuses unstructured grids without it)
     data["wall_layout"] = 1
     # Where the wall nodes are along x (0 ends, 1 spread; absent = 0)
@@ -2184,7 +2255,6 @@ def build_grid_data(
     data["wall_node"] = wall_node
     data["MXG"] = grid.MXG
     data["MYG"] = grid.MYG
-    data["n_nodes"] = grid.n_nodes
     stats = {
         "n_nodes": grid.n_nodes,
         "ny": grid.ny,
@@ -2215,6 +2285,13 @@ def write_unstructured(filename, grid, data):
         mw._final()
 
 
+def _uniform_grid(poloidal, ny, Ly, **kwargs):
+    """:class:`UnstructuredGrid` of ``ny`` planes uniformly spaced in y from 0
+    (``kwargs``: its options)"""
+    ycoords = np.linspace(0.0, Ly, ny, endpoint=False)
+    return UnstructuredGrid(poloidal, ycoords, Ly, **kwargs)
+
+
 def make_unstructured_grid(
     filename,
     poloidal,
@@ -2230,6 +2307,8 @@ def make_unstructured_grid(
     dirichlet_walls=True,
     domain_tol=1e-9,
     wall_placement="spread",
+    *,
+    progress=True,
     **grid_options,
 ):
     """Convenience wrapper: build the 3D grid, compute and write all data.
@@ -2248,11 +2327,12 @@ def make_unstructured_grid(
         Length of the domain in y
     yperiodic, walls_y, multiple_of, dirichlet_walls, wall_placement
         See :class:`UnstructuredGrid`
-    map_order, dagp_order, strict, domain_tol
+    map_order, dagp_order, strict, domain_tol, progress
         See :func:`build_grid_data`
     **grid_options
         Further options of :func:`build_grid_data` (``map_extra``,
-        ``dagp_extra``, ``value_order``, ``field_tracer``, ...);
+        ``dagp_extra``, ``value_order``, ``field_tracer``, ``upwinding``,
+        ``flows``, ...);
         ``field_tracer`` replaces zoidberg's field-line tracer (see
         :func:`trace_maps`), e.g. ``field_tracer=MyExactTracer()``
 
@@ -2264,10 +2344,9 @@ def make_unstructured_grid(
     stats : dict
         Statistics of :func:`build_grid_data`
     """
-    ycoords = np.linspace(0.0, Ly, ny, endpoint=False)
-    grid = UnstructuredGrid(
+    grid = _uniform_grid(
         poloidal,
-        ycoords,
+        ny,
         Ly,
         yperiodic=yperiodic,
         walls_y=walls_y,
@@ -2282,6 +2361,7 @@ def make_unstructured_grid(
         dagp_order=dagp_order,
         strict=strict,
         domain_tol=domain_tol,
+        progress=progress,
         _stacklevel=3,
         **grid_options,
     )
@@ -2290,17 +2370,79 @@ def make_unstructured_grid(
     return grid, data, stats
 
 
+def _mesh_plane(outer, inner, n_nodes, first, kw):
+    """One plane of :func:`gmsh_planes` (also the task of a worker): the
+    plane and the raw result of its first gmsh meshing (``first``, if the
+    plane was meshed before)"""
+    return UnstructuredPoloidalGrid._from_gmsh(
+        outer,
+        inner,
+        kw["mesh_size"],
+        kw["n_outer"],
+        kw["n_inner"],
+        n_nodes,
+        False,
+        kw["wall_size"],
+        kw["wall_distance"],
+        kw["polygon"],
+        first,
+    )
+
+
+def _mesh_planes(jobs, kw, processes, progress, desc):
+    """``{j: _mesh_plane(*jobs[j], kw)}`` for the dict ``jobs`` of
+    ``(outer, inner, n_nodes, first)``, in ``processes`` forked worker processes
+    (one plane per task). The parent counts the finished planes in the
+    progress bar. An error of one plane names it; if a worker dies, the
+    error names the planes that were not finished (which one died is not
+    known)."""
+    planes = {}
+    j = None
+    with _common._progress(len(jobs), desc, progress) as bar:
+        try:
+            if processes > 1 and len(jobs) > 1:
+                with _common._fork_pool(min(processes, len(jobs))) as ex:
+                    futures = {
+                        ex.submit(_mesh_plane, *job, kw): j for j, job in jobs.items()
+                    }
+                    try:
+                        for f in as_completed(futures):
+                            j = futures[f]
+                            planes[j] = f.result()
+                            bar.update()
+                    except BaseException:
+                        for f in futures:
+                            f.cancel()
+                        raise
+            else:
+                for j, job in jobs.items():
+                    planes[j] = _mesh_plane(*job, kw)
+                    bar.update()
+        except BrokenProcessPool as e:
+            unfinished = sorted(set(jobs) - set(planes))
+            raise BrokenProcessPool(
+                f"gmsh_planes ({desc}): a worker process died (killed or "
+                f"crashed) while planes {unfinished} were unfinished"
+            ) from e
+        except Exception as e:
+            e.add_note(f"gmsh_planes ({desc}): plane {j} failed")
+            raise
+    return planes
+
+
 def gmsh_planes(
     outers,
     inners=None,
     mesh_size=None,
-    relax=False,
+    *,
     multiple_of=4,
     centroid_dofs=True,
     dirichlet_walls=True,
     wall_size=None,
     wall_distance=None,
     polygon=False,
+    processes=1,
+    progress=True,
 ):
     """Mesh every poloidal cross-section independently with gmsh.
 
@@ -2328,8 +2470,17 @@ def gmsh_planes(
         ``UnstructuredGrid`` warns if it is built with another
         ``dirichlet_walls`` (the wall nodes would turn into evolving nodes,
         or the reverse)
-    relax, centroid_dofs, wall_size, wall_distance, polygon
+    centroid_dofs, wall_size, wall_distance, polygon
         See :meth:`UnstructuredPoloidalGrid.from_gmsh`
+    processes : int
+        Number of worker processes (forked, like those of the field-line
+        tracing), one plane per task, in
+        the first meshing and in the re-meshing. The planes are identical
+        for any number of processes. ``1``: no process is created.
+        ``processes > 1``: Linux (fork) only
+    progress : bool
+        Show progress bars (``tqdm``, if installed) on stderr for the first
+        meshing and the re-meshing of the planes (no effect on the result)
 
     Returns
     -------
@@ -2338,32 +2489,40 @@ def gmsh_planes(
         nodes
     """
     ny = len(outers)
+    processes = operator.index(processes)
+    if processes < 1:
+        raise ValueError(f"processes must be at least 1, not {processes}")
+    _common._require_fork(processes=processes)
     if inners is None:
         inners = [None] * ny
     outer_size = mesh_size if wall_size is None else wall_size
-    n_outer = int(np.ceil(max(_curve_length(c) for c in outers) / outer_size))
-    n_inner = None
-    if inners[0] is not None:
-        n_inner = int(np.ceil(max(_curve_length(c) for c in inners) / mesh_size))
+    n_outer = _wall_count(outers, outer_size)
+    n_inner = None if inners[0] is None else _wall_count(inners, mesh_size)
     kw = {"mesh_size": mesh_size, "n_outer": n_outer, "n_inner": n_inner}
     kw.update(wall_size=wall_size, wall_distance=wall_distance, polygon=polygon)
-    kw["centroid_dofs"] = False  # set after relaxing
-    planes = [
-        UnstructuredPoloidalGrid.from_gmsh(o, i, relax=False, **kw)
-        for o, i in zip(outers, inners)
-    ]
-    target = max(p.n_nodes for p in planes)
+    jobs = {j: (o, i, None, None) for j, (o, i) in enumerate(zip(outers, inners))}
+    meshed = _mesh_planes(jobs, kw, processes, progress, "meshing planes")
+    planes = {j: plane for j, (plane, _) in meshed.items()}
+    target = max(p.n_nodes for p in planes.values())
     target += -target % multiple_of
-    planes = [
-        p
-        if p.n_nodes == target
-        else UnstructuredPoloidalGrid.from_gmsh(o, i, n_nodes=target, relax=False, **kw)
-        for p, o, i in zip(planes, outers, inners)
-    ]
+    # The re-meshing starts from the first meshing of the plane
+    jobs = {
+        j: (outers[j], inners[j], target, meshed[j][1])
+        for j in jobs
+        if planes[j].n_nodes != target
+    }
+    del meshed
+    planes.update(
+        {
+            j: plane
+            for j, (plane, _) in _mesh_planes(
+                jobs, kw, processes, progress, "re-meshing planes"
+            ).items()
+        }
+    )
+    planes = [planes[j] for j in range(ny)]
     for p in planes:
         p._planes_dirichlet_walls = bool(dirichlet_walls)
-        if relax:
-            p.centroidal_relax(omega=1.5)
         if centroid_dofs:
             p.use_centroid_dofs()
     return planes
@@ -2377,6 +2536,8 @@ def add_k2_to_file(
     domain_tol=1e-9,
     near_wall_hits=False,
     field_tracer=None,
+    *,
+    progress=True,
     **k2_options,
 ):
     """Add (or overwrite) the ``k2_*`` variables of an existing unstructured
@@ -2390,8 +2551,9 @@ def add_k2_to_file(
     Parameters
     ----------
     filename : str
-        The grid file. It must have ``wall_layout = 1`` (other files must
-        be regenerated)
+        The grid file. It must have ``wall_layout = 1`` and
+        ``unstructured_version`` = :data:`UNSTRUCTURED_VERSION` (other files
+        must be regenerated)
     grid : UnstructuredGrid
         The grid that the file was made with (e.g. from :func:`family_grid`):
         the file stores neither the triangulations nor the field. It is
@@ -2402,7 +2564,7 @@ def add_k2_to_file(
         node spacing)
     field : MagneticField
         The field that the file was made with
-    rtol, domain_tol, near_wall_hits, field_tracer
+    rtol, domain_tol, near_wall_hits, field_tracer, progress
         As for :func:`build_grid_data`
     **k2_options
         Further options of :func:`k2_divergence` (pass the same
@@ -2420,6 +2582,10 @@ def add_k2_to_file(
 
     import netCDF4
 
+    _common._require_fork(
+        processes=k2_options.get("processes"),
+        trace_processes=k2_options.get("trace_processes"),
+    )
     names = [
         "cell_number",
         "total_cells",
@@ -2457,6 +2623,17 @@ def add_k2_to_file(
         file_placement = 0  # absent: walls at the x ends
         if "wall_placement" in f.variables:
             file_placement = int(np.asarray(f["wall_placement"][...]))
+        file_version = 1  # absent: version 1
+        if "unstructured_version" in f.variables:
+            file_version = int(np.asarray(f["unstructured_version"][...]))
+    if file_version != UNSTRUCTURED_VERSION:
+        # The K2 matrices use the file's dy and g_22, whose definitions
+        # depend on the version: no files of mixed versions
+        raise ValueError(
+            f"{filename}: unstructured_version = {file_version}, but this zoidberg "
+            f"writes version {UNSTRUCTURED_VERSION}; regenerate the grid with this "
+            "zoidberg"
+        )
     if file_layout != 1:
         found = (
             "wall_layout is missing"
@@ -2491,6 +2668,7 @@ def add_k2_to_file(
         domain_tol=domain_tol,
         near_wall_hits=near_wall_hits,
         field_tracer=field_tracer,
+        progress=progress,
     )
     evolving = grid.evolving
     for d in ("forward", "backward"):
@@ -2502,7 +2680,14 @@ def add_k2_to_file(
         if not np.array_equal(legs >= 0, maps[f"{d}_hit"][:, evolving] == 0):
             raise ValueError(f"{d}: leg classification differs from the file")
     k2_data, stats = k2_divergence(
-        grid, field, maps, data, rtol=rtol, field_tracer=field_tracer, **k2_options
+        grid,
+        field,
+        maps,
+        data,
+        rtol=rtol,
+        field_tracer=field_tracer,
+        progress=progress,
+        **k2_options,
     )
     if existing:
         # netCDF cannot resize dimensions: copy the file without the old
@@ -2581,6 +2766,7 @@ __all__ = [
     "BOUT_MMS_CYL",
     "BOUT_MMS_CYL_SHEARED",
     "BOUT_MMS_ISO",
+    "UNSTRUCTURED_VERSION",
     "ShearedCylinderField",
     "StencilFallbackWarning",
     "UnstructuredGrid",

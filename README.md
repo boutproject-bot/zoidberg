@@ -13,7 +13,7 @@ are the dual-cell centroids (as from gmsh), the flux-reconstructed
 conservative parallel divergence (K2) for BOUT++'s unstructured FCI
 support. Meshing with gmsh needs the optional dependencies:
 
-    pip install zoidberg[unstructured]  # gmsh, meshio
+    pip install zoidberg[unstructured]  # gmsh
 
 The K2 matrices use shapely (>= 2.0, a core dependency). A minimal
 example, an annulus meshed independently in each of 8 planes with gmsh,
@@ -39,6 +39,10 @@ planes (divertor plates, limiters) use `map_walls=False, near_wall_hits=True`;
 for walls that are flux surfaces keep the defaults (`near_wall_hits` would
 create artificial wall hits and costs about 3x). With `map_walls=True`, K2
 deposits only about half of the side-wall parallel flux into the wall nodes.
+
+`processes > 1` (worker processes for meshing, field-line tracing and the
+operators; the arguments `processes` and `trace_processes`): Linux (fork)
+only. Elsewhere use `processes=1`; a `RuntimeError` is raised otherwise.
 
 For a jittered slab use `us.UnstructuredPoloidalGrid.slab(nR, nZ, Lx, Lz)`
 as `poloidal` instead. The grid-file contract (variables and numbering) is

@@ -1,9 +1,9 @@
 """Regenerable fingerprint of the K2 matrices.
 
-The analytic K2 tests in test_unstructured.py cannot see changes that keep
-the scheme exact for quadratic densities (e.g. another least-squares weight
-or stencil size of the reconstruction). This test pins the order-2 K2
-matrices of the grids of the BOUT++/Hermes-3 MMS families
+The analytic K2 tests in test_unstructured_parallel.py cannot see changes
+that keep the scheme exact for quadratic densities (e.g. another
+least-squares weight or stencil size of the reconstruction). This test
+pins the order-2 K2 matrices of the grids of the BOUT++/Hermes-3 MMS families
 (``make_test_grid(family, 16, k2_refine=0, k2=True)``, bout_mms and
 bout_mms_cyl_sheared) by 128 weighted sums: per matrix (k2_forward,
 k2_backward) and analytic vectors v_a over the legs, u_a over the rows
@@ -20,7 +20,7 @@ quadratics) passes unnoticed.
 
 Regenerate with::
 
-    OMP_NUM_THREADS=1 python -m zoidberg.test_k2_fingerprint
+    OMP_NUM_THREADS=1 python -m zoidberg.tests.test_k2_fingerprint
 
 which prints the ``REFERENCE`` literal to paste below. The reference must
 only be regenerated for a deliberate change of the K2 matrices (scheme,
@@ -29,7 +29,8 @@ numbering, test-grid families); give the reason in the commit message.
 
 import numpy as np
 
-from . import unstructured as us
+from .. import unstructured as us
+from ._test_unstructured_helpers import _csr_from
 
 FAMILIES = ("bout_mms", "bout_mms_cyl_sheared")
 N = 16
@@ -41,22 +42,13 @@ def fingerprint(family):
     """(fingerprint, scale) of the K2 matrices of a family grid; the
     fingerprint has ``shape_<name>`` = [rows, legs, significant entries]
     (compared exactly)."""
-    from scipy.sparse import csr_matrix
-
     _, data, stats = us.make_test_grid(family, N, k2_refine=0, k2=True)
     assert stats["k2"]["order"] == 2 and stats["k2"]["refine"] == 0
     nc = int(data["total_cells"])
     out, scale = {}, {}
     for name in ("forward", "backward"):
         nl = int(data[f"n_{name}_legs"])
-        D = csr_matrix(
-            (
-                data[f"k2_{name}_weights"],
-                data[f"k2_{name}_columns"],
-                data[f"k2_{name}_rows"],
-            ),
-            shape=(nc, nl),
-        )
+        D = _csr_from(data, f"k2_{name}", (nc, nl))
         absw = np.abs(D.data)
         rowmax = np.zeros(nc)
         nonempty = np.diff(D.indptr) > 0
@@ -77,7 +69,8 @@ def fingerprint(family):
 
 # fmt: off
 # Provenance (hand-written; update it with every regeneration): the commit
-# whose K2 code produced this literal, with python -m zoidberg.test_k2_fingerprint:
+# whose K2 code produced this literal, with
+# python -m zoidberg.tests.test_k2_fingerprint:
 # zoidberg d41dfb7 (regenerated at 327e57d+: identical text)
 REFERENCE = {
     'bout_mms': {

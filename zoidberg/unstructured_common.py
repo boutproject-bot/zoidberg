@@ -8,7 +8,50 @@ For example, ``_fork_pool``, ``_csr`` and ``_csr_vars`` are bound in both
 :mod:`zoidberg.unstructured_parallel` and :mod:`zoidberg.unstructured_perp`.
 """
 
+import functools
+import operator
+import warnings
+
 import numpy as np
+
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    tqdm = None
+
+
+class _NoBar:
+    """Stands in for a progress bar that is off or unavailable."""
+
+    def update(self, n=1):
+        pass
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+@functools.cache
+def _without_monitor(base):
+    """``base`` (tqdm) without its monitor thread: a running thread when the
+    worker processes are forked gives "multi-threaded fork" warnings (and
+    deadlock risk)."""
+    return type("_Bar", (base,), {"monitor_interval": 0})
+
+
+def _progress(total, desc, enabled=True):
+    """A progress bar of ``total`` steps with a short description on stderr
+    (``tqdm``, if installed, ``enabled`` and ``total > 0``), else an object
+    with the same ``update``/``close`` that does nothing. Use as a context
+    manager. It never changes results."""
+    if enabled and tqdm is not None and total > 0:
+        return _without_monitor(tqdm)(total=total, desc=desc, leave=False)
+    return _NoBar()
 
 
 class StencilFallbackWarning(UserWarning):
@@ -18,6 +61,22 @@ class StencilFallbackWarning(UserWarning):
 def num_coefs(order):
     """Number of 2D monomials of total degree <= order."""
     return (order + 1) * (order + 2) // 2
+
+
+def _reduced_extra(order, extra, n_nodes, what):
+    """``extra`` reduced so that a fit of ``order`` with
+    ``num_coefs(order) + extra`` nodes fits into a mesh of ``n_nodes``
+    nodes (small meshes, e.g. the 1D test grids, cannot provide the full
+    stencil: as many nodes as there are), with a warning about the
+    ``what`` stencils"""
+    if num_coefs(order) + extra > n_nodes:
+        warnings.warn(
+            f"{what} stencils reduced to {n_nodes} nodes "
+            f"(mesh too small for num_coefs({order}) + {extra})",
+            stacklevel=2,
+        )
+        extra = max(n_nodes - num_coefs(order), 0)
+    return extra
 
 
 def _pinv_from_svd(u, s, vt):
@@ -43,16 +102,52 @@ def _drop_trees(pol):
             delattr(pol, attr)
 
 
+def _fork_supported():
+    """Whether worker pools can be used: the ``fork`` start method exists and
+    the platform is Linux (``fork`` is not safe on macOS)."""
+    import multiprocessing
+    import sys
+
+    return sys.platform.startswith("linux") and (
+        "fork" in multiprocessing.get_all_start_methods()
+    )
+
+
+def _require_fork(**counts):
+    """Raise ``RuntimeError`` if one of the worker counts ``counts`` (e.g.
+    ``processes=2``, ``trace_processes=None``) is above 1 and worker
+    processes cannot be forked. The message names that argument; the
+    entry points of the public functions call this before any work."""
+    for name, count in counts.items():
+        try:
+            many = count is not None and operator.index(count) > 1
+        except TypeError:
+            continue  # invalid type: reported by the caller as before
+        if many and not _fork_supported():
+            raise RuntimeError(
+                f"{name} > 1 needs the 'fork' start method (Linux); use {name}=1"
+            )
+
+
 def _fork_pool(processes):
     """A pool of ``processes`` forked worker processes. They inherit the
     data of this process as it is when the first task is submitted, so
-    that e.g. a field-line tracer need not be pickled."""
+    that e.g. a field-line tracer need not be pickled. Raises
+    ``RuntimeError`` where ``fork`` cannot be used (not Linux)."""
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
 
+    _require_fork(processes=processes)
     return ProcessPoolExecutor(
         max_workers=processes, mp_context=multiprocessing.get_context("fork")
     )
+
+
+def _tri_area_signed(t):
+    """Signed areas of triangles ``t[..., 3, 2]``."""
+    a = t[..., 1, :] - t[..., 0, :]
+    b = t[..., 2, :] - t[..., 0, :]
+    return 0.5 * (a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0])
 
 
 def _csr(n_rows, row_idx, col_idx, vals):

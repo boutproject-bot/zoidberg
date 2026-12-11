@@ -1,13 +1,13 @@
 import numpy as np
 import pytest
 
-from . import poloidal_grid
-from .stencil_dagp_fv import doit
+from .. import poloidal_grid
+from ..stencil_dagp_fv import doit
 
 
 @pytest.mark.parametrize("isSlab", [True, False])
 def test_dagp_fv_volume_boundary_rows(monkeypatch, isSlab):
-    # P-STRUCT-1: the x-boundary rows of dagp_fv_volume must be set, not
+    # The x-boundary rows of dagp_fv_volume must be set, not
     # uninitialised memory. Poison np.empty so that unset values show up.
     empty = np.empty
 

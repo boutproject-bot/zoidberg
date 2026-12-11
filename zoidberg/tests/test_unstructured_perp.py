@@ -5,14 +5,17 @@ import warnings
 import numpy as np
 import pytest
 
-from . import field as zbfield
-from . import unstructured as us
-from . import unstructured_perp as us_perp
+from .. import field as zbfield
+from .. import unstructured as us
+from .. import unstructured_perp as us_perp
 from ._test_unstructured_helpers import (
     _csr_from,
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    assert_same_data,
+    jittered_planes,
+    needs_fork,
     periodic_slab,
 )
 
@@ -37,17 +40,9 @@ def test_dagp_laplacian_quadratic():
         cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
         d, stats = us.dagp_unstructured(grid, cell_number, pol.n_nodes, strict=True)
         assert stats["fallback"] == 0
-        from scipy.sparse import csr_matrix
 
         def mat(name, shape, d=d):
-            return csr_matrix(
-                (
-                    d[f"dagp_us_{name}_weights"],
-                    d[f"dagp_us_{name}_columns"],
-                    d[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(d, f"dagp_us_{name}", shape)
 
         nfp = d["dagp_us_n_facepoints"]
         G = mat("gradp", (nfp, pol.n_nodes))
@@ -75,7 +70,6 @@ def test_dagp_laplacian_quadratic():
 def test_dagp_stable():
     # The discrete perpendicular Laplacian must not have growing modes
     # (eigenvalues with positive real part), otherwise time stepping diverges
-    from scipy.sparse import csr_matrix
 
     for n in (16, 24):
         pol = periodic_slab(n=n)
@@ -86,14 +80,7 @@ def test_dagp_stable():
         nfp = d["dagp_us_n_facepoints"]
 
         def mat(name, shape, d=d):
-            return csr_matrix(
-                (
-                    d[f"dagp_us_{name}_weights"],
-                    d[f"dagp_us_{name}_columns"],
-                    d[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(d, f"dagp_us_{name}", shape)
 
         L = mat("div", (pol.n_nodes, nfp)) @ mat("gradp", (nfp, pol.n_nodes))
         ev = np.linalg.eigvals(L.toarray())
@@ -123,7 +110,6 @@ def test_stability_check_uses_written_block(perp_walls):
     # Reference: dense eigenvalues of the block assembled from the file arrays.
     # Only the dense path of _max_real_eigenvalue (<= 4096 rows) is tested;
     # the ARPACK path for larger planes is not (known limitation)
-    from scipy.sparse import csr_matrix
 
     pol = us.UnstructuredPoloidalGrid.slab(
         17,
@@ -144,14 +130,7 @@ def test_stability_check_uses_written_block(perp_walls):
     nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
     def mat(name, shape):
-        return csr_matrix(
-            (
-                data[f"dagp_us_{name}_weights"],
-                data[f"dagp_us_{name}_columns"],
-                data[f"dagp_us_{name}_rows"],
-            ),
-            shape=shape,
-        )
+        return _csr_from(data, f"dagp_us_{name}", shape)
 
     ev = data["cell_number"][grid.node_x[grid.evolving], 0, 0]
     L = (mat("div", (nc, nfp)) @ mat("gradp", (nfp, nc)))[ev][:, ev].toarray()
@@ -191,24 +170,18 @@ def test_stability_check_without_kept_faces():
 
 def test_dagp_flows_and_conservation():
     # Flux conservation and the cell-averaged flux vector (exact for linear f)
-    from scipy.sparse import csr_matrix
 
     pol = periodic_slab(n=12)
     grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=False)
     cell_number = np.full(grid.shape, -1)
     cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
-    d, _ = us.dagp_unstructured(grid, cell_number, pol.n_nodes)
+    d, _ = us.dagp_unstructured(
+        grid, cell_number, pol.n_nodes, upwinding=True, flows=True
+    )
     n, nfp = pol.n_nodes, d["dagp_us_n_facepoints"]
 
     def mat(name, shape):
-        return csr_matrix(
-            (
-                d[f"dagp_us_{name}_weights"],
-                d[f"dagp_us_{name}_columns"],
-                d[f"dagp_us_{name}_rows"],
-            ),
-            shape=shape,
-        )
+        return _csr_from(d, f"dagp_us_{name}", shape)
 
     G, Vv, D = mat("gradp", (nfp, n)), mat("value", (nfp, n)), mat("div", (n, nfp))
     L, Rt = mat("left", (nfp, n)), mat("right", (nfp, n))
@@ -241,6 +214,42 @@ def test_dagp_flows_and_conservation():
     assert np.allclose((L @ alin)[rows], (Rt @ alin)[rows], atol=1e-9)
 
 
+def test_upwinding_and_flows_only_on_request():
+    # dagp_us_left/right and dagp_us_flowR/flowZ are computed only on
+    # request; the other matrices are bitwise the same either way
+    pol = us.UnstructuredPoloidalGrid.slab(8, 8, 1.0, 1.0, jitter=0.2, seed=3)
+    grid = us.UnstructuredGrid(pol, np.array([0.0]), 1.0, dirichlet_walls=False)
+    cell_number = np.full(grid.shape, -1)
+    cell_number[1:-1, 0, 0] = np.arange(pol.n_nodes)
+    runs = {}
+    for upwinding in (False, True):
+        for flows in (False, True):
+            runs[upwinding, flows], _ = us.dagp_unstructured(
+                grid, cell_number, pol.n_nodes, upwinding=upwinding, flows=flows
+            )
+    upwind = {f"dagp_us_{s}_{p}" for s in ("left", "right") for p in _CSR_PARTS}
+    flow = {f"dagp_us_{s}_{p}" for s in ("flowR", "flowZ") for p in _CSR_PARTS}
+    base = runs[False, False]
+    assert not (upwind | flow) & base.keys()
+    for (upwinding, flows), d in runs.items():
+        extra = (upwind if upwinding else set()) | (flow if flows else set())
+        assert d.keys() == base.keys() | extra
+        for k in base:
+            assert np.array_equal(d[k], base[k]), k
+    # The optional matrices themselves do not depend on the other option
+    for k in upwind:
+        assert np.array_equal(runs[True, False][k], runs[True, True][k]), k
+    for k in flow:
+        assert np.array_equal(runs[False, True][k], runs[True, True][k]), k
+    # The plane blocks hold no reconstructions or flow positions by default
+    b = us_perp._plane_dagp(pol, order=4)
+    for key in ("left_inds", "left_w", "right_inds", "right_w", "pos_i", "edge"):
+        assert b[key] is None, key
+
+
+_CSR_PARTS = ("rows", "columns", "weights", "ncols")
+
+
 def _plane_laplacian_error(pol):
     from scipy.sparse import csr_matrix
 
@@ -263,30 +272,18 @@ def _plane_laplacian_error(pol):
     return np.sqrt(np.mean((res - ex) ** 2))
 
 
+def _unrelaxed_mesh(n):
+    return periodic_slab(n, seed=5 + n, relax=False)
+
+
 def test_centroid_dofs_unrelaxed_order():
     # On an unrelaxed irregular mesh node unknowns give a first-order
-    # truncation error; unknowns at the dual-cell centroids give second order
-    def mesh(n, centroid):
-        pol = us.UnstructuredPoloidalGrid.slab(
-            n,
-            n,
-            1.0,
-            1.0,
-            jitter=0.2,
-            jitter_dirs="rz",
-            periodic_R=True,
-            periodic_Z=True,
-            seed=5 + n,
-            relax=False,
-        )
-        return pol.use_centroid_dofs(centroid)
-
-    ns = (24, 48)
-    for centroid, lo, hi in ((True, 1.9, 3.0), (False, 0.5, 1.5)):
-        errs = [_plane_laplacian_error(mesh(n, centroid)) for n in ns]
-        order = np.log2(errs[0] / errs[1])
-        assert lo < order < hi, (centroid, errs)
-    pol = mesh(24, True)
+    # truncation error (unknowns at the dual-cell centroids give second
+    # order: test_operator_order_four_resolutions)
+    meshes = [_unrelaxed_mesh(n).use_centroid_dofs(False) for n in (24, 48)]
+    errs = [_plane_laplacian_error(pol) for pol in meshes]
+    assert 0.5 < np.log2(errs[0] / errs[1]) < 1.5, errs
+    pol = _unrelaxed_mesh(24).use_centroid_dofs()
     offsets = pol.dual_centroid_offsets()
     assert np.max(np.abs(offsets)) > 0.01 * pol.h[0]  # really unrelaxed
     assert np.allclose(pol.dof, pol.wrap(pol.points + offsets))
@@ -296,7 +293,6 @@ def test_upwind_reconstruction_order():
     # Upwinding with the polynomial reconstruction stays second order at
     # fine resolution (the linear reconstruction drops to ~1.5 at n = 128 on
     # this anisotropic strip) and matches the central value closely
-    from scipy.sparse import csr_matrix
 
     k = 2 * np.pi
     errs = {"value": [], "upwind": []}
@@ -307,18 +303,13 @@ def test_upwind_reconstruction_order():
         grid = us.UnstructuredGrid(pol, np.array([0.0]), 10.0, dirichlet_walls=False)
         cn = np.full(grid.shape, -1)
         cn[1:-1, 0, 0] = np.arange(pol.n_nodes)
-        d, _ = us.dagp_unstructured(grid, cn, pol.n_nodes, strict=False, order=4)
+        d, _ = us.dagp_unstructured(
+            grid, cn, pol.n_nodes, strict=False, order=4, upwinding=True
+        )
         nfp, nn = d["dagp_us_n_facepoints"], pol.n_nodes
 
         def mat(name, shape, d=d):
-            return csr_matrix(
-                (
-                    d[f"dagp_us_{name}_weights"],
-                    d[f"dagp_us_{name}_columns"],
-                    d[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(d, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nn)),
@@ -348,7 +339,6 @@ def test_value_fit_order_and_size():
     # with a variable coefficient and needs far fewer nonzeros than the
     # order-4 gradient fit
     pytest.importorskip("gmsh")
-    from scipy.sparse import csr_matrix
 
     outer, inner = _curved_annulus()
     k = 2 * np.pi
@@ -363,14 +353,7 @@ def test_value_fit_order_and_size():
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
         def mat(name, shape, data=data):
-            return csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(data, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nc)),
@@ -397,21 +380,8 @@ def test_operator_order_four_resolutions():
     # reconstruction) only showed beyond n = 64, so check
     # every pair of four resolutions up to n = 96 on an unrelaxed mesh with
     # centroid unknowns
-    def mesh(n):
-        return us.UnstructuredPoloidalGrid.slab(
-            n,
-            n,
-            1.0,
-            1.0,
-            jitter=0.2,
-            jitter_dirs="rz",
-            periodic_R=True,
-            periodic_Z=True,
-            seed=5 + n,
-            relax=False,
-        ).use_centroid_dofs()
-
-    errs = np.array([_plane_laplacian_error(mesh(n)) for n in (12, 24, 48, 96)])
+    meshes = [_unrelaxed_mesh(n).use_centroid_dofs() for n in (12, 24, 48, 96)]
+    errs = np.array([_plane_laplacian_error(pol) for pol in meshes])
     orders = np.log2(errs[:-1] / errs[1:])
     assert np.all(orders > 1.9), orders
 
@@ -419,12 +389,7 @@ def test_operator_order_four_resolutions():
 def test_dagp_row_blocks_identical(monkeypatch):
     # The per-plane matrices are assembled in blocks of rows (face points):
     # every block size gives the same arrays as the whole plane at once
-    planes = [
-        us.UnstructuredPoloidalGrid.slab(
-            8, 8, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
-        )
-        for j in range(2)
-    ]
+    planes = jittered_planes(8, 2)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     results = []
     for block in (10**9, us_perp.DAGP_ROW_BLOCK, 7, 1):
@@ -496,7 +461,7 @@ def test_same_plane_only_for_identical_data():
     assert us_perp._same_data(nan, nan.copy())
 
 
-@pytest.mark.parametrize("processes", [1, 2])
+@pytest.mark.parametrize("processes", [1, pytest.param(2, marks=needs_fork)])
 def test_dagp_once_for_identical_planes(monkeypatch, processes):
     # Planes with identical data are computed once (also separate objects,
     # as from gmsh_planes), other planes separately, also if they differ by
@@ -530,7 +495,7 @@ def test_dagp_once_for_identical_planes(monkeypatch, processes):
     assert stats["dagp"]["planes_computed"] == 3
     if processes == 1:
         assert [id(p) for p in computed] == [id(a), id(c), id(d)]
-    # Every object on its own (as before planes with the same data were found)
+    # Every object on its own (no sharing of planes with the same data)
     computed.clear()
     monkeypatch.setattr(us_perp, "_same_plane", lambda p, q: p is q)
     _, ref, ref_stats = us.make_unstructured_grid(
@@ -539,10 +504,7 @@ def test_dagp_once_for_identical_planes(monkeypatch, processes):
     assert ref_stats["dagp"]["planes_computed"] == 5
     if processes == 1:
         assert len(computed) == 5
-    assert data.keys() == ref.keys()
-    for key in ref:
-        x, y = np.asarray(ref[key]), np.asarray(data[key])
-        assert x.dtype == y.dtype and x.tobytes() == y.tobytes(), key
+    assert_same_data(ref, data)
     # The matrices of the plane that differs by one bit differ
     n = data["dagp_us_n_facepoints"] // 6
     w = data["dagp_us_gradp_weights"]
@@ -559,7 +521,7 @@ def test_plane_dagp_block_is_compact(value_order):
     # processes > 1): int32 stencils, and the value weights of the gradient
     # fit only without a separate value fit
     pol = us.UnstructuredPoloidalGrid.slab(8, 8, 1.0, 1.0, jitter=0.2, seed=3)
-    b = us_perp._plane_dagp(pol, order=4, value_order=value_order)
+    b = us_perp._plane_dagp(pol, order=4, value_order=value_order, upwinding=True)
     for key in ("inds", "left_inds", "right_inds"):
         assert b[key].dtype == np.int32, key
         assert b[key].min() >= 0 and b[key].max() < pol.n_nodes
@@ -602,7 +564,7 @@ def _max_re_dense(block, n):
 
 def _fixed_beta(pol, beta, **options):
     """_plane_dagp with the stabilisation beta and no doubling (the cap is
-    beta itself); growing-mode warnings are expected"""
+    beta itself); its warnings are ignored"""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return us_perp._plane_dagp(
@@ -653,12 +615,15 @@ def test_stabilisation_beta_doubles_until_stable():
     assert np.array_equal(block["inds"], reference["inds"])
 
     # Cap: beta stops at the last value of the sequence not above
-    # max_stabilisation, with a warning if that operator still grows
+    # max_stabilisation; if that operator still grows the plane is flagged
+    # "unstable" (the warning is given by dagp_unstructured, not here)
     cap = 1.5 * sequence[first - 1]  # allows first - 1, not first
-    with pytest.warns(UserWarning, match="still has growing modes"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         capped = us_perp._plane_dagp(
             pol, stabilisation=start, max_stabilisation=cap, **options
         )
+    assert capped["unstable"] and not block["unstable"]
     assert capped["beta"] == sequence[first - 1]
     assert capped["max_re"] > 1e-3
     assert np.isclose(capped["max_re"], max_re[first - 1], rtol=1e-6)
@@ -683,7 +648,7 @@ def test_stabilisation_beta_doubles_until_stable():
         tolerant = us_perp._plane_dagp(
             pol, stabilisation=start, stability_tol=loose, **options
         )
-    assert tolerant["beta"] == sequence[first_loose]
+    assert tolerant["beta"] == sequence[first_loose] and not tolerant["unstable"]
     assert np.isclose(tolerant["max_re"], max_re[first_loose], rtol=1e-6)
 
 
@@ -771,3 +736,43 @@ def test_facepoint_owner_is_a_cell_of_the_face(dirichlet_walls, perp_walls):
     # Faces between two evolving nodes: two different candidates
     two = count == 2
     assert two.sum() > 100 and np.all(first[two] != last[two])
+
+
+@pytest.mark.parametrize("factor", [0.0, -0.1])
+def test_stabilisation_rejects_unknowns_on_one_side(factor):
+    # d . S <= 0 on a kept face (the unknown of node j moved to the side
+    # of node i, or onto the unknown of i): the two-point coefficient
+    # c = |S|^2 / (d . S) would be infinite or anti-diffusive, so the
+    # stabilisation refuses the plane and names the face
+    pol = us.UnstructuredPoloidalGrid.slab(
+        8, 8, 1.0, 1.0, jitter=0.2, jitter_dirs="rz", seed=3
+    ).use_centroid_dofs()
+    f = pol.faces()
+    k = len(f["i"]) // 2
+    i, j = f["i"][k], f["j"][k]
+    dof = pol.dof.copy()
+    dof[j] = pol.wrap(dof[i] + factor * pol.minimum_image(dof[j] - dof[i]))
+    pol._dof = dof
+    with pytest.raises(ValueError, match=r"d \. S = .*<= 0 \(plane 7, face"):
+        us_perp._plane_dagp(pol, order=2, strict=False, plane=7)
+    # Without the stabilisation the two-point flux is not used
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        us_perp._plane_dagp(pol, order=2, strict=False, stabilisation=0)
+
+
+def test_stabilisation_check_only_kept_faces():
+    # A face between two Dirichlet wall nodes is dropped: its d . S does
+    # not matter (perp_walls) unless one of its nodes evolves
+    face = {"i": np.array([0, 1]), "j": np.array([1, 2])}
+    d_dot_s = np.array([-1.0, 1.0])
+    evolving = np.array([False, False, True])
+    us_perp._check_two_point(d_dot_s, face, evolving, perp_walls=True)
+    with pytest.raises(ValueError, match="face 0 between nodes 0 and 1"):
+        us_perp._check_two_point(d_dot_s, face, np.ones(3, bool), perp_walls=True)
+    with pytest.raises(ValueError, match="d . S is NaN"):
+        us_perp._check_two_point(
+            np.array([1.0, np.nan]), face, evolving, perp_walls=True
+        )
+    # perp_walls=False also drops the faces between a wall and an evolving node
+    us_perp._check_two_point(np.array([1.0, np.nan]), face, evolving, perp_walls=False)

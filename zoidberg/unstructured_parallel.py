@@ -3,8 +3,10 @@
 :func:`trace_maps` traces the field lines from every node to the next and
 the previous plane (the parallel maps), :func:`som_weights` gives the
 parallel weights of the support operator method and :func:`k2_divergence`
-the flux-reconstructed conservative parallel half-divergences (K2). The
-public names are also available from :mod:`zoidberg.unstructured`.
+the flux-reconstructed conservative parallel half-divergences (K2: only a
+label, the name of the BOUT++ conduction method ``petscoperatork2`` that
+uses these matrices). The public names are also available from
+:mod:`zoidberg.unstructured`.
 
 ``build_grid_data`` and ``add_k2_to_file`` call these functions through the
 names bound in :mod:`zoidberg.unstructured`, so a test that patches one of
@@ -14,8 +16,6 @@ them must patch the module that makes the call (for a grid build,
 
 import copy
 import itertools
-import time
-import warnings
 from typing import NamedTuple
 
 import numpy as np
@@ -28,6 +28,10 @@ from .unstructured_common import (
     _drop_trees,
     _fork_pool,
     _pinv_from_svd,
+    _progress,
+    _reduced_extra,
+    _require_fork,
+    _tri_area_signed,
     is_cylindrical,
     num_coefs,
 )
@@ -56,14 +60,20 @@ def _trace_spans(tracer, n):
     return list(itertools.pairwise(bounds))
 
 
-def _concatenated_results(futures, axis=0):
+def _concatenated_results(futures, bar=None):
     """The results of each list of futures of ``futures``, concatenated
-    along ``axis``. ``futures`` is emptied on the way, so that the results
-    of the tasks do not stay alive beside the concatenated copies."""
+    along axis 1 (the points). ``futures`` is emptied on the way, so that the results
+    of the tasks do not stay alive beside the concatenated copies.
+    ``bar``: a progress bar that counts the finished tasks (in the order of
+    the futures)."""
     out = []
     while futures:
-        chunks = [f.result() for f in futures.pop(0)]
-        out.append(np.concatenate(chunks, axis=axis))
+        chunks = []
+        for f in futures.pop(0):
+            chunks.append(f.result())
+            if bar is not None:
+                bar.update()
+        out.append(np.concatenate(chunks, axis=1))
     return out
 
 
@@ -77,11 +87,12 @@ def _trace_task(points, ys, trace=None):
     )[1:]
 
 
-def _trace_in_pool(tasks, spans, trace, processes):
+def _trace_in_pool(tasks, spans, trace, processes, bar=None):
     """:func:`_trace_task` for each ``(points, ys)`` of ``tasks`` in
     ``processes`` worker processes, which inherit ``trace``: one task per
     range of ``spans`` (for each entry of ``tasks`` the ranges of its
-    points, see :func:`_trace_spans`). Returns the list of the results."""
+    points, see :func:`_trace_spans`). Returns the list of the results.
+    ``bar``: a progress bar that counts the finished tasks."""
     global _TRACE
     _TRACE = trace  # (before the first task: the workers are forked then)
     try:
@@ -90,9 +101,32 @@ def _trace_in_pool(tasks, spans, trace, processes):
                 [ex.submit(_trace_task, points[lo:hi], ys) for lo, hi in s]
                 for (points, ys), s in zip(tasks, spans)
             ]
-            return _concatenated_results(futures, axis=1)
+            return _concatenated_results(futures, bar=bar)
     finally:
         _TRACE = None
+
+
+def _traces(tasks, trace, processes, desc, progress, serial_per_task=False):
+    """The results of :func:`_trace_task` for each ``(points, ys)`` of
+    ``tasks``, in order: in ``processes`` worker processes if there is
+    more than one chunk of points (see :func:`_trace_spans`), else one
+    task at a time as they are consumed. The progress bar ``desc`` counts
+    the chunks (with ``serial_per_task`` the tasks, when not in workers)."""
+    spans = [_trace_spans(trace[0], len(points)) for points, _ in tasks]
+    pooled = processes > 1 and sum(len(s) for s in spans) > 1
+    if serial_per_task and not pooled:
+        spans = [[None]] * len(tasks)  # one step per task
+    with _progress(sum(len(s) for s in spans), desc, progress) as bar:
+        if pooled:
+            traces = _trace_in_pool(tasks, spans, trace, processes, bar)
+            for k in range(len(traces)):
+                # (released once consumed)
+                end, traces[k] = traces[k], None
+                yield end
+        else:
+            for task, span in zip(tasks, spans):
+                yield _trace_task(*task, trace=trace)
+                bar.update(len(span))
 
 
 def trace_maps(
@@ -103,6 +137,8 @@ def trace_maps(
     domain_tol=1e-9,
     near_wall_hits=False,
     processes=1,
+    *,
+    progress=True,
 ):
     """Trace field lines from every node to the neighbouring planes.
 
@@ -151,7 +187,10 @@ def trace_maps(
         :func:`_trace_spans`; the integrator calls are the same as on one
         process), with a ``field_tracer`` one task per plane and direction
         (the same call as on one process). The results are identical to
-        those on one process
+        those on one process. ``processes > 1``: Linux (fork) only
+    progress : bool
+        Show a progress bar (``tqdm``, if installed) on stderr; it does not
+        change the results
 
     Returns
     -------
@@ -162,6 +201,7 @@ def trace_maps(
         ``forward_half_R``/``forward_half_Z`` (positions half way to the
         next plane), and the same for ``backward``
     """
+    _require_fork(processes=processes)
     tracer = fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
     ny, n = grid.ny, grid.n_nodes
     dy = grid.dy()
@@ -180,11 +220,7 @@ def trace_maps(
         for sign in (+1, -1)
         for j in range(ny)
     ]
-    spans = [_trace_spans(tracer, len(points)) for points, _ in tasks]
-    if processes > 1 and sum(len(s) for s in spans) > 1:
-        traces = _trace_in_pool(tasks, spans, (tracer, rtol), processes)
-    else:
-        traces = [_trace_task(*task, trace=(tracer, rtol)) for task in tasks]
+    traces = list(_traces(tasks, (tracer, rtol), processes, "tracing maps", progress))
 
     out = {}
     plasma_meshes = {}  # planes without the triangles that touch a wall
@@ -256,7 +292,6 @@ def som_weights(
     maps,
     order=4,
     strict=True,
-    snap_tol=1e-10,
     extra=16,
     weight_power=3.0,
     map_walls=True,
@@ -279,9 +314,6 @@ def som_weights(
         Polynomial order of the interpolation at the end points
     strict : bool
         ``ValueError`` instead of a stencil of lower order
-    snap_tol : float
-        An end point this close to a node (in node spacings) gets the
-        injection from that node
     extra : int
         The fits use ``num_coefs(order) + extra`` nodes
     weight_power : float
@@ -358,15 +390,8 @@ def som_weights(
         boundary_leg[x_ev, :, 0] = np.where(inside, -1, legs)
         n_legs = n_ev * ny
 
-        # Small meshes (e.g. the 1D test grids) cannot provide the full
-        # stencil; use as many nodes as there are
         n_min = min(grid.plane(j).n_nodes for j in range(ny))
-        if num_coefs(order) + extra > n_min:
-            warnings.warn(
-                f"Parallel-map stencils reduced to {n_min} nodes "
-                f"(mesh too small for num_coefs({order}) + {extra})"
-            )
-            extra = max(n_min - num_coefs(order), 0)
+        extra = _reduced_extra(order, extra, n_min, "Parallel-map")
         # Entries (leg, column, weight), each row in stencil order;
         # stencils computed per target plane in one batch
         e_leg, e_col, e_val = [], [], []
@@ -384,7 +409,6 @@ def som_weights(
                     extra=extra,
                     weight_power=weight_power,
                     strict=strict,
-                    snap_tol=snap_tol,
                     nodes=None if map_walls else np.flatnonzero(grid.evolving),
                 )
                 stats["fallback"] += fit.fallback
@@ -424,13 +448,11 @@ def som_weights(
 
 #: Version of the K2 matrices in the grid file (``k2_version``)
 K2_VERSION = 1
-
-
-def _tri_area_signed(t):
-    """Signed areas of triangles ``t[..., 3, 2]``."""
-    a = t[..., 1, :] - t[..., 0, :]
-    b = t[..., 2, :] - t[..., 0, :]
-    return 0.5 * (a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0])
+# Largest condition number of a K2 reconstruction stencil
+# (_k2_reconstruction)
+_K2_MAX_COND = 1e6
+# Tolerance of refine="auto" of k2_divergence, in node spacings
+_K2_REFINE_TOL = 1e-3
 
 
 def _dual_triangles(pol):
@@ -579,7 +601,7 @@ def _periodic_shifts(pol):
     return np.array(shifts)
 
 
-def _k2_pieces(src, td, od, chunk=50000):
+def _k2_pieces(src, td, od):
     """Overlaps of the dual cells of ``src`` with the destination dual
     triangles ``td`` (owners ``od``), which are already pulled back into the
     source plane.
@@ -614,6 +636,7 @@ def _k2_pieces(src, td, od, chunk=50000):
     del bs, bd
     X = src.dof
     outo, outk, outm, outc = [], [], [], []
+    chunk = 50000  # candidate pairs at a time
     for c0 in range(0, len(ii), chunk):
         i_, k_ = ii[c0 : c0 + chunk], kk[c0 : c0 + chunk]
         o = os_[i_]
@@ -654,7 +677,7 @@ def _k2_pieces(src, td, od, chunk=50000):
     )
 
 
-def _k2_reconstruction(pol, candidates, order, max_cond=1e6):
+def _k2_reconstruction(pol, candidates, order):
     """Weighted least-squares reconstruction of a density around each dof
     from the densities of the ``candidates`` (boolean mask: nodes whose leg
     in this direction is interior).
@@ -667,7 +690,7 @@ def _k2_reconstruction(pol, candidates, order, max_cond=1e6):
     nodes, each at its nearest periodic image.
     Distances are Euclidean (minimum image), weights ``1/(d^2/<d^2> + 0.1)``.
     A stencil whose scaled least-squares matrix has a condition number
-    above ``max_cond`` grows (k, k+6, k+14 neighbours), then drops to the
+    above :data:`_K2_MAX_COND` grows (k, k+6, k+14 neighbours), then drops to the
     next lower order, and finally to a constant (no correction).
 
     Returns ``(nb (n, kmax), P (n, 5, kmax), used_order (n,))``: neighbour
@@ -750,7 +773,7 @@ def _k2_reconstruction(pol, candidates, order, max_cond=1e6):
         A = np.stack(cols, axis=-1) * w[..., None]
         su, sv, svt = np.linalg.svd(A, full_matrices=False)
         cond = sv[:, 0] / np.maximum(sv[:, -1], 1e-300)
-        good = cond <= max_cond
+        good = cond <= _K2_MAX_COND
         if not np.any(good):
             continue
         Pk = _pinv_from_svd(su[good], sv[good], svt[good]) * w[good][:, None, :]
@@ -823,7 +846,6 @@ def _k2_pair_task(task):
     src, dst = task["src"], task["dst"]
     has_leg = task["has_leg"]  # source nodes with an interior leg
     order = task["order"]
-    t0 = time.time()
     o, k, mom, contains, pulled_area = _k2_pieces(src, task["td"], task["od"])
     n_src, n_dst = src.n_nodes, dst.n_nodes
     cellmom = _k2_cell_moments(src)
@@ -844,7 +866,7 @@ def _k2_pair_task(task):
         )
     # --- Reconstruction (interior-leg cells only)
     if order >= 1:
-        nb, P, used = _k2_reconstruction(src, has_leg, order, max_cond=task["max_cond"])
+        nb, P, used = _k2_reconstruction(src, has_leg, order)
         check = _k2_check_reconstruction(src, nb, P, used, seed=task["seed"])
         if check > 1e-8:
             raise AssertionError(f"K2 reconstruction not exact: error {check:.2e}")
@@ -871,7 +893,10 @@ def _k2_pair_task(task):
     )
     land = np.full(n_src, -1)
     if len(o):
-        # Piece containing the dof (largest if several), else the largest
+        # Among the pieces that do not contain the dof the largest area
+        # wins. For the pieces that contain it 1e300 swamps the area, so
+        # the sort (stable) keeps the first containing piece in STRtree
+        # order, not the largest
         score = mom[:, 0] + np.where(contains, 1e300, 0.0)
         best = np.lexsort((-score, o))
         first = np.ones(len(best), dtype=bool)
@@ -898,7 +923,8 @@ def _k2_pair_task(task):
         ptr, cols, vals = _csr(n_rows, r[keep], c[keep], v[keep])
         return np.repeat(np.arange(n_rows), np.diff(ptr)), cols, vals
 
-    def deposit(rows, src_nodes, m, n_rows, chunk=20000):
+    def deposit(rows, src_nodes, m, n_rows):
+        chunk = 20000
         parts = []
         for c0 in range(0, len(rows), chunk):
             r_, o_, m_ = (a[c0 : c0 + chunk] for a in (rows, src_nodes, m))
@@ -911,8 +937,6 @@ def _k2_pair_task(task):
                     n_rows,
                 )
             )
-        if not parts:
-            return np.zeros(0, int), np.zeros(0, int), np.zeros(0)
         return merged(*(np.concatenate(x) for x in zip(*parts)), n_rows)
 
     T = deposit(k, o, mom, n_dst)
@@ -928,7 +952,6 @@ def _k2_pair_task(task):
             int(p): int(np.sum(used == p)) for p in np.unique(used[has_leg])
         },
         "reconstruction_error": check,
-        "time": time.time() - t0,
     }
     return PairResult(deposit=T, own=Own, stats=stats)
 
@@ -985,31 +1008,37 @@ def _k2_bfield(field, R, Z, y):
     return By, (By / field.Rfunc(R, Z, y) if is_cylindrical(field) else By)
 
 
+def _k2_leg_bfield(grid, field, maps, name, sign, j):
+    """``(B_y, b)`` (:func:`_k2_bfield`) at the unknowns of plane ``j`` and
+    ``b`` at the half points and the end points of their legs in the
+    direction ``name`` (``sign``): ``(Bn, b0, bh, b1)``"""
+    pol = grid.plane(j)
+    y0 = grid.ycoords[j]
+    dy = grid.dy()
+    Bn, b0 = _k2_bfield(field, pol.dof[:, 0], pol.dof[:, 1], y0)
+    _, bh = _k2_bfield(
+        field,
+        maps[f"{name}_half_R"][j],
+        maps[f"{name}_half_Z"][j],
+        y0 + 0.5 * sign * dy[j],
+    )
+    _, b1 = _k2_bfield(
+        field, maps[f"{name}_R"][j], maps[f"{name}_Z"][j], y0 + sign * dy[j]
+    )
+    return Bn, b0, bh, b1
+
+
 def _k2_tube_volume_auto(grid, field, maps):
     """``tube_volume="auto"`` of :func:`k2_divergence`: ``"dV"`` if b
     (:func:`_k2_bfield`) is constant along every leg to 1e-10, else
     ``"B"``."""
-    dy = grid.dy()
     const = True
     n_nan = 0
     for name, sign in (("forward", 1), ("backward", -1)):
         for j in range(grid.ny):
-            pol = grid.plane(j)
-            _, b0 = _k2_bfield(field, pol.dof[:, 0], pol.dof[:, 1], grid.ycoords[j])
-            for R, Z, y in (
-                (
-                    maps[f"{name}_half_R"][j],
-                    maps[f"{name}_half_Z"][j],
-                    grid.ycoords[j] + 0.5 * sign * dy[j],
-                ),
-                (
-                    maps[f"{name}_R"][j],
-                    maps[f"{name}_Z"][j],
-                    grid.ycoords[j] + sign * dy[j],
-                ),
-            ):
-                _, b1 = _k2_bfield(field, R, Z, y)
-                change = np.abs(b1 - b0) / np.abs(b0)
+            _, b0, bh, b1 = _k2_leg_bfield(grid, field, maps, name, sign, j)
+            for b in (bh, b1):
+                change = np.abs(b - b0) / np.abs(b0)
                 if np.max(change) > 1e-10:
                     const = False
                 n_nan += int(np.sum(np.isnan(change)))
@@ -1065,12 +1094,12 @@ def _parent_triangles(tri):
     return np.stack([tri[:N, 0], tri[N : 2 * N, 1], tri[2 * N : 3 * N, 2]], 1)
 
 
-def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
+def _k2_pull_back(grid, pairs, trace, refine, processes, progress=True):
     """Pull the destination dual triangles of every pair back to its source
     plane.
 
     ``trace`` = (tracer, rtol) traces the vertices, in ``processes`` worker
-    processes, unless ``pullback`` maps them. ``refine``, ``refine_tol``:
+    processes. ``refine``:
     see :func:`k2_divergence`.
 
     Returns ``(pulled, levels, max_dev)``: for each pair the triangles
@@ -1087,35 +1116,15 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
     # The traces of the pairs, and of the chunks of points that the default
     # tracer integrates together, are independent: in parallel if
     # processes > 1 (fork, so that the tracer is inherited rather than
-    # pickled)
-    traced = [None] * len(pairs)
-    spans = []
-    if processes > 1 and pullback is None:
-        spans = [
-            _trace_spans(
-                trace[0], len(_k2_dest_triangles(grid.plane(p.jd), levels, cache)[2])
-            )
-            for p in pairs
-        ]
-    if sum(len(s) for s in spans) > 1:
-        tasks = [
-            (
-                _k2_dest_triangles(grid.plane(p.jd), levels, cache)[2],
-                [grid.ycoords[p.j] + p.sign * dy[p.j], grid.ycoords[p.j]],
-            )
-            for p in pairs
-        ]
-        traced = [end for (end,) in _trace_in_pool(tasks, spans, trace, processes)]
-    for it, p in enumerate(pairs):
-        dst = grid.plane(p.jd)
-        td, od, verts, inv = _k2_dest_triangles(dst, levels, cache)
-        end = traced[it]
-        traced[it] = None  # (not needed again: not kept for the pair stage)
-        if end is None and pullback is not None:
-            end = np.column_stack(pullback(verts[:, 0], verts[:, 1], p.j, p.sign))
-        elif end is None:
-            y0 = grid.ycoords[p.j] + p.sign * dy[p.j]
-            (end,) = _trace_task(verts, [y0, grid.ycoords[p.j]], trace)
+    # pickled); each trace is released after use
+    dests = [_k2_dest_triangles(grid.plane(p.jd), levels, cache) for p in pairs]
+    tasks = [
+        (verts, [grid.ycoords[p.j] + p.sign * dy[p.j], grid.ycoords[p.j]])
+        for p, (_, _, verts, _) in zip(pairs, dests)
+    ]
+    traces = _traces(tasks, trace, processes, "K2 tracing", progress, True)
+    # (traces first: zip then also finishes the generator and its bar)
+    for (end,), p, (td, od, verts, inv) in zip(traces, pairs, dests):
         disp = end - verts
         tdp = td + disp[inv].reshape(td.shape)
         if refine == "auto":
@@ -1124,11 +1133,11 @@ def _k2_pull_back(grid, pairs, trace, pullback, refine, refine_tol, processes):
             a, b, c = np.moveaxis(_parent_triangles(tdp), 1, 0)
             mid = tdp[3 * (len(td) // 4) :]
             lin = np.stack([0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)], 1)
-            dev = np.max(np.abs(mid - lin) / dst.h)
+            dev = np.max(np.abs(mid - lin) / grid.plane(p.jd).h)
             max_dev = max(max_dev, float(dev))
         pulled.append((tdp, od))
     if refine == "auto":
-        levels = 0 if max_dev < refine_tol else 1
+        levels = 0 if max_dev < _K2_REFINE_TOL else 1
         if levels == 0:
             pulled = [
                 (_parent_triangles(tdp), od[: len(tdp) // 4]) for tdp, od in pulled
@@ -1164,24 +1173,27 @@ def _k2_identical_pairs(grid, pairs, pulled):
     return which
 
 
-def _k2_pair_results(tasks, processes):
+def _k2_pair_results(tasks, processes, progress=True):
     """``{key: _k2_pair_task(task)}`` for the dict ``tasks``, in
     ``processes`` worker processes with at most that many tasks submitted
     at a time."""
     results = {}
-    if processes > 1 and len(tasks) > 1:
-        with _fork_pool(processes) as ex:
-            futures = {}
-            queue = list(tasks)
-            while queue or futures:
-                while queue and len(futures) < processes:
-                    u = queue.pop(0)
-                    futures[u] = ex.submit(_k2_pair_task, tasks[u])
-                u0 = next(iter(futures))
-                results[u0] = futures.pop(u0).result()
-    else:
-        for u, task in tasks.items():
-            results[u] = _k2_pair_task(task)
+    with _progress(len(tasks), "K2 pairs", progress) as bar:
+        if processes > 1 and len(tasks) > 1:
+            with _fork_pool(processes) as ex:
+                futures = {}
+                queue = list(tasks)
+                while queue or futures:
+                    while queue and len(futures) < processes:
+                        u = queue.pop(0)
+                        futures[u] = ex.submit(_k2_pair_task, tasks[u])
+                    u0 = next(iter(futures))
+                    results[u0] = futures.pop(u0).result()
+                    bar.update()
+        else:
+            for u, task in tasks.items():
+                results[u] = _k2_pair_task(task)
+                bar.update()
     return results
 
 
@@ -1202,21 +1214,9 @@ def _k2_tube_volumes(grid, field, maps, pair, A):
     """``A B_n integral(ds/|B|)`` along the legs of ``pair`` (Simpson rule
     with the traced half point), shape ``(n_nodes,)``; ``A``: the planar
     dual-cell areas of the source plane."""
-    j, sign, name = pair.j, pair.sign, pair.name
-    src = grid.plane(j)
-    dy = grid.dy()
-    y0 = grid.ycoords[j]
-    Bn, b0 = _k2_bfield(field, src.dof[:, 0], src.dof[:, 1], y0)
-    _, bh = _k2_bfield(
-        field,
-        maps[f"{name}_half_R"][j],
-        maps[f"{name}_half_Z"][j],
-        y0 + 0.5 * sign * dy[j],
-    )
-    _, b1 = _k2_bfield(
-        field, maps[f"{name}_R"][j], maps[f"{name}_Z"][j], y0 + sign * dy[j]
-    )
-    return A * Bn * dy[j] * (1 / b0 + 4 / bh + 1 / b1) / 6.0
+    j = pair.j
+    Bn, b0, bh, b1 = _k2_leg_bfield(grid, field, maps, pair.name, pair.sign, j)
+    return A * Bn * grid.dy()[j] * (1 / b0 + 4 / bh + 1 / b1) / 6.0
 
 
 def _k2_check_conservation(name, csr, triplets, dV_cell, n_legs):
@@ -1250,20 +1250,22 @@ def k2_divergence(
     refine="auto",
     tube_volume="auto",
     rtol=1e-10,
-    max_cond=1e6,
-    refine_tol=1e-3,
     processes=1,
-    pullback=None,
     map_walls=True,
     field_tracer=None,
     trace_processes=None,
+    *,
+    progress=True,
 ):
     """Flux-reconstructed conservative parallel half-divergences ("K2").
+
+    "K2" is only a label: the name of the BOUT++ conduction method
+    (``petscoperatork2``) that uses these matrices.
 
     Computes the grid variables ``k2_forward_rows/columns/weights`` and
     ``k2_backward_rows/columns/weights`` (CSR, ``total_cells`` rows in
     stored cell numbers, columns in stored forward/backward **leg**
-    numbers) and the scalars ``k2_order`` and ``k2_version``.
+    numbers) and the scalar ``k2_version``.
 
     Convention (drop-in replacement of BOUT++'s ``Div_minus``/``Div_plus``
     of ``PetscOperators::getParallel``). With ``dV = dy*dagp_us_volume``,
@@ -1321,7 +1323,7 @@ def k2_divergence(
         triangles before their vertices are traced back (piecewise-linear
         image of the curved cells). ``"auto"`` uses 0 if the maps are
         nearly affine (the traced midpoints of the triangle edges lie
-        within ``refine_tol`` node spacings of the midpoints of the traced
+        within :data:`_K2_REFINE_TOL` node spacings of the midpoints of the traced
         vertices, so that the straight-edged image misplaces at most about
         that fraction of a cell; exactly affine maps give round-off) and 1
         otherwise
@@ -1339,25 +1341,16 @@ def k2_divergence(
         change, ``ValueError``: choose ``"dV"`` or ``"B"``
     rtol : float
         Relative tolerance of the field-line integration
-    max_cond : float
-        Largest condition number of a reconstruction stencil (see
-        :func:`_k2_reconstruction`)
-    refine_tol : float
-        Tolerance of ``refine="auto"``, in node spacings
     processes : int
         Worker processes, one plane pair at a time. Identical plane pairs
         (same meshes, legs and pulled-back vertices to 1e-12 node spacings)
-        are computed once
-    pullback : callable, optional
-        ``pullback(R, Z, j, sign)``: exact map of points of plane
-        ``j + sign`` to plane ``j`` (tests), instead of tracing with
-        ``rtol``
+        are computed once. ``processes > 1``: Linux (fork) only
     map_walls : bool
         False (as for :func:`som_weights`): the parts of the tubes over
         wall-node cells go to the landing cell instead, so that the flux
         stays in the evolving cells
     field_tracer : object, optional
-        The tracer used without ``pullback`` (``None``:
+        The field-line tracer (``None``:
         ``fieldtracer.FieldTracer(field)``; the interface as for
         :func:`trace_maps`, here with ``ycoords = [y0, y1]``)
     trace_processes : int, optional
@@ -1366,7 +1359,10 @@ def k2_divergence(
         one task per chunk of points that the tracer integrates together,
         with a ``field_tracer`` one task per plane and direction (as
         :func:`trace_maps`). The result does not depend on ``processes``
-        and ``trace_processes``
+        and ``trace_processes``. ``trace_processes > 1``: Linux (fork) only
+    progress : bool
+        Show progress bars (``tqdm``, if installed) on stderr; they do not
+        change the results
 
     Returns
     -------
@@ -1374,18 +1370,14 @@ def k2_divergence(
         The ``k2_*`` grid variables
     stats : dict
         Statistics (refinement level, tube-volume mode, number of pieces,
-        self-check results, times)
+        self-check results)
     """
-    t_start = time.time()
+    _require_fork(processes=processes, trace_processes=trace_processes)
     if order not in (0, 1, 2):
         raise ValueError("k2 order must be 0, 1 or 2")
     total_cells = int(data["total_cells"])
-    trace = None
-    if pullback is None:
-        tracer = (
-            fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
-        )
-        trace = (tracer, rtol)
+    tracer = fieldtracer.FieldTracer(field) if field_tracer is None else field_tracer
+    trace = (tracer, rtol)
     if trace_processes is None:
         trace_processes = processes
     dl_cell, dV_cell = _k2_cell_metric(data)
@@ -1396,11 +1388,9 @@ def k2_divergence(
 
     # --- Pull back the destination dual triangles of every plane pair
     pairs = _k2_pairs(grid, maps)
-    t_trace = time.time()
     pulled, levels, max_dev = _k2_pull_back(
-        grid, pairs, trace, pullback, refine, refine_tol, trace_processes
+        grid, pairs, trace, refine, trace_processes, progress
     )
-    t_trace = time.time() - t_trace
 
     # --- Pieces and local matrices of the pairs, identical pairs once
     which = _k2_identical_pairs(grid, pairs, pulled)
@@ -1412,7 +1402,6 @@ def k2_divergence(
             "od": pulled[it][1],
             "has_leg": p.has_leg,
             "order": order,
-            "max_cond": max_cond,
             "seed": it,
             "landing": np.column_stack(
                 (maps[f"{p.name}_R"][p.j], maps[f"{p.name}_Z"][p.j])
@@ -1422,9 +1411,7 @@ def k2_divergence(
         for it, p in enumerate(pairs)
         if which[it] == it
     }
-    t_pairs = time.time()
-    results = _k2_pair_results(tasks, processes)
-    t_pairs = time.time() - t_pairs
+    results = _k2_pair_results(tasks, processes, progress)
 
     # --- Assemble in stored indices
     out = {}
@@ -1509,9 +1496,5 @@ def k2_divergence(
         )
         out.update(_csr_vars(f"k2_{name}", ptr, cols, vals))
         stats[f"nnz_{name}"] = len(vals)
-    out["k2_order"] = int(order)
     out["k2_version"] = K2_VERSION
-    stats["time_trace"] = t_trace
-    stats["time_pairs"] = t_pairs
-    stats["time"] = time.time() - t_start
     return out, stats

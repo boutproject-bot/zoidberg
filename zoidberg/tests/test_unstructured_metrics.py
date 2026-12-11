@@ -13,8 +13,8 @@ import warnings
 import numpy as np
 import pytest
 
-from . import unstructured as us
-from .field import MagneticField, Slab
+from .. import unstructured as us
+from ..field import MagneticField, Slab
 
 RTOL = 1e-7
 
@@ -170,7 +170,7 @@ def _per_node(grid, var):
 @pytest.mark.parametrize("kind", ["cylindrical", "cartesian"])
 @pytest.mark.parametrize("centroid_dofs", [False, True])
 def test_metric_varying_along_field_lines(kind, centroid_dofs):
-    # N1/B3: every written metric variable against the analytic field, at
+    # Every written metric variable against the analytic field, at
     # the unknowns, at the traced half steps (*_cell_ylow/yhigh) and at the
     # traced end points (forward_*/backward_*)
     pol, grid, field = _grid_and_field(kind, centroid_dofs)
@@ -251,7 +251,7 @@ def _expected_xt_prime(grid, hit, evolving):
 @pytest.mark.parametrize("kind", ["cylindrical", "cartesian"])
 @pytest.mark.parametrize("dirichlet_walls", [True, False])
 def test_hit_side_unmarked_slab(kind, dirichlet_walls):
-    # B3: walls at R_MIN and R_MAX (unmarked), Z periodic. In both fields
+    # Walls at R_MIN and R_MAX (unmarked), Z periodic. In both fields
     # the lines move to larger R with y, so a line leaves the mesh exactly
     # if its analytic end point lies beyond a wall: forward through the
     # outer wall (hit +1, xt_prime = nx), backward through the inner wall
@@ -314,7 +314,7 @@ class _RadialSlabField(MagneticField):
 @pytest.mark.parametrize("dirichlet_walls", [True, False])
 @pytest.mark.parametrize("near_wall_hits", [False, True])
 def test_hit_side_marked_annulus(dirichlet_walls, near_wall_hits):
-    # B3: gmsh annulus between the circles rho = RHO_IN (inner wall) and
+    # A gmsh annulus between the circles rho = RHO_IN (inner wall) and
     # rho = RHO_OUT (outer wall) around (XC, ZC), radial field lines. A line
     # ends beyond the outer wall if rho0 exp(+a dy) > RHO_OUT (hit +1) and
     # in the hole if rho0 exp(-a dy) < RHO_IN (hit -1), at every poloidal
@@ -432,3 +432,93 @@ def test_hit_side_past_the_y_ends(ends, dirichlet_walls):
         xt = _expected_xt_prime(grid, expected, evolving)
         assert np.all(xt[last, evolving] == grid.nx)
         assert np.array_equal(_per_node(grid, data[f"{name}_xt_prime"]), xt), name
+
+
+@pytest.mark.parametrize(
+    ("Ly", "ny"),
+    [(10.0, 8), (2 * np.pi, 16), (2 * np.pi, 64), (2 * np.pi / 5, 40), (1.0, 5)],
+)
+def test_dy_is_exactly_Ly_over_ny(Ly, ny):
+    # dy is Ly/ny in every plane, bitwise (also where a centred difference
+    # of the linspace planes differs in the last bits, e.g. Ly = 2 pi with
+    # ny >= 16), and planes within the uniformity tolerance give the same
+    pol = us.UnstructuredPoloidalGrid.slab(4, 4, 1.0, 1.0)
+    ycoords = np.linspace(0.0, Ly, ny, endpoint=False)
+    for y in (ycoords, ycoords * (1 + 1e-14)):
+        grid = us.UnstructuredGrid(pol, y, Ly, dirichlet_walls=False)
+        assert np.array_equal(grid.dy(), np.full(ny, Ly / ny))
+
+
+def test_ycoords_uniformity_tolerance():
+    # Planes must be uniform to 1e-12 relative (the maps trace Ly/ny)
+    pol = us.UnstructuredPoloidalGrid.slab(4, 4, 1.0, 1.0)
+    ycoords = np.linspace(0.0, 1.0, 4, endpoint=False)
+    us.UnstructuredGrid(pol, ycoords + [0, 1e-14, 0, 0], 1.0, dirichlet_walls=False)
+    with pytest.raises(ValueError, match="uniformly spaced"):
+        us.UnstructuredGrid(pol, ycoords + [0, 1e-11, 0, 0], 1.0, dirichlet_walls=False)
+
+
+@pytest.mark.parametrize("family", ["bout_mms", "bout_mms_cyl", "bout_mms_cyl_sheared"])
+def test_By_is_Byfunc(family):
+    # By and By_cell_* are the physical B_y (Byfunc) at the unknowns and at
+    # the traced half points, bitwise, for Cartesian and cylindrical fields
+    grid, data, _ = us.make_test_grid(family, 8, k2=False)
+    _, field, _ = us.family_spec(family, 8)
+    ny = grid.ny
+    R = np.array([grid.plane(j).dof[:, 0] for j in range(ny)])
+    Z = np.array([grid.plane(j).dof[:, 1] for j in range(ny)])
+    expected = [field.Byfunc(R[j], Z[j], grid.ycoords[j]) for j in range(ny)]
+    assert np.array_equal(_per_node(grid, data["By"]), np.array(expected))
+    maps = us.trace_maps(grid, field, progress=False)
+    dy = grid.Ly / ny
+    for name, post, sign in (
+        ("forward", "_cell_yhigh", +1),
+        ("backward", "_cell_ylow", -1),
+    ):
+        Rh, Zh = maps[f"{name}_half_R"], maps[f"{name}_half_Z"]
+        yh = grid.ycoords + 0.5 * sign * dy
+        expected = [field.Byfunc(Rh[j], Zh[j], yh[j]) for j in range(ny)]
+        got = _per_node(grid, data[f"By{post}"])
+        assert np.array_equal(got, np.array(expected)), post
+
+
+class _ScaledRadiusField(MagneticField):
+    """Cylindrical field whose major radius is not R (as CurvedSlab)"""
+
+    def __init__(self, scale):
+        self.scale = scale
+
+    def Bxfunc(self, x, z, phi):
+        return np.zeros_like(x)
+
+    def Byfunc(self, x, z, phi):
+        return np.ones_like(x)
+
+    def Bzfunc(self, x, z, phi):
+        return np.full_like(x, 0.1)
+
+    def Rfunc(self, x, z, phi):
+        return self.scale * np.asarray(x, dtype=float)
+
+
+def test_major_radius_other_than_R_refused():
+    # Fields with Rfunc != R at the nodes (e.g. CurvedSlab) are refused
+    # before the tracing; Rfunc = R up to 1e-12 relative is accepted
+    from ..field import CurvedSlab
+
+    pol = us.UnstructuredPoloidalGrid.slab(4, 4, 1.0, 1.0, R0=1.0)
+    for field in (CurvedSlab(Bz=0.1, Bzprime=0.0, Rmaj=1.5), _ScaledRadiusField(1.01)):
+        with pytest.raises(ValueError, match="Rfunc"):
+            us.make_unstructured_grid(
+                None, pol, field, ny=2, Ly=0.1, dirichlet_walls=False, k2=False
+            )
+    us.make_unstructured_grid(
+        None,
+        pol,
+        _ScaledRadiusField(1 + 1e-14),
+        ny=2,
+        Ly=0.1,
+        dirichlet_walls=False,
+        k2=False,
+        progress=False,
+    )

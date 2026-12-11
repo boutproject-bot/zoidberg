@@ -7,16 +7,21 @@ import warnings
 import numpy as np
 import pytest
 
-from . import field as zbfield
-from . import fieldtracer
-from . import unstructured as us
-from . import unstructured_parallel as us_par
+from .. import field as zbfield
+from .. import fieldtracer
+from .. import unstructured as us
+from .. import unstructured_common as us_common
+from .. import unstructured_parallel as us_par
 from ._test_unstructured_helpers import (
     _csr_from,
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    assert_same_data,
+    jittered_planes,
+    needs_fork,
     strip,
+    wall_slab,
 )
 
 
@@ -61,17 +66,13 @@ def test_injection_maps_in_grid_file(tmp_path):
 def test_map_interpolation_amplification():
     # The parallel-map weights must not amplify much: large sum|w| spreads
     # grid-scale noise into stiff parallel conduction (more solver steps)
-    from scipy.sparse import csr_matrix
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         _, data, _ = us.make_test_grid("bout_mms", 16)
     for name in ("forward", "backward"):
         nl = data[f"n_{name}_legs"]
-        w = csr_matrix(
-            (data[f"{name}_weights"], data[f"{name}_columns"], data[f"{name}_rows"]),
-            shape=(nl, data["total_cells"]),
-        )
+        w = _csr_from(data, name, (nl, data["total_cells"]))
         amp = np.asarray(abs(w).sum(axis=1)).ravel()
         interior = np.diff(w.indptr) > 1  # not boundary (single-entry) legs
         assert np.median(amp[interior]) < 1.7, np.median(amp[interior])
@@ -303,8 +304,8 @@ def test_k2_exact_for_tube_invariant_fluxes():
     # (D_b q)_c = [int_{push-forward of c} Q(y_{j+1}) - int_c Q(y_j)] / dV_c;
     # with Q = P + h(y), P quadratic and constant along the field lines,
     # P drops out exactly (area-preserving maps): D_f q = (h_j - h_{j-1}) / dy,
-    # D_b q = (h_{j+1} - h_j) / dy. Tolerance fixed before the first run
-    # (round-off of ~300-term rows, 2 orders of margin): 1e-10 of |D| |q|.
+    # D_b q = (h_{j+1} - h_j) / dy. Tolerance (round-off of ~300-term rows,
+    # 2 orders of margin): 1e-10 of |D| |q|.
     By, Bz, Bzp, xc = 1.0, 0.05, 0.1, 0.0  # Slab field of the bout_mms family
     grid, data, stats = us.make_test_grid("bout_mms", 16, k2_refine=0, k2=True)
     assert stats["k2"]["order"] == 2 and stats["k2"]["tube_volume"] == "dV"
@@ -445,8 +446,7 @@ def test_k2_exact_cylinder():
     # planar dual area, q = Q dl+-/dy A/dV has end-face density Q, and
     # D_f q = (h_j - h_{j-1}) A_c / dV_c, D_b q = (h_{j+1} - h_j) A_c / dV_c
     # for Q = P + h(y), P quadratic in the field-line labels R and
-    # Z - (a + b R) y. Tolerance fixed before the first run, the rule of
-    # the slab tests: 1e-10 of |D| |q|.
+    # Z - (a + b R) y. Tolerance as in the slab tests: 1e-10 of |D| |q|.
     a, b = 0.05, 0.04
     pol, _, layout = us.family_spec("bout_mms_cyl_sheared", 16)
     field = _AffineShearCylinderField(a, b)
@@ -497,8 +497,8 @@ def test_k2_convergence_smooth_flux(family, n):
     # (analytic) field-line maps by one plane, unknowns at the dual-cell
     # centroids. Exact in y, so the error is the perpendicular one,
     # expected O(h^2) (second moments O(dy h^2)/dl, reconstruction
-    # O(h^3)/dl, dl ~ h). Fixed before the first run: observed max-norm
-    # order on n and 2n >= 1.5.
+    # O(h^3)/dl, dl ~ h). Required: observed max-norm order on n and 2n
+    # >= 1.5.
     if family == "bout_mms_iso":
         Bz, Bzp = 0.05, 0.1  # Slab field (By = 1, xcentre = 0)
         Lz, Rmid, Rhalf = 1.0, 0.0, 0.05
@@ -610,7 +610,7 @@ def test_k2_variables_in_grid_file(tmp_path):
     from boututils.datafile import DataFile
 
     with DataFile(str(tmp_path / "g.nc")) as f:
-        assert int(f["k2_order"]) == 2
+        assert "k2_order" not in list(f.keys())  # no longer written
         assert int(f["k2_version"]) == us_par.K2_VERSION
         nc, nl = int(f["total_cells"]), int(f["n_forward_legs"])
         for name in ("forward", "backward"):
@@ -674,19 +674,7 @@ def test_wall_options_keep_wall_nodes_out_of_the_maps():
         def Bxfunc(self, x, z, phi):
             return np.full(np.shape(x), 0.4)
 
-    pol = us.UnstructuredPoloidalGrid.slab(
-        9,
-        8,
-        1.0,
-        1.0,
-        R0=1.5,
-        jitter=0.2,
-        jitter_dirs="z",
-        periodic_R=False,
-        periodic_Z=True,
-        seed=3,
-        r_on_walls=True,
-    )
+    pol = wall_slab()
     pol.walls = (
         np.flatnonzero(np.isclose(pol.R, 1.5)),
         np.flatnonzero(np.isclose(pol.R, 2.5)),
@@ -819,7 +807,7 @@ def test_near_wall_hits_needs_triangles_without_wall_nodes():
     field = zbfield.Slab(Bz=0.05, Bzprime=0.0)
     with pytest.raises(ValueError, match="near_wall_hits=True.*every triangle"):
         us.trace_maps(grid, field, near_wall_hits=True)
-    # Without the option the same grid is traced as before
+    # Without the option the same grid is traced
     maps = us.trace_maps(grid, field)
     assert not maps["forward_hit"].any()
 
@@ -1065,6 +1053,7 @@ def _spiral_grid(centroid_dofs=False, **kwargs):
         )
 
 
+@needs_fork
 def test_field_tracer_is_used():
     # Interior legs: from the evolving columns 1..NK-1 one column out (in),
     # except the last (first) evolving column, whose lines hit the wall
@@ -1092,15 +1081,14 @@ def test_field_tracer_is_used():
     # Worker processes inherit the tracer: identical grid
     _, forked, stats2 = _spiral_grid(field_tracer=_SpiralTracer(), processes=2)
     assert stats2["som"]["snapped"] == n_legs
-    for key in exact:
-        np.testing.assert_array_equal(np.asarray(forked[key]), np.asarray(exact[key]))
+    assert_same_data(forked, exact)
 
 
 class _RecordingTracer:
     """zoidberg's FieldTracer, recording the y values of every call"""
 
     def __init__(self, field):
-        from .fieldtracer import FieldTracer
+        from ..fieldtracer import FieldTracer
 
         self.tracer = FieldTracer(field)
         self.calls = []
@@ -1121,9 +1109,7 @@ def test_field_tracer_used_by_k2(tmp_path):
     _, data, _ = us.make_test_grid("bout_mms", 8, k2=True, field_tracer=tracer)
     assert {len(y) for y in tracer.calls} == {2, 3}
     assert sum(len(y) == 3 for y in tracer.calls) == 2 * grid.ny
-    assert data.keys() == ref.keys()
-    for key in ref:
-        np.testing.assert_array_equal(np.asarray(data[key]), np.asarray(ref[key]))
+    assert_same_data(data, ref)
     # add_k2_to_file
     path = str(tmp_path / "g.nc")
     us.make_test_grid("bout_mms", 8, filename=path, k2=False)
@@ -1194,6 +1180,72 @@ def test_trace_spans_same_bits():
     assert np.concatenate(parts, axis=1).tobytes() == whole.tobytes()
 
 
+@pytest.mark.parametrize(
+    "methods, platform",
+    [(["spawn"], "linux"), (["fork", "spawn"], "darwin"), (["spawn"], "win32")],
+)
+def test_fork_pool_refuses_without_fork(monkeypatch, methods, platform):
+    # processes > 1 needs the "fork" start method on Linux: a clear error
+    # elsewhere, from the one place that creates worker pools
+    import multiprocessing
+    import sys
+
+    monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: methods)
+    monkeypatch.setattr(sys, "platform", platform)
+    with pytest.raises(
+        RuntimeError, match=r"'fork' start method \(Linux\).*processes=1"
+    ):
+        us_common._fork_pool(2)
+
+
+@pytest.mark.parametrize(
+    "call, argument",
+    [
+        ("trace_maps", "processes"),
+        ("dagp_unstructured", "processes"),
+        ("k2_divergence", "processes"),
+        ("k2_divergence", "trace_processes"),
+        ("build_grid_data", "processes"),
+        ("build_grid_data", "trace_processes"),
+        ("add_k2_to_file", "processes"),
+        ("add_k2_to_file", "trace_processes"),
+        ("make_test_grid", "processes"),
+        ("make_test_grid", "trace_processes"),
+    ],
+)
+def test_entry_points_refuse_workers_without_fork_at_once(
+    monkeypatch, tmp_path, call, argument
+):
+    # The error comes on entry, before any work (here: before a field-line
+    # tracer is made), and names the argument
+    import multiprocessing
+    import sys
+
+    from ..unstructured_test_grids import family_grid
+
+    grid, field = family_grid("bout_mms", 8)
+
+    def work_started(*args, **kwargs):
+        raise AssertionError("work started before the fork check")
+
+    monkeypatch.setattr(fieldtracer, "FieldTracer", work_started)
+    monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: ["spawn"])
+    monkeypatch.setattr(sys, "platform", "win32")
+    kw = {argument: 2}
+    calls = {
+        "trace_maps": lambda: us.trace_maps(grid, field, **kw),
+        "dagp_unstructured": lambda: us.dagp_unstructured(grid, None, None, **kw),
+        "k2_divergence": lambda: us.k2_divergence(grid, field, None, None, **kw),
+        "build_grid_data": lambda: us.build_grid_data(grid, field, **kw),
+        "add_k2_to_file": lambda: us.add_k2_to_file(
+            str(tmp_path / "g.nc"), grid, field, **kw
+        ),
+        "make_test_grid": lambda: us.make_test_grid("bout_mms", 8, k2=True, **kw),
+    }
+    with pytest.raises(RuntimeError, match=rf"{argument} > 1 needs the 'fork'"):
+        calls[call]()
+
+
 @pytest.fixture
 def pool_sizes(monkeypatch):
     """max_workers of every worker pool created, in order"""
@@ -1210,6 +1262,7 @@ def pool_sizes(monkeypatch):
     return sizes
 
 
+@needs_fork
 def test_trace_maps_chunks_in_processes(pool_sizes, monkeypatch):
     # More than 2000 nodes per plane: the chunks of a plane are traced in
     # separate tasks, with the same bits as on one process
@@ -1227,25 +1280,18 @@ def test_trace_maps_chunks_in_processes(pool_sizes, monkeypatch):
     )
     three = us.trace_maps(grid, field, processes=3)
     assert pool_sizes == [3] and n_tasks == [2, 2]
-    assert sorted(one) == sorted(three)
-    for key in one:
-        assert one[key].dtype == three[key].dtype
-        assert one[key].tobytes() == three[key].tobytes(), key
+    assert_same_data(one, three)
 
 
 def _trace_processes_grid(**kwargs):
-    planes = [
-        us.UnstructuredPoloidalGrid.slab(
-            14, 14, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
-        )
-        for j in range(3)
-    ]
+    planes = jittered_planes(14, 3)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     return us.make_unstructured_grid(
         None, planes, field, ny=3, Ly=1.0, k2=True, dirichlet_walls=False, **kwargs
     )[1]
 
 
+@needs_fork
 def test_trace_processes(pool_sizes, monkeypatch):
     # trace_processes: the workers of the tracing (maps, K2), separate from
     # processes (dagp planes, K2 plane pairs); default: processes. The data
@@ -1274,12 +1320,10 @@ def test_trace_processes(pool_sizes, monkeypatch):
         if kwargs.get("trace_processes") != 1:
             assert n_tasks[:6] == [1] * 6 and len(n_tasks) == 12, kwargs
             assert min(n_tasks[6:]) > 1, kwargs
-        assert data.keys() == ref.keys()
-        for key in ref:
-            a, b = np.asarray(ref[key]), np.asarray(data[key])
-            assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), (kwargs, key)
+        assert_same_data(ref, data, kwargs)
 
 
+@needs_fork
 def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
     # A custom tracer is called once per plane and direction, also in the
     # trace workers (which inherit it): identical grids
@@ -1293,8 +1337,7 @@ def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
     )
     _, forked, _ = _spiral_grid(field_tracer=_SpiralTracer(), trace_processes=2)
     assert pool_sizes == [2] and n_tasks == [1] * (2 * _SPIRAL_NY)
-    for key in exact:
-        np.testing.assert_array_equal(np.asarray(forked[key]), np.asarray(exact[key]))
+    assert_same_data(forked, exact)
     # Maps and K2
     pool_sizes.clear()
     n_tasks.clear()
@@ -1303,20 +1346,14 @@ def test_trace_processes_with_field_tracer(pool_sizes, monkeypatch):
         "bout_mms", 8, k2=True, field_tracer=_RecordingTracer(field), trace_processes=2
     )
     assert pool_sizes == [2, 2] and n_tasks == [1] * (4 * grid.ny)
-    assert data.keys() == ref.keys()
-    for key in ref:
-        np.testing.assert_array_equal(np.asarray(data[key]), np.asarray(ref[key]))
+    assert_same_data(data, ref)
 
 
+@needs_fork
 def test_trace_processes_many_chunks(monkeypatch):
     # K2 traces in 4 chunks per plane and direction, in 3 workers: the
     # chunks are put together in order
-    planes = [
-        us.UnstructuredPoloidalGrid.slab(
-            20, 20, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
-        )
-        for j in range(2)
-    ]
+    planes = jittered_planes(20, 2)
     field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
     options = {"ny": 2, "Ly": 1.0, "k2": True, "dirichlet_walls": False}
     _, ref, _ = us.make_unstructured_grid(None, planes, field, **options)
@@ -1329,10 +1366,7 @@ def test_trace_processes_many_chunks(monkeypatch):
         None, planes, field, trace_processes=3, **options
     )
     assert n_tasks == [1] * 4 + [4] * 4
-    assert data.keys() == ref.keys()
-    for key in ref:
-        a, b = np.asarray(ref[key]), np.asarray(data[key])
-        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), key
+    assert_same_data(ref, data)
 
 
 def test_concatenated_results_releases_tasks():
@@ -1353,37 +1387,8 @@ def test_concatenated_results_releases_tasks():
             f.set_result(a)
             futures[-1].append(f)
     del a, f
-    out = us_par._concatenated_results(futures, axis=1)
+    out = us_par._concatenated_results(futures)
     assert futures == [] and all(r() is None for r in alive)
     assert [o.shape for o in out] == [(2, 7, 2)] * 3
     for item, o in enumerate(out):
         assert np.all(o[:, :3] == 10.0 * item) and np.all(o[:, 3:] == 10.0 * item + 1)
-
-
-def test_k2_pullback_is_not_traced_in_workers(pool_sizes):
-    # With a pullback the traces are not computed (also not in trace
-    # workers): a pullback that calls the tracer gives the traced matrices
-    grid, field = us.family_grid("bout_mms", 8)
-    data, _ = us.build_grid_data(grid, field, k2=False)
-    maps = us.trace_maps(grid, field)
-    ref, _ = us.k2_divergence(grid, field, maps, data)
-    tracer = fieldtracer.FieldTracer(field)
-    dy = grid.dy()
-    calls = []
-
-    def pullback(R, Z, j, sign):
-        calls.append((j, sign))
-        y0 = grid.ycoords[j] + sign * dy[j]
-        (end,) = us_par._trace_task(
-            np.column_stack([R, Z]), [y0, grid.ycoords[j]], (tracer, 1e-10)
-        )
-        return end[:, 0], end[:, 1]
-
-    k2, _ = us.k2_divergence(
-        grid, field, maps, data, pullback=pullback, trace_processes=2
-    )
-    assert pool_sizes == []
-    assert sorted(calls) == sorted((j, s) for j in range(grid.ny) for s in (1, -1))
-    assert k2.keys() == ref.keys()
-    for key in ref:
-        np.testing.assert_array_equal(np.asarray(k2[key]), np.asarray(ref[key]))

@@ -13,6 +13,7 @@ import scipy.sparse as sp
 
 import zoidberg.unstructured as us
 import zoidberg.unstructured_perp as us_perp
+from zoidberg.tests._test_unstructured_helpers import needs_fork
 
 TOL = 1e-10  # default stability_tol of _plane_dagp
 
@@ -356,7 +357,7 @@ def test_large_not_verified_stops_beta(monkeypatch):
     assert not [w for w in rec if "growing modes" in str(w.message)]
 
 
-@pytest.mark.parametrize("processes", [1, 2])
+@pytest.mark.parametrize("processes", [1, pytest.param(2, marks=needs_fork)])
 def test_unverified_planes_reported_in_stats(monkeypatch, processes):
     # Every ARPACK run fails (dense_limit forced to 0): the returned stats
     # say so (also through worker processes), max_re is NaN, not -inf, and
@@ -382,7 +383,7 @@ def test_unverified_planes_reported_in_stats(monkeypatch, processes):
         _, stats = us.dagp_unstructured(
             grid, cn, 2 * pols[0].n_nodes, order=4, processes=processes
         )
-    assert stats["not_verified"] == 2
+    assert stats["not_verified"] == 2 and stats["checked"] == 2
     assert np.isnan(stats["max_re"])
     msgs = [str(w.message) for w in rec]
     assert msgs.count("stability not verified on 2 planes") == 1
@@ -400,3 +401,64 @@ def test_verified_planes_not_flagged():
         warnings.simplefilter("error")
         _, stats = us.dagp_unstructured(grid, cn, pol.n_nodes, order=4)
     assert stats["not_verified"] == 0 and np.isfinite(stats["max_re"])
+
+
+def _two_plane_grid(nx=9):
+    """Grid of two distinct planes (_two_wall_slabs) with Dirichlet walls,
+    and its cell numbers"""
+    pols = [_wall_slab(5, nx=nx), _wall_slab(5, nx=nx)]
+    k = pols[1].n_nodes // 2
+    pols[1].Z[k] = np.nextafter(pols[1].Z[k], np.inf)
+    pols[1]._invalidate()
+    grid = us.UnstructuredGrid(pols, np.array([0.0, 0.5]), 1.0, dirichlet_walls=True)
+    cn = np.full(grid.shape, -1)
+    for y, pol in enumerate(pols):
+        cn[1:-1, y, 0] = y * pol.n_nodes + np.arange(pol.n_nodes)
+    return grid, cn, 2 * pols[0].n_nodes
+
+
+@pytest.mark.parametrize("processes", [1, pytest.param(2, marks=needs_fork)])
+def test_unstable_planes_reported_in_stats(monkeypatch, processes):
+    # A plane that still has growing modes with the largest beta is counted
+    # in the stats and named in one warning of the calling process, also
+    # when the planes are computed in worker processes; no other "growing
+    # modes" warning is given (none per plane, so none twice in serial runs)
+    monkeypatch.setattr(us_perp, "_max_real_eigenvalue", lambda L, **kw: 1e-3)
+    grid, cn, total = _two_plane_grid()
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        _, stats = us.dagp_unstructured(grid, cn, total, order=4, processes=processes)
+    assert stats["unstable"] == 2 and stats["unstable_planes"] == [0, 1]
+    assert stats["checked"] == 2 and stats["not_verified"] == 0
+    assert stats["max_re"] == 1e-3 and stats["beta"] == 8.0
+    grown = [w for w in rec if "growing modes" in str(w.message)]
+    assert len(grown) == 1, [str(w.message) for w in grown]
+    msg = str(grown[0].message)
+    assert "on 2 planes" in msg and "planes 0, 1" in msg, msg
+    assert grown[0].filename == __file__  # given in the calling process
+
+
+def test_stable_planes_not_flagged_unstable():
+    grid, cn, total = _two_plane_grid()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _, stats = us.dagp_unstructured(grid, cn, total, order=4)
+    assert stats["unstable"] == 0 and stats["unstable_planes"] == []
+    assert stats["checked"] == stats["planes_computed"] == 2
+    assert stats["max_re"] <= TOL
+
+
+def test_no_check_is_not_reported_as_stable(monkeypatch):
+    # stabilisation=0: no stability check runs, so the stats do not say
+    # "max_re = 0, verified": max_re is None and no plane counts as checked
+    grid, cn, total = _two_plane_grid()
+    calls = []
+    monkeypatch.setattr(
+        us_perp, "_max_real_eigenvalue", lambda *a, **k: calls.append(a) or 0.0
+    )
+    _, stats = us.dagp_unstructured(grid, cn, total, order=4, stabilisation=0)
+    assert not calls
+    assert stats["max_re"] is None
+    assert stats["checked"] == 0 and stats["planes_computed"] == 2
+    assert stats["not_verified"] == 0 and stats["unstable"] == 0
+    assert stats["beta"] == 0.0

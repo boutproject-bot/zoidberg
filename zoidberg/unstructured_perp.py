@@ -23,6 +23,9 @@ from .unstructured_common import (
     _csr_vars,
     _drop_trees,
     _fork_pool,
+    _progress,
+    _reduced_extra,
+    _require_fork,
     num_coefs,
 )
 
@@ -40,8 +43,7 @@ _GAUSS2 = (
 # Arnoldi restarts per ARPACK run for planes with more than dense_limit rows:
 # one per ARPACK_ROWS_PER_RESTART rows, at least KRYLOV_MAXITER. The real
 # planes above 4096 rows converge in at most 186 restarts with 6112 rows
-# (Dommaschk 3 mm, 16 runs) and about 435 with 18708 rows (TCV-X21
-# 4e-3:1e-3), so the cap leaves a factor of 3.3 or more
+# and about 435 with 18708 rows, so the cap leaves a factor of 3.3 or more
 KRYLOV_MAXITER = 500
 ARPACK_ROWS_PER_RESTART = 10
 # Lanczos vectors of the retry after a run that did not converge (default
@@ -72,11 +74,6 @@ def _max_real_eigenvalue(L, dense_limit=4096, plane=None):
             )
             return np.nan
         return max_re
-    if ev.size == 0:
-        warnings.warn(
-            f"No eigenvalue converged{where}: stability not verified", stacklevel=2
-        )
-        return np.nan
     return float(np.max(ev.real)) / scale
 
 
@@ -85,14 +82,14 @@ def _arpack_maxiter(n):
     return max(KRYLOV_MAXITER, n // ARPACK_ROWS_PER_RESTART)
 
 
-def _arpack_max_re(L, scale, maxiter=None, retry_ncv=None):
+def _arpack_max_re(L, scale):
     """Largest real part of the 6 rightmost eigenvalues (ARPACK, "LR") of
     ``L`` relative to ``scale``, for planes with more than dense_limit rows
     (dense eigenvalues are too expensive there). One run from a fixed start
-    vector, at most ``maxiter`` restarts (default :func:`_arpack_maxiter`).
+    vector, at most :func:`_arpack_maxiter` restarts.
     If it does not converge fully (or gives fewer than 6 finite values) it
-    is retried once, from another fixed start vector with ``retry_ncv``
-    Lanczos vectors (default :data:`ARPACK_RETRY_NCV`) and about as many
+    is retried once, from another fixed start vector with
+    :data:`ARPACK_RETRY_NCV` Lanczos vectors and about as many
     matrix-vector products. Partly converged values are never used: they
     can miss the rightmost eigenvalue. None unless a run converges
     fully. Not a proof: a converged run can also miss the rightmost
@@ -101,11 +98,8 @@ def _arpack_max_re(L, scale, maxiter=None, retry_ncv=None):
     from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, eigs
 
     n = L.shape[0]
-    if maxiter is None:
-        maxiter = _arpack_maxiter(n)
-    if retry_ncv is None:
-        retry_ncv = ARPACK_RETRY_NCV
-    retry_ncv = min(retry_ncv, n)
+    maxiter = _arpack_maxiter(n)
+    retry_ncv = min(ARPACK_RETRY_NCV, n)
     # products per restart: ncv - k (14 with the default ncv = 20)
     retry_maxiter = max(1, maxiter * 14 // max(retry_ncv - 6, 14))
     rng = np.random.default_rng(20261201)
@@ -137,6 +131,31 @@ def _kept_face_points(evolving, fi, fj, perp_walls):
     return evolving[fi] & evolving[fj]
 
 
+def _check_two_point(d_dot_s, f, evolving, perp_walls, plane=None):
+    """``ValueError`` if ``d . S`` (``d_dot_s``, one value per face of
+    ``f``) is not positive on a face that :func:`dagp_unstructured` keeps:
+    the two-point coefficient ``c = |S|^2 / (d . S)`` of the stabilisation
+    would then be infinite or negative (anti-diffusive). With unknowns at
+    the nodes ``d . S > 0`` except on degenerate triangles; with centroid
+    unknowns it needs the two unknowns of a face on either side of it.
+    ``evolving``: mask of the evolving nodes."""
+    bad = np.flatnonzero(
+        _kept_face_points(evolving, f["i"], f["j"], perp_walls) & ~(d_dot_s > 0)
+    )
+    if bad.size:
+        k = bad[0]
+        where = "" if plane is None else f"plane {plane}, "
+        value = "is NaN" if np.isnan(d_dot_s[k]) else f"= {d_dot_s[k]:.3g} <= 0"
+        raise ValueError(
+            f"Stabilisation: d . S {value} ({where}face {k} "
+            f"between nodes {f['i'][k]} and {f['j'][k]}; {bad.size} such "
+            f"faces): the unknowns of a face (d: their difference, S: the "
+            f"face normal) are not on either side of it. Use a finer or "
+            f"less graded mesh, or unknowns at the nodes "
+            f"(use_centroid_dofs(False))"
+        )
+
+
 def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=None):
     """Raise the stabilisation factor of a plane until its perpendicular
     operator is stable.
@@ -153,7 +172,8 @@ def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=Non
 
     Returns ``(w_grad, beta, max_re)``: the flux weights (n_fp, k) with the
     final beta, and the largest real part found with it (``None`` without
-    evolving nodes).
+    evolving nodes). ``max_re > tol`` (finite) means that the plane still
+    has growing modes at ``max_beta``; that is not warned here.
     """
     from scipy.sparse import csr_matrix
 
@@ -179,11 +199,9 @@ def _stabilise(div, block, inds, w_gauss, w_stab, beta, max_beta, tol, plane=Non
         ):
             break
         beta *= 2
-    if np.isfinite(max_re) and max_re > tol:
-        warnings.warn(
-            f"Perpendicular operator still has growing modes "
-            f"(max Re = {max_re:.2g} * norm) with beta = {beta}"
-        )
+    # A plane that still grows is reported by the caller (the "unstable"
+    # flag of _plane_dagp, one warning in dagp_unstructured): a warning
+    # here would be lost in worker processes and given twice in serial runs
     return w_grad, beta, max_re
 
 
@@ -252,15 +270,19 @@ def _plane_dagp(
     stability_tol=1e-10,
     cylindrical=False,
     value_order=None,
-    value_extra=4,
     evolving=None,
     perp_walls=True,
     plane=None,
+    upwinding=False,
+    flows=False,
 ):
     """Pieces of the perpendicular operator of one plane, in the plane's
     own node and face-point numbers.
 
     ``plane`` (index of the plane, for warnings) is only a label.
+    ``upwinding`` and ``flows``: also compute the upwind reconstructions
+    and the face-point positions of the flows (see
+    :func:`dagp_unstructured`); without them these entries are ``None``.
 
     Face points and stencils. With F dual faces (one per primal edge
     ``i < j``, :meth:`zoidberg.unstructured.UnstructuredPoloidalGrid.faces`)
@@ -277,7 +299,7 @@ def _plane_dagp(
     Returns a dict with
 
     - ``n_fp``; ``fi``, ``fj`` (n_fp,): the nodes ``i < j`` of the face of
-      each face point; ``owner_node`` (n_fp,): the lower of the two
+      each face point
     - ``inds`` (n_fp, k) int32, ``w_grad`` (n_fp, k): the flux
       ``S . grad f`` through each face point (with beta)
     - ``w_val`` (n_fp, k): the value at each face point from the same fit
@@ -285,25 +307,39 @@ def _plane_dagp(
       ``v_inds``, ``v_val`` (n_fp, kmax of the value fit) are used
       (``None`` otherwise)
     - ``left_inds``, ``left_w``, ``right_inds``, ``right_w`` (n_fp, kmax):
-      upwind reconstruction from the unknown of node ``i`` / ``j``
+      upwind reconstruction from the unknown of node ``i`` / ``j`` (only
+      with ``upwinding``)
     - ``pos_i`` (n_fp, 2): face point relative to node ``i``; ``edge``
-      (n_fp, 2): ``x_j - x_i``
+      (n_fp, 2): ``x_j - x_i`` (only with ``flows``)
     - ``vol`` (n_nodes,): dual-cell areas (times R if ``cylindrical``)
     - ``fallback``: number of fits of lower order; ``beta``: final
       stabilisation factor; ``max_re``: largest real part of the
       eigenvalues relative to the norm (``None`` without a check);
       ``not_verified``: True if the final stability check did not
-      converge (``max_re`` is then NaN).
+      converge (``max_re`` is then NaN); ``unstable``: True if the
+      operator still has growing modes with the final beta (``max_re``
+      finite and above ``stability_tol``; not warned here, see
+      :func:`dagp_unstructured`).
 
     Each face contributes two Gauss points, where the flux is
     ``a (S . grad f)`` with least-squares gradients, plus one stabilisation
-    point at the edge midpoint ``m`` with flux
+    point ``m`` on the edge with flux
 
-        beta * c * [(f_j - f_i) - d . grad f(m)],   c = |S|^2 / (d . S)
+        beta * c * [(f_j - f_i) - (P(m + d/2) - P(m - d/2))],
+        c = |S|^2 / (d . S)
 
-    (S: face normal vector, d = x_j - x_i). The bracket is O(h^3) for smooth
-    f, so accuracy is unchanged, but the compact difference damps
-    grid-scale modes. Without it the operator has eigenvalues with positive
+    (S: face normal vector; d: difference of the two unknowns, which are
+    the nodes or, with centroid unknowns, the dual-cell centroids; ``m``:
+    the midpoint of the two unknowns; ``c`` is multiplied by R if
+    ``cylindrical``). P is a separate least-squares fit of order ``order``
+    around ``m``, with the same options as the gradient fit, so the
+    bracket is the compact two-point difference minus its prediction by
+    the fit: it vanishes for polynomials up to ``order`` and is
+    O(h^(order + 1)) for smooth f. ``d . S`` must be positive on every
+    face that :func:`dagp_unstructured` keeps (``ValueError`` otherwise;
+    with centroid unknowns it can fail on strongly distorted cells).
+    Accuracy is unchanged, but the compact difference damps grid-scale
+    modes. Without it the operator has eigenvalues with positive
     real part on irregular meshes, so explicit or implicit time stepping
     diverges. Starting from ``beta = stabilisation``, beta is doubled (up to
     ``max_stabilisation``) until the operator with a = 1 has no eigenvalue
@@ -313,7 +349,8 @@ def _plane_dagp(
     points that :func:`dagp_unstructured` drops (``perp_walls``). The
     largest real part comes from the dense eigenvalues (exact) for up to
     4096 evolving rows and from ARPACK above (see
-    :func:`_max_real_eigenvalue`).
+    :func:`_max_real_eigenvalue`). See the Notes of
+    :func:`dagp_unstructured` for the limits of this check.
 
     The fits use ``num_coefs(order) + extra`` nodes (default ``extra = 16``;
     order 4 is the default from :func:`zoidberg.unstructured.build_grid_data`).
@@ -333,15 +370,7 @@ def _plane_dagp(
     """
     from scipy.sparse import csr_matrix
 
-    # Small meshes (e.g. the 1D test grids) cannot provide the full stencil;
-    # use as many nodes as there are
-    max_extra = pol.n_nodes - num_coefs(order)
-    if extra > max_extra:
-        warnings.warn(
-            f"Perpendicular-operator stencils reduced to {pol.n_nodes} nodes "
-            f"(mesh too small for num_coefs({order}) + {extra})"
-        )
-        extra = max(max_extra, 0)
+    extra = _reduced_extra(order, extra, pol.n_nodes, "Perpendicular-operator")
 
     f = pol.faces()
     # The least-squares fits use physical distances: they are made on a
@@ -404,7 +433,11 @@ def _plane_dagp(
 
     if stabilisation:
         mid = pol.wrap(xi + 0.5 * edge) if mid_s is None else mid_s
-        c = np.sum(normal**2, axis=1) / np.sum(edge_s * normal, axis=1)
+        if evolving is None:
+            evolving = np.ones(pol.n_nodes, dtype=bool)
+        d_dot_s = np.sum(edge_s * normal, axis=1)
+        _check_two_point(d_dot_s, f, evolving, perp_walls, plane)
+        c = np.sum(normal**2, axis=1) / d_dot_s
         if cylindrical:
             c = c * mid[:, 0]
         # Prediction P(x_j) - P(x_i) of the order-p fit around the
@@ -453,8 +486,6 @@ def _plane_dagp(
         )
         # Evolving block: wall rows dropped, wall values fixed (their
         # columns only add a source), dropped face points removed
-        if evolving is None:
-            evolving = np.ones(n, dtype=bool)
         kept = _kept_face_points(evolving, fi, fj, perp_walls)
         block = None if evolving.all() and kept.all() else (evolving, kept)
         w_grad, beta, max_re = _stabilise(
@@ -470,17 +501,21 @@ def _plane_dagp(
         )
         del div, s_grad, w_grad_q
 
-    # Upwind reconstruction of a at each face point from either side.
-    # Offsets of the face points from the unknowns (nodes or dual-cell
-    # centroids) on the two sides
-    off_l, off_r = pos_i, pos_i - edge_fp
-    if shift is not None:
-        off_l, off_r = off_l + shift[fi], off_r + shift[fj]
-    left_inds, left_w, right_inds, right_w, r_fallback = _upwind_stencils(
-        iso, fi, fj, off_l, off_r, dict(lsq, gradient=False)
-    )
-    del off_l, off_r
-    fallback += r_fallback
+    # Upwind reconstruction of a at each face point from either side (only
+    # on request). Offsets of the face points from the unknowns (nodes or
+    # dual-cell centroids) on the two sides
+    left_inds = left_w = right_inds = right_w = None
+    if upwinding:
+        off_l, off_r = pos_i, pos_i - edge_fp
+        if shift is not None:
+            off_l, off_r = off_l + shift[fi], off_r + shift[fj]
+        left_inds, left_w, right_inds, right_w, r_fallback = _upwind_stencils(
+            iso, fi, fj, off_l, off_r, dict(lsq, gradient=False)
+        )
+        del off_l, off_r
+        fallback += r_fallback
+    if not flows:
+        pos_i = edge_fp = None
 
     # Face values of the coefficient a. By default they come from the
     # gradient fit; a separate lower-order fit is enough for second order
@@ -494,14 +529,13 @@ def _plane_dagp(
         fit = iso.lsq_weights(
             pts,
             order=value_order,
-            extra=min(value_extra, max(pol.n_nodes - num_coefs(value_order), 0)),
+            extra=min(4, max(pol.n_nodes - num_coefs(value_order), 0)),  # 4 extra
             snap_tol=None,
             strict=strict,
         )
         v_inds, v_val = fit.inds, fit.value
         fallback += fit.fallback
         del fit
-    owner_node = np.minimum(fi, fj)
     # Smaller block (it is pickled to the calling process and alive during
     # the assembly): the stencils hold node numbers of this plane, which
     # fit in int32
@@ -520,7 +554,6 @@ def _plane_dagp(
         "v_val": v_val,
         "fi": fi,
         "fj": fj,
-        "owner_node": owner_node,
         "pos_i": pos_i,
         "edge": edge_fp,
         "left_inds": left_inds,
@@ -532,6 +565,9 @@ def _plane_dagp(
         "beta": beta,
         "max_re": max_re,
         "not_verified": max_re is not None and not np.isfinite(max_re),
+        "unstable": max_re is not None
+        and bool(np.isfinite(max_re))
+        and max_re > stability_tol,
     }
 
 
@@ -604,6 +640,10 @@ def dagp_unstructured(
     strict=True,
     processes=1,
     perp_walls=True,
+    *,
+    progress=True,
+    upwinding=False,
+    flows=False,
     **plane_options,
 ):
     """Global CSR matrices for ``FV::Div_a_Grad_perp_FCI_unstructured``.
@@ -635,20 +675,35 @@ def dagp_unstructured(
     processes : int
         Compute the planes in that many worker processes (at most
         ``processes`` planes ahead of the assembly, so that memory stays
-        bounded); the result is the same as with one process
+        bounded); the result is the same as with one process.
+        ``processes > 1``: Linux (fork) only
+    progress : bool
+        Show a progress bar (``tqdm``, if installed) on stderr, one step
+        per plane; it does not change the results
     perp_walls : bool
         False: the faces between a wall node and an evolving node are
         dropped too, so that no flux crosses them: the fluxes through the
         remaining faces (between two evolving nodes) sum to zero over the
         evolving cells. The walls are **not** fully insulating, however:
         the least-squares stencils of the remaining faces (``gradp``,
-        ``value``, and the upwind ``left``/``right``) are still fitted over
+        ``value``, and with ``upwinding`` the upwind ``left``/``right``) are
+        still fitted over
         all nearby nodes, wall nodes included, so the Dirichlet wall values
         still enter the fluxes between evolving cells next to a wall (e.g.
         a uniform field with another wall value is not a steady state: the
         wall values redistribute the quantity between those cells, without
         changing its total). This is a known limitation; fitting those
         faces over evolving nodes only would remove it
+    upwinding : bool
+        Also compute the upwind reconstructions ``dagp_us_left`` and
+        ``dagp_us_right`` (needed only by BOUT++ calls with upwinding; they
+        are about half of the perpendicular-operator data). False (the
+        default): they are neither computed nor returned
+    flows : bool
+        Also compute the flow matrices ``dagp_us_flowR`` and
+        ``dagp_us_flowZ`` (cell average of the flux vector, needed only by
+        BOUT++ calls that ask for the flows). False (the default): they are
+        neither computed nor returned
     **plane_options
         Further options of :func:`_plane_dagp` (``extra``, ``value_order``,
         ``cylindrical``, ``stabilisation``, ...)
@@ -658,15 +713,67 @@ def dagp_unstructured(
     matrices : dict
         The ``dagp_us_*`` grid variables
     stats : dict
-        ``max_re`` and ``beta``: the largest final values over the planes.
-        ``planes_computed``: the number of planes computed; ``fallback``
-        and ``not_verified`` count those only. ``not_verified`` is the
+        ``max_re`` and ``beta``: the largest final values over the planes
+        (``max_re`` over the checked planes only, ``None`` if no plane was
+        checked, as for a plane in :func:`_plane_dagp`).
+        ``planes_computed``: the number of planes computed; ``fallback``,
+        ``checked``, ``not_verified`` and ``unstable`` count those only.
+        ``checked`` is the number of planes whose stability was checked:
+        none with ``stabilisation=0``, and a plane without evolving nodes
+        is not checked; if it is less than ``planes_computed``, the other
+        planes are unchecked, not stable. ``not_verified`` is the
         number of planes whose final stability check did not converge (0
         normally); if it is not 0, ``max_re`` is NaN (not "stable") and one
         warning "stability not verified on N planes" is given in the
         calling process (the per-plane warnings of worker processes are
-        not seen there)
+        not seen there). ``unstable`` is the number of planes whose
+        operator still has growing modes with the largest allowed beta
+        (``max_stabilisation``), ``unstable_planes`` the list of their
+        plane indices (the first plane of each set of planes with the same
+        data); if it is not 0, one warning "Perpendicular operator still
+        has growing modes on N planes" naming them is given in the calling
+        process, with one process or several
+
+    Raises
+    ------
+    ValueError
+        If ``d . S <= 0`` on a kept face of a plane with stabilisation
+        (``d``: difference of the two unknowns of the face, ``S``: its
+        normal; possible with centroid unknowns on strongly distorted
+        cells), as the two-point coefficient ``|S|^2 / (d . S)`` would be
+        infinite or negative
+
+    Notes
+    -----
+    The stability check shows the absence of growing modes only for a
+    constant coefficient (it is made with a = 1, hence it holds for any
+    constant a > 0; above 4096 evolving rows it relies on ARPACK and is not
+    a proof). The evolved operator is ``D A G``: ``G`` gives the
+    face-point fluxes ``S . grad f`` (``dagp_us_gradp``), ``A`` is the
+    diagonal matrix of the face values of a (``dagp_us_value``; the face
+    coefficient a multiplies each face-point flux, the stabilisation
+    points included) and ``D`` is the divergence (``dagp_us_div``). The
+    face values come from least-squares fits of a, so ``A`` is positive
+    only where those fits are. ``G`` also comes from least-squares fits and
+    is not ``-D^T`` (up to the volumes), so, unlike a two-point
+    finite-volume Laplacian, ``D A G`` is not guaranteed to stay free of
+    growing modes when a varies strongly between neighbouring faces.
+    Smooth coefficient profiles (e.g. anomalous diffusion) are expected to
+    be fine; coefficients that change by orders of magnitude over a few
+    cells (e.g. neutral diffusion ``D_n N_n`` near walls or in depleted
+    regions, or flux-limited transport) are not covered by the check.
+    Before using the operator for such terms, compute the largest real
+    part of the eigenvalues of ``D A G`` for representative a (as the check
+    does for a = 1, see ``_max_real_eigenvalue``). With upwinding, the
+    face value of a is taken from the upwind side (``dagp_us_left`` /
+    ``dagp_us_right``, chosen by the sign of ``S . grad f``), so ``A``
+    then depends on f, and the eigenvalue check for representative a does
+    not cover that case either. In the flux-limited
+    (free-streaming) regime such transport behaves like advection at the
+    thermal speed; the beta stabilisation does not replace an upwind or
+    Lax-type penalty there.
     """
+    _require_fork(processes=processes)
     evolving = grid.evolving
     # Planes are processed one at a time and their blocks released after use
     # (planes that share one UnstructuredPoloidalGrid, or have exactly the
@@ -684,6 +791,8 @@ def dagp_unstructured(
         strict=strict,
         evolving=evolving,
         perp_walls=perp_walls,
+        upwinding=upwinding,
+        flows=flows,
         **plane_options,
     )
     # First plane index of each distinct poloidal grid, in order of use
@@ -706,10 +815,14 @@ def dagp_unstructured(
             next_submit += 1
 
     stats = {"fallback": 0, "beta": -np.inf, "max_re": -np.inf, "not_verified": 0}
+    stats["checked"] = stats["unstable"] = 0
+    stats["unstable_planes"] = []
+    unstable_max = []  # (max_re, beta) of the unstable planes, for the warning
     stats["planes_computed"] = len(first_use)
-    row_mats = {name: ([], [], []) for name in ("gradp", "value", "left", "right")}
+    row_names = ("gradp", "value") + (("left", "right") if upwinding else ())
+    row_mats = {name: ([], [], []) for name in row_names}
     dr, dc, dv = [], [], []
-    fr, fc, fR, fZ = [], [], [], []  # cell-averaged flux vector
+    fR, fZ = [], []  # cell-averaged flux vector (rows and columns of div)
     owners = []
     volume = np.zeros((grid.ny, grid.n_nodes))
     offset = 0
@@ -731,6 +844,7 @@ def dagp_unstructured(
             cols.append(col)
             vals.append(val)
 
+    bar = _progress(grid.ny, "dagp", progress)
     try:
         for y in range(grid.ny):
             pol = grid.plane(y)
@@ -747,12 +861,19 @@ def dagp_unstructured(
                 stats["fallback"] += b["fallback"]
                 stats["beta"] = max(stats["beta"], b["beta"])
                 stats["not_verified"] += int(b["not_verified"])
-                stats["max_re"] = max(stats["max_re"], b["max_re"] or 0.0)
+                if b["unstable"]:
+                    stats["unstable"] += 1
+                    stats["unstable_planes"].append(y)
+                    unstable_max.append((b["max_re"], b["beta"]))
+                if b["max_re"] is not None:  # the stability check ran
+                    stats["checked"] += 1
+                    stats["max_re"] = max(stats["max_re"], b["max_re"])
             remaining[key] -= 1
             if remaining[key] > 0:
                 cache[key] = b
             else:
                 cache.pop(key, None)
+            bar.update()
 
             keep = _kept_face_points(evolving, b["fi"], b["fj"], perp_walls)
             cells = cell_number[grid.node_x, y, 0]
@@ -764,8 +885,9 @@ def dagp_unstructured(
                 add_rows("value", b["inds"][keep], b["w_val"][keep], cells)
             else:
                 add_rows("value", b["v_inds"][keep], b["v_val"][keep], cells)
-            add_rows("left", b["left_inds"][keep], b["left_w"][keep], cells)
-            add_rows("right", b["right_inds"][keep], b["right_w"][keep], cells)
+            if upwinding:
+                add_rows("left", b["left_inds"][keep], b["left_w"][keep], cells)
+                add_rows("right", b["right_inds"][keep], b["right_w"][keep], cells)
             mi, mj = evolving[fi], evolving[fj]
             dr.append(cells[fi][mi])
             dc.append(rows[mi])
@@ -773,15 +895,16 @@ def dagp_unstructured(
             dr.append(cells[fj][mj])
             dc.append(rows[mj])
             dv.append(-1.0 / b["vol"][fj][mj])
-            # The physical flux is -a grad f, so the outward flux of node i through
-            # this face point is -F (F = a S.grad f) and that of node j is +F.
-            # Cell average of the flux vector: sum (x_f - x_node) * outward / V
-            pos_i, pos_j = b["pos_i"][keep], b["pos_i"][keep] - b["edge"][keep]
-            vi, vj = b["vol"][fi], b["vol"][fj]
-            fr += [cells[fi][mi], cells[fj][mj]]
-            fc += [rows[mi], rows[mj]]
-            fR += [-pos_i[mi, 0] / vi[mi], pos_j[mj, 0] / vj[mj]]
-            fZ += [-pos_i[mi, 1] / vi[mi], pos_j[mj, 1] / vj[mj]]
+            if flows:
+                # The physical flux is -a grad f, so the outward flux of node i
+                # through this face point is -F (F = a S.grad f) and that of
+                # node j is +F. Cell average of the flux vector:
+                # sum (x_f - x_node) * outward / V
+                pos_i = b["pos_i"][keep]
+                pos_j = pos_i - b["edge"][keep]
+                vi, vj = b["vol"][fi], b["vol"][fj]
+                fR += [-pos_i[mi, 0] / vi[mi], pos_j[mj, 0] / vj[mj]]
+                fZ += [-pos_i[mi, 1] / vi[mi], pos_j[mj, 1] / vj[mj]]
             # Owned with an evolving node
             owner_node = np.where(mi & mj, np.minimum(fi, fj), np.where(mi, fi, fj))
             owners.append(cells[owner_node])
@@ -789,13 +912,25 @@ def dagp_unstructured(
             offset += nfp
             del b
     finally:
+        bar.close()
         if executor is not None:
             executor.shutdown()
     n_fp_total = offset
+    if not stats["checked"]:
+        stats["max_re"] = None  # no check ran: not "stable"
     if stats["not_verified"]:
         stats["max_re"] = np.nan
         warnings.warn(
             f"stability not verified on {stats['not_verified']} planes", stacklevel=2
+        )
+    if stats["unstable"]:
+        labels = ", ".join(str(y) for y in stats["unstable_planes"])
+        max_re, beta = max(unstable_max)
+        warnings.warn(
+            f"Perpendicular operator still has growing modes on "
+            f"{stats['unstable']} planes (planes {labels}; largest max Re = "
+            f"{max_re:.2g} * norm, with beta = {beta:g})",
+            stacklevel=2,
         )
 
     def build(r, c, v, n_rows):
@@ -807,7 +942,7 @@ def dagp_unstructured(
         "dagp_us_n_facepoints": n_fp_total,
         "dagp_us_facepoint_owner": np.concatenate(owners).astype(int),
     }
-    for name in ("gradp", "value", "left", "right"):
+    for name in row_names:
         ptrs, cols, vals = row_mats.pop(name)
         out[f"dagp_us_{name}_rows"] = np.concatenate([np.zeros(1, dtype=int)] + ptrs)
         del ptrs
@@ -816,11 +951,14 @@ def dagp_unstructured(
         out[f"dagp_us_{name}_weights"] = np.concatenate(vals)
         del vals
         out[f"dagp_us_{name}_ncols"] = total_cells
-    for name, (r, c, v, nrow, ncol) in {
-        "div": (dr, dc, dv, total_cells, n_fp_total),
-        "flowR": (fr, fc, fR, total_cells, n_fp_total),
-        "flowZ": (fr, fc, fZ, total_cells, n_fp_total),
-    }.items():
-        out.update(_csr_vars(f"dagp_us_{name}", *build(r, c, v, nrow), ncols=ncol))
+    cell_mats = {"div": dv}
+    if flows:
+        cell_mats.update(flowR=fR, flowZ=fZ)
+    for name, v in cell_mats.items():
+        out.update(
+            _csr_vars(
+                f"dagp_us_{name}", *build(dr, dc, v, total_cells), ncols=n_fp_total
+            )
+        )
     out["dagp_us_volume"] = grid.to3d(volume)
     return out, stats

@@ -6,16 +6,20 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from . import field as zbfield
-from . import unstructured as us
-from . import unstructured_parallel as us_par
-from . import unstructured_perp as us_perp
+from .. import field as zbfield
+from .. import unstructured as us
+from .. import unstructured_parallel as us_par
+from .. import unstructured_perp as us_perp
 from ._test_unstructured_helpers import (
+    _csr_from,
     _curved_annulus,
     _layout_grid,
     _TiltedSlab,
+    assert_same_data,
+    euler_characteristic,
     periodic_slab,
     strip,
+    wall_slab,
 )
 
 
@@ -33,16 +37,16 @@ def test_volumes_tile_domain(make):
     pol = make()
     vol = pol.dual_volumes()
     assert np.all(vol > 0)
-    assert np.isclose(vol.sum(), pol.total_area(), rtol=1e-12)
+    assert np.isclose(vol.sum(), pol._total_area(), rtol=1e-12)
 
 
 def test_euler_characteristic():
-    assert periodic_slab().euler_characteristic() == 0  # torus
-    assert strip().euler_characteristic() == 0  # annulus / periodic strip
+    assert euler_characteristic(periodic_slab()) == 0  # torus
+    assert euler_characteristic(strip()) == 0  # annulus / periodic strip
     disc = us.UnstructuredPoloidalGrid.slab(
         6, 8, 1.0, 1.0, periodic_Z=False, jitter=0.2, seed=1
     )
-    assert disc.euler_characteristic() == 1
+    assert euler_characteristic(disc) == 1
 
 
 def test_face_orientation_closes_cells():
@@ -206,6 +210,44 @@ def test_contract_variables_finite(tmp_path):
         assert int(f["nz"]) == 1
         assert int(f["nx"]) == pol.n_nodes + 2
         assert int(f["unstructured"]) == 1
+        assert int(f["unstructured_version"]) == us.UNSTRUCTURED_VERSION == 2
+        # Not part of the contract (no reader): not written
+        keys = list(f.keys())
+        assert "n_nodes" not in keys and "k2_order" not in keys
+
+
+_UPWIND_FLOW_PREFIXES = (
+    "dagp_us_left_",
+    "dagp_us_right_",
+    "dagp_us_flowR_",
+    "dagp_us_flowZ_",
+)
+
+
+def test_upwinding_and_flows_written_on_request(tmp_path):
+    # The upwind reconstructions and the flows are written only on request
+    # (build_grid_data options, through make_test_grid); the other
+    # variables do not depend on the options
+    from boututils.datafile import DataFile
+
+    path = str(tmp_path / "g.nc")
+    _, base, _ = us.make_test_grid("bout_mms", 8, filename=path, k2=False)
+    assert not [k for k in base if k.startswith(_UPWIND_FLOW_PREFIXES)]
+    with DataFile(path) as f:
+        assert not [k for k in list(f.keys()) if k.startswith(_UPWIND_FLOW_PREFIXES)]
+    for options, prefixes in (
+        ({"upwinding": True}, ("dagp_us_left_", "dagp_us_right_")),
+        ({"flows": True}, ("dagp_us_flowR_", "dagp_us_flowZ_")),
+    ):
+        _, data, _ = us.make_test_grid("bout_mms", 8, k2=False, **options)
+        extra = {k for k in data if k.startswith(_UPWIND_FLOW_PREFIXES)}
+        assert extra == {f"{p}{s}" for p in prefixes for s in _CSR_SUFFIXES}
+        assert data.keys() - extra == base.keys()
+        for k in base:
+            assert np.array_equal(data[k], base[k]), k
+
+
+_CSR_SUFFIXES = ("rows", "columns", "weights", "ncols")
 
 
 def test_walls_y_marks_boundaries():
@@ -241,7 +283,6 @@ def test_dirichlet_walls_layout_and_order():
     # wall_placement="ends" (MXG = 1; the default spread placement has the
     # same matrices per node, see test_wall_placement_*) and get no
     # divergence row; with exact wall values the operator is second order on the evolving nodes
-    from scipy.sparse import csr_matrix
 
     errs = []
     for n in (16, 32):
@@ -278,14 +319,7 @@ def test_dirichlet_walls_layout_and_order():
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
         def mat(name, shape, data=data):
-            return csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(data, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nc)),
@@ -308,7 +342,6 @@ def test_cylindrical_operator_and_metric():
     # Pure toroidal field B = 1/R (field lines at constant R, Z): the metric
     # is g_22 = R^2 and the perpendicular operator is the cylindrical one,
     # (1/R) d/dR (R a df/dR) + a d2f/dZ2, second order on evolving nodes
-    from scipy.sparse import csr_matrix
 
     field = zbfield.Screwpinch(xcentre=1.5, shear=0.0, Btor=1.0)
     errs = []
@@ -345,14 +378,7 @@ def test_cylindrical_operator_and_metric():
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
         def mat(name, shape, data=data):
-            return csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(data, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nc)),
@@ -382,7 +408,6 @@ def test_gmsh_curved_walls_order():
     # range with wall_placement="ends" (spread by default); the operator
     # is second order on the evolving nodes and has no growing modes
     pytest.importorskip("gmsh")
-    from scipy.sparse import csr_matrix
 
     outer, inner = _curved_annulus()
     errs = []
@@ -396,8 +421,9 @@ def test_gmsh_curved_walls_order():
         r_in = np.hypot((pol.R[w_in] - 2.05) / 0.15, (pol.Z[w_in] - 0.02) / 0.12)
         assert np.allclose(r_in, 1.0, atol=1e-4)
         relaxed = us.UnstructuredPoloidalGrid.from_gmsh(
-            outer, inner, mesh_size=h, relax=True
+            outer, inner, mesh_size=h, centroid_dofs=False
         )
+        relaxed.centroidal_relax(omega=1.5)
         walls = np.concatenate(pol.walls)
         assert np.array_equal(pol.points[walls], relaxed.points[walls])
         # Unknowns at the dual-cell centroids, wall nodes on the wall
@@ -431,14 +457,7 @@ def test_gmsh_curved_walls_order():
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
 
         def mat(name, shape, data=data):
-            return csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            return _csr_from(data, f"dagp_us_{name}", shape)
 
         G, V, D = (
             mat("gradp", (nfp, nc)),
@@ -464,7 +483,6 @@ def test_gmsh_graded_mesh_order():
     # perpendicular operator is second order on the evolving nodes and has
     # no growing modes
     pytest.importorskip("gmsh")
-    from scipy.sparse import csr_matrix
 
     outer, inner = _curved_annulus()
     errs = []
@@ -488,14 +506,7 @@ def test_gmsh_graded_mesh_order():
         cn = data["cell_number"][:, 0, 0]
         nc, nfp = data["total_cells"], data["dagp_us_n_facepoints"]
         G, V, D = (
-            csr_matrix(
-                (
-                    data[f"dagp_us_{name}_weights"],
-                    data[f"dagp_us_{name}_columns"],
-                    data[f"dagp_us_{name}_rows"],
-                ),
-                shape=shape,
-            )
+            _csr_from(data, f"dagp_us_{name}", shape)
             for name, shape in (
                 ("gradp", (nfp, nc)),
                 ("value", (nfp, nc)),
@@ -582,38 +593,15 @@ def test_lsq_eval_offsets_exact():
     assert np.allclose(got, poly(pts[..., 0], pts[..., 1]), atol=1e-10)
 
 
-def test_grid_generation_memory():
-    # Grid generation competes for memory with simulations; keep the peak
-    # memory of a test-grid build bounded.
-    # VmHWM of the child process (ru_maxrss would include the pytest
-    # parent's high-water mark, which Linux keeps across exec)
-    import subprocess
-    import sys
-
-    if not Path("/proc/self/status").exists():
-        pytest.skip("needs /proc/self/status")
-    code = (
-        "import warnings\n"
-        "warnings.simplefilter('ignore')\n"
-        "from zoidberg import unstructured as us\n"
-        "us.make_test_grid('bout_mms', 16, k2=True)\n"
-        "line = [l for l in open('/proc/self/status') if l.startswith('VmHWM')][0]\n"
-        "print(int(line.split()[1]))\n"
-    )
-    out = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True
-    )
-    peak_mb = int(out.stdout.split()[-1]) / 1024
-    assert peak_mb < 1024, f"peak memory {peak_mb:.0f} MB"
-
-
 def test_grid_generation_memory_scaling():
     # Peak memory of grid generation per cell, at two sizes, in fresh
     # processes (VmHWM minus the resident memory after the imports). The
     # perpendicular-operator assembly works plane by plane and the
-    # least-squares fits in blocks, so the peak is about 34 kB per cell
-    # (before: 77 kB per cell, 4.0 GB for the 3 mm Dommaschk grid) and
-    # does not grow faster than the number of cells.
+    # least-squares fits in blocks, so the peak is about 34 kB per cell and
+    # does not grow faster than the number of cells. Grid generation
+    # competes for memory with simulations: the whole peak (VmHWM of the
+    # child; ru_maxrss would include the pytest parent's high-water mark,
+    # which Linux keeps across exec) stays below 1 GB.
     import subprocess
     import sys
 
@@ -629,7 +617,7 @@ def test_grid_generation_memory_scaling():
         "base = st('VmRSS')\n"
         "_, data, _ = us.make_test_grid('bout_mms_cyl_sheared', int(sys.argv[1]),\n"
         "                               k2=True)\n"
-        "print(int(data['total_cells']), st('VmHWM') - base)\n"
+        "print(int(data['total_cells']), st('VmHWM') - base, st('VmHWM'))\n"
     )
     per_cell = {}
     for n in (16, 24):
@@ -639,10 +627,38 @@ def test_grid_generation_memory_scaling():
             text=True,
             check=True,
         )
-        cells, kb = (int(v) for v in out.stdout.split()[-2:])
+        cells, kb, peak = (int(v) for v in out.stdout.split()[-3:])
         per_cell[n] = kb / cells
+        assert peak / 1024 < 1024, f"peak memory {peak / 1024:.0f} MB"
     assert max(per_cell.values()) < 50.0, per_cell
     assert per_cell[24] < 1.2 * per_cell[16], per_cell
+
+
+@pytest.mark.parametrize("version", [None, 1])
+def test_add_k2_to_file_refuses_other_versions(tmp_path, version):
+    # A file of another grid-format version (without unstructured_version:
+    # 1) is refused, so that no file mixes versions
+    import netCDF4
+
+    path = tmp_path / "g.nc"
+    us.make_test_grid("bout_mms", 8, filename=str(path), k2=False)
+    if version is None:
+        with (
+            netCDF4.Dataset(path) as src,
+            netCDF4.Dataset(tmp_path / "old.nc", "w") as dst,
+        ):
+            for name, d in src.dimensions.items():
+                dst.createDimension(name, len(d))
+            for name, v in src.variables.items():
+                if name != "unstructured_version":
+                    dst.createVariable(name, v.dtype, v.dimensions)[...] = v[...]
+        path = tmp_path / "old.nc"
+    else:
+        with netCDF4.Dataset(path, "a") as f:
+            f["unstructured_version"][...] = version
+    grid, field = us.family_grid("bout_mms", 8)
+    with pytest.raises(ValueError, match="unstructured_version = 1.*regenerate"):
+        us.add_k2_to_file(str(path), grid, field)
 
 
 def test_lsq_blocks_and_repeated_targets_identical():
@@ -670,34 +686,6 @@ def test_lsq_blocks_and_repeated_targets_identical():
     assert ref[5:] == blocked[5:]
 
 
-def test_parallel_planes_identical():
-    # dagp_unstructured and the K2 traces with worker processes give the same
-    # arrays
-    planes = [
-        us.UnstructuredPoloidalGrid.slab(
-            8, 8, 1.0, 1.0, jitter=0.2, jitter_dirs="z", seed=20 + j
-        )
-        for j in range(4)
-    ]
-    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
-    results = []
-    for processes in (1, 3):
-        _, data, _ = us.make_unstructured_grid(
-            None,
-            planes,
-            field,
-            ny=4,
-            Ly=1.0,
-            processes=processes,
-            k2=True,
-            dirichlet_walls=False,
-        )
-        results.append(data)
-    assert results[0].keys() == results[1].keys()
-    for key in results[0]:
-        assert np.array_equal(np.asarray(results[0][key]), np.asarray(results[1][key]))
-
-
 def test_add_k2_to_file(tmp_path):
     # Existing grid files (without K2, or with another order) get the same
     # k2 variables as a fresh build; a grid that does not match is refused
@@ -710,7 +698,7 @@ def test_add_k2_to_file(tmp_path):
         us.add_k2_to_file(path, grid, field, order=order)
         _, ref, _ = us.make_test_grid("bout_mms", 8, k2_order=order, k2=True)
         with DataFile(path) as f:
-            assert int(f["k2_order"]) == order
+            assert "k2_order" not in list(f.keys())  # no longer written
             for d in ("forward", "backward"):
                 for part in ("rows", "columns", "weights"):
                     key = f"k2_{d}_{part}"
@@ -776,7 +764,7 @@ def test_gmsh_polygon_walls():
         outer, hole, mesh_size=0.05, polygon=True, centroid_dofs=False
     )
     w_in, w_out = pol.walls
-    assert pol.euler_characteristic() == 0
+    assert euler_characteristic(pol) == 0
     assert len(w_out) == int(np.ceil(4.001 / 0.05))
     for corners, wall in ((outer[[0, 1, 2, 4]], w_out), (hole, w_in)):
         d = np.linalg.norm(pol.points[wall][None] - corners[:, None], axis=2)
@@ -934,38 +922,12 @@ def test_wall_layout_node_count_hints():
     assert "multiple_of=7" in msg
 
 
-def test_removed_keywords_refused():
-    # wall_layout, MXG and MYG are not arguments (there is one layout, with
-    # one guard cell): passing them is an error at every entry point
+def test_options_after_walls_y_are_keyword_only():
+    # The positions of the removed MXG and MYG are not taken as multiple_of
+    # and dirichlet_walls; there is one guard cell in x and y
     pol = strip(nR=8, nZ=8)
-    field = zbfield.Slab(Bz=0.05, Bzprime=0.1)
-    for name in ("wall_layout", "MXG", "MYG"):
-        with pytest.raises(TypeError, match=name):
-            us.UnstructuredGrid(pol, np.array([0.0]), 1.0, **{name: 1})
-    # The options after walls_y are keyword-only: the former positions of
-    # MXG and MYG are not taken as multiple_of and dirichlet_walls
     with pytest.raises(TypeError, match="positional"):
         us.UnstructuredGrid(pol, np.array([0.0]), 1.0, True, False, 1, 1)
-    with pytest.raises(TypeError, match="wall_layout"):
-        us.make_unstructured_grid(None, pol, field, 2, 2.0, wall_layout=1)
-    with pytest.raises(TypeError, match="wall_layout"):
-        us.gmsh_planes([None], mesh_size=0.1, wall_layout=1)  # before meshing
-    match = "Unknown test-grid family parameters"
-    with pytest.raises(ValueError, match=match):
-        us.make_test_grid("bout_mms_cyl", 8, wall_layout=1, k2=False)
-    with pytest.raises(ValueError, match=match):
-        us.family_grid("bout_mms_cyl", 8, wall_layout=1)
-    for f in (
-        us.UnstructuredGrid,
-        us.make_unstructured_grid,
-        us.build_grid_data,
-        us.gmsh_planes,
-        us.make_test_grid,
-        us.family_grid,
-    ):
-        assert not {"wall_layout", "MXG", "MYG"} & set(inspect.signature(f).parameters)
-    fields = {f.name for f in dataclasses.fields(us.UnstructuredGrid)}
-    assert not {"wall_layout", "MXG", "MYG"} & fields
     assert us.UnstructuredGrid.MXG == us.UnstructuredGrid.MYG == 1
 
 
@@ -1026,6 +988,8 @@ def test_test_grid_families_layout_1_and_unknown_parameters():
     assert grid.MXG == 1
     with pytest.raises(ValueError, match="Unknown test-grid family parameters"):
         us.make_test_grid("bout_mms", 8, wall_layuot=1, k2=False)
+    with pytest.raises(ValueError, match="Unknown test-grid family parameters"):
+        us.family_grid("bout_mms_cyl", 8, wall_layuot=1)
 
 
 def test_add_k2_to_file_wall_layout(tmp_path):
@@ -1180,8 +1144,10 @@ def test_wall_placement_slab_same_per_node():
     assert g_s.wall_placement == "spread" and g_e.wall_placement == "ends"
     assert not np.array_equal(g_e.node_x, g_s.node_x)
     _assert_spread(g_s)
-    d_e, _ = us.build_grid_data(g_e, field, k2=True)
-    d_s, _ = us.build_grid_data(g_s, field, k2=True)
+    # With the optional matrices, so that they are compared too
+    opts = {"k2": True, "upwinding": True, "flows": True}
+    d_e, _ = us.build_grid_data(g_e, field, **opts)
+    d_s, _ = us.build_grid_data(g_s, field, **opts)
     assert d_e["wall_placement"] == 0 and d_s["wall_placement"] == 1
     assert any(k.startswith("k2_") for k in d_s)
     exact, per_node = _assert_same_per_node(g_e, d_e, g_s, d_s)
@@ -1205,7 +1171,15 @@ def test_wall_placement_gmsh_same_per_node(options):
     out = {}
     for placement in ("ends", "spread"):
         grid, data, stats = us.make_unstructured_grid(
-            None, planes, field, ny=3, Ly=0.6, wall_placement=placement, **options
+            None,
+            planes,
+            field,
+            ny=3,
+            Ly=0.6,
+            wall_placement=placement,
+            upwinding=True,  # the optional matrices are compared too
+            flows=True,
+            **options,
         )
         assert stats["k2"] is not None
         out[placement] = grid, data
@@ -1225,10 +1199,7 @@ def test_wall_placement_without_dirichlet_walls():
     d_e, _ = us.build_grid_data(g_e, field, k2=True)
     d_s, _ = us.build_grid_data(g_s, field, k2=True)
     assert d_e["wall_placement"] == 0 and d_s["wall_placement"] == 0
-    assert set(d_e) == set(d_s)
-    for k in d_e:
-        a, b = np.asarray(d_e[k]), np.asarray(d_s[k])
-        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), k
+    assert_same_data(d_e, d_s)
 
 
 def test_wall_placement_balance():
@@ -1337,26 +1308,13 @@ def test_wall_placement_kind_before_node_index():
 def test_wall_placement_stale_dofs(tmp_path):
     # use_centroid_dofs after building the grid moves the unknowns that the
     # anchors were taken from: refused with a clear message
-    def planes():
-        return us.UnstructuredPoloidalGrid.slab(
-            9,
-            8,
-            1.0,
-            1.0,
-            R0=1.5,
-            jitter=0.2,
-            periodic_R=False,
-            seed=3,
-            r_on_walls=True,
-        )
-
     field = _TiltedSlab()
-    pol = planes()
+    pol = wall_slab()
     stale = us.UnstructuredGrid(pol, np.arange(2.0), 2.0)
     pol.use_centroid_dofs()
     with pytest.raises(ValueError, match="wall placement is stale"):
         us.build_grid_data(stale, field, k2=False)
-    good = planes().use_centroid_dofs()
+    good = wall_slab().use_centroid_dofs()
     grid, data, _ = us.make_unstructured_grid(None, good, field, 2, 2.0, k2=False)
     path = str(tmp_path / "g.nc")
     us.write_unstructured(path, grid, data)
@@ -1425,7 +1383,7 @@ def test_add_k2_to_file_wall_placement(tmp_path):
 
 
 def test_dirichlet_walls_defaults_are_true():
-    # Q-IMPL-1b: all three entry points default to dirichlet_walls=True
+    # All three entry points default to dirichlet_walls=True
     import inspect
 
     for f in (us.make_unstructured_grid, us.gmsh_planes):
@@ -1444,47 +1402,6 @@ def test_gmsh_planes_to_make_unstructured_grid_defaults_are_silent():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         us.make_unstructured_grid(None, planes, field, ny=2, Ly=2.0, k2=False)
-
-
-def _write_meshio_square(path):
-    import meshio
-
-    R, Z = np.meshgrid(np.linspace(1.0, 2.0, 3), np.linspace(0.0, 1.0, 3))
-    pts = np.column_stack([R.ravel(), Z.ravel(), np.zeros(9)])
-    tri = []
-    for j in range(2):
-        for i in range(2):
-            a = 3 * j + i
-            tri += [[a, a + 1, a + 4], [a, a + 4, a + 3]]
-    meshio.write(str(path), meshio.Mesh(pts, [("triangle", np.array(tri))]))
-
-
-def test_from_meshio_warns_without_walls(tmp_path):
-    # No walls= -> warn about the min/max R fallback
-    path = tmp_path / "square.vtk"
-    _write_meshio_square(path)
-    with pytest.warns(UserWarning, match="no walls= given"):
-        mesh = us.UnstructuredPoloidalGrid.from_meshio(path)
-    assert mesh.walls is None
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        mesh = us.UnstructuredPoloidalGrid.from_meshio(
-            path, walls=([0, 3, 6], [2, 5, 8])
-        )
-    assert [list(w) for w in mesh.walls] == [[0, 3, 6], [2, 5, 8]]
-
-
-def test_from_meshio_periodic_in_R_does_not_warn(tmp_path):
-    # A mesh periodic in R has no walls, so no warning about them;
-    # periodic in Z only, the min/max R walls still apply and it warns
-    path = tmp_path / "square.vtk"
-    _write_meshio_square(path)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        mesh = us.UnstructuredPoloidalGrid.from_meshio(path, period_R=1.5)
-    assert mesh.walls is None and mesh.period[0] == 1.5
-    with pytest.warns(UserWarning, match="no walls= given"):
-        us.UnstructuredPoloidalGrid.from_meshio(path, period_Z=1.5)
 
 
 def test_in_domain_skinny_triangles():
@@ -1577,19 +1494,7 @@ def test_in_domain_graded_mesh_and_far_node():
 
 
 def _wall_option_grid(dirichlet_walls, marked=False):
-    pol = us.UnstructuredPoloidalGrid.slab(
-        9,
-        8,
-        1.0,
-        1.0,
-        R0=1.5,
-        jitter=0.2,
-        jitter_dirs="z",
-        periodic_R=False,
-        periodic_Z=True,
-        seed=3,
-        r_on_walls=True,
-    )
+    pol = wall_slab()
     if marked:
         tol = 1e-9
         pol.walls = (
@@ -1672,9 +1577,9 @@ def test_wall_options_silent_when_effective(options):
     assert _wall_warnings("dirichlet_marked", **options) == []
 
 
-def test_tcv_x21_wall_options_silent():
-    # Hermes-3 TCV-X21: Dirichlet walls, planes with marked walls,
-    # map_walls=False and near_wall_hits=True
+def test_wall_options_for_crossed_walls_silent():
+    # Dirichlet walls, planes with marked walls, map_walls=False and
+    # near_wall_hits=True (the options for walls that field lines cross)
     assert (
         _wall_warnings("dirichlet_marked", map_walls=False, near_wall_hits=True) == []
     )
@@ -1749,7 +1654,7 @@ def test_moved_names_are_not_reexported():
     # operator code never reads
     import ast
 
-    from . import unstructured_common as us_common
+    from .. import unstructured_common as us_common
 
     def defined(mod):
         names = set()

@@ -1,4 +1,5 @@
-"""Speed-ups of the field-line tracing must not change a single bit."""
+"""Speed-ups of the field-line tracing give bitwise identical results (the
+worker processes and chunks of trace_maps: test_unstructured_parallel.py)."""
 
 import numpy as np
 import pytest
@@ -77,37 +78,3 @@ def test_geqdsk_field_bitwise(geqdsk_field):
         assert _bits(f.Bzfunc(X, Z, 0.0)) == _bits(
             f.psi_func(X, Z, dx=1, grid=False) / X
         )
-
-
-def test_trace_maps_processes_bitwise():
-    """trace_maps with worker processes gives the same bits as on one
-    process (more than 1000 nodes per plane, so that the tracer chunks)"""
-    import zoidberg
-    from zoidberg import unstructured as us
-
-    class Swirl(zoidberg.field.MagneticField):
-        def Bxfunc(self, x, z, phi):
-            return 0.3 * np.sin(3 * z + phi)
-
-        def Bzfunc(self, x, z, phi):
-            return 0.2 * np.cos(2 * x - phi) + 0.1 * x
-
-    pol = us.UnstructuredPoloidalGrid.slab(
-        40,
-        30,
-        1.0,
-        1.0,
-        R0=1.5,
-        jitter=0.2,
-        periodic_R=False,
-        periodic_Z=True,
-        seed=5,
-    )
-    grid = us.UnstructuredGrid(pol, np.linspace(0, 1.2, 3, endpoint=False), 1.2)
-    field = Swirl()
-    one = us.trace_maps(grid, field)
-    two = us.trace_maps(grid, field, processes=2)
-    assert sorted(one) == sorted(two)
-    for key in one:
-        assert one[key].dtype == two[key].dtype
-        assert _bits(one[key]) == _bits(two[key]), key
