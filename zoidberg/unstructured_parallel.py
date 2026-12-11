@@ -677,7 +677,9 @@ def _k2_pieces(src, td, od):
     )
 
 
-def _k2_reconstruction(pol, candidates, order):
+def _k2_reconstruction(
+    pol, candidates, order, max_cond=_K2_MAX_COND, max_amp=10.0
+):
     """Weighted least-squares reconstruction of a density around each dof
     from the densities of the ``candidates`` (boolean mask: nodes whose leg
     in this direction is interior).
@@ -690,8 +692,14 @@ def _k2_reconstruction(pol, candidates, order):
     nodes, each at its nearest periodic image.
     Distances are Euclidean (minimum image), weights ``1/(d^2/<d^2> + 0.1)``.
     A stencil whose scaled least-squares matrix has a condition number
-    above :data:`_K2_MAX_COND` grows (k, k+6, k+14 neighbours), then drops to the
-    next lower order, and finally to a constant (no correction).
+    above ``max_cond``, or whose coefficients would amplify a region the
+    size of the dof's own dual cell by more than ``max_amp`` (a badly
+    shaped stencil extrapolates a polynomial whose coefficients are huge
+    even when the fit itself is well conditioned), grows (k, k+6, k+14
+    neighbours), then drops to the next lower order, and finally to a
+    constant (no correction). The amplification of order ``p`` is
+    ``max|P| h^p`` with ``h`` the side of the dual cell, i.e. the factor by
+    which the correction can exceed the area of a cell-sized piece.
 
     Returns ``(nb (n, kmax), P (n, 5, kmax), used_order (n,))``: neighbour
     node indices and the weights of the coefficients ``[d/dR, d/dZ,
@@ -701,6 +709,7 @@ def _k2_reconstruction(pol, candidates, order):
     from scipy.spatial import cKDTree
 
     n = pol.n_nodes
+    hcell = np.sqrt(pol.dual_volumes())
     cand = np.flatnonzero(candidates)
     nc = len(cand)
     sizes = {2: 14, 1: 8}
@@ -773,21 +782,34 @@ def _k2_reconstruction(pol, candidates, order):
         A = np.stack(cols, axis=-1) * w[..., None]
         su, sv, svt = np.linalg.svd(A, full_matrices=False)
         cond = sv[:, 0] / np.maximum(sv[:, -1], 1e-300)
-        good = cond <= _K2_MAX_COND
-        if not np.any(good):
+        ok = cond <= max_cond
+        if not np.any(ok):
             continue
-        Pk = _pinv_from_svd(su[good], sv[good], svt[good]) * w[good][:, None, :]
-        sg = np.sqrt(h2[good])  # (m, 1)
+        sub = np.flatnonzero(ok)
+        Pk = _pinv_from_svd(su[ok], sv[ok], svt[ok]) * w[ok][:, None, :]
+        sg = np.sqrt(h2[ok])  # (m, 1)
+        # Amplification of a cell-sized piece: a badly shaped stencil has
+        # a small condition number but coefficients that extrapolate far
+        ratio = hcell[todo[sub]] / sg[:, 0]
+        amp = np.abs(Pk[:, :2]).reshape(len(sg), -1).max(1) * ratio
+        if p == 2:
+            amp = np.maximum(
+                amp, np.abs(Pk[:, 2:]).reshape(len(sg), -1).max(1) * ratio**2
+            )
+        ok = amp <= max_amp
+        if not np.any(ok):
+            continue
+        sub, Pk, sg = sub[ok], Pk[ok], sg[ok]
         Pk[:, :2] /= sg[..., None]
         if p == 2:
             Pk[:, 2:] /= (sg**2)[..., None]
-        rows = cand[todo[good]]
-        nb[rows, :kk] = nbr[todo[good], :kk]
+        rows = cand[todo[sub]]
+        nb[rows, :kk] = nbr[todo[sub], :kk]
         nb[rows, kk:] = rows[:, None]
         P[rows, :, :] = 0.0
         P[rows, : Pk.shape[1], :kk] = Pk
         used[rows] = p
-        done[todo[good]] = True
+        done[todo[sub]] = True
     return nb, P, used
 
 
@@ -866,7 +888,9 @@ def _k2_pair_task(task):
         )
     # --- Reconstruction (interior-leg cells only)
     if order >= 1:
-        nb, P, used = _k2_reconstruction(src, has_leg, order)
+        nb, P, used = _k2_reconstruction(
+            src, has_leg, order, max_cond=task["max_cond"], max_amp=task["max_amp"]
+        )
         check = _k2_check_reconstruction(src, nb, P, used, seed=task["seed"])
         if check > 1e-8:
             raise AssertionError(f"K2 reconstruction not exact: error {check:.2e}")
@@ -1250,6 +1274,8 @@ def k2_divergence(
     refine="auto",
     tube_volume="auto",
     rtol=1e-10,
+    max_cond=_K2_MAX_COND,
+    max_amp=10.0,
     processes=1,
     map_walls=True,
     field_tracer=None,
@@ -1341,6 +1367,15 @@ def k2_divergence(
         change, ``ValueError``: choose ``"dV"`` or ``"B"``
     rtol : float
         Relative tolerance of the field-line integration
+    max_cond : float
+        Largest condition number of a reconstruction stencil (default
+        :data:`_K2_MAX_COND`); above it the stencil grows (k, k+6, k+14
+        neighbours), then drops to the next lower order
+    max_amp : float
+        Largest amplification of a region the size of the dof's own dual
+        cell by the reconstruction coefficients (default 10): a nearly
+        collinear stencil can be well conditioned and still extrapolate a
+        cell-sized piece by hundreds
     processes : int
         Worker processes, one plane pair at a time. Identical plane pairs
         (same meshes, legs and pulled-back vertices to 1e-12 node spacings)
@@ -1402,6 +1437,8 @@ def k2_divergence(
             "od": pulled[it][1],
             "has_leg": p.has_leg,
             "order": order,
+            "max_cond": max_cond,
+            "max_amp": max_amp,
             "seed": it,
             "landing": np.column_stack(
                 (maps[f"{p.name}_R"][p.j], maps[f"{p.name}_Z"][p.j])

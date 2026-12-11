@@ -2121,6 +2121,7 @@ def build_grid_data(
     processes=1,
     k2="auto",
     k2_order=2,
+    k2_max_cond=1e6,
     k2_refine="auto",
     k2_tube_volume="auto",
     field_tracer=None,
@@ -2213,6 +2214,10 @@ def build_grid_data(
     k2_order, k2_refine, k2_tube_volume
         ``order`` (2 = quadratic, 1 = linear), ``refine`` and
         ``tube_volume`` of :func:`k2_divergence`
+    k2_max_cond : float
+        Largest condition number of a K2 reconstruction stencil (see
+        :func:`k2_divergence`); stencils above it grow, then drop to the
+        next lower order
     field_tracer : object, optional
         The field-line tracer of the maps and of K2 (``None``, the default:
         ``fieldtracer.FieldTracer(field)``; e.g. an exact analytic tracer
@@ -2331,6 +2336,7 @@ def build_grid_data(
             maps,
             data,
             order=k2_order,
+            max_cond=k2_max_cond,
             refine=k2_refine,
             tube_volume=k2_tube_volume,
             rtol=rtol,
