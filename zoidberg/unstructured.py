@@ -119,6 +119,17 @@ Geometry and maps
     (as in the Hermes-3 test ``wall-hits-fci-unstructured``). Which wall is
     inner and which outer: see :func:`trace_maps`.
 
+Triangulation
+    ``triangle_rows`` (``ny + 1`` values) and ``triangle_x``: the triangles
+    of the poloidal planes, concatenated in y. The triangles of plane ``j``
+    are ``triangle_x[triangle_rows[j]:triangle_rows[j + 1]]`` reshaped to
+    ``(n_tri, 3)``; every entry is an x index in ``1..n_nodes`` (the index
+    in ``R`` and ``Z``). ``node_R`` and ``node_Z`` are the positions of the
+    mesh nodes, i.e. the triangle vertices: ``R`` and ``Z`` hold the
+    unknowns, which are the dual-cell centroids when the grid uses centroid
+    DOFs. The triangulation is written for every grid, so mesh-quality
+    checks and plots can use the file without the poloidal grid objects.
+
 Parallel operators (support operator method, read by ``PetscOperators``)
     These use the same names and numbering scheme as
     :func:`zoidberg.weights.calculate_parallel_map_operators`, with
@@ -2370,8 +2381,31 @@ def build_grid_data(
     return data, stats
 
 
+def _triangulation(grid):
+    """The per-plane triangulation in the file layout (see the module
+    docstring): ``triangle_rows``, ``triangle_x``, ``node_R`` and
+    ``node_Z``."""
+    planes = [grid.plane(j) for j in range(grid.ny)]
+    counts = np.array([p.triangles.size for p in planes], dtype=np.int64)
+    rows = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
+    if rows[-1]:
+        x = np.concatenate([grid.node_x[p.triangles.ravel()] for p in planes])
+        x = x.astype(np.int32)
+    else:
+        x = np.zeros(0, dtype=np.int32)
+    return {
+        "triangle_rows": rows,
+        "triangle_x": x,
+        "node_R": grid.to3d(np.array([p.R for p in planes])),
+        "node_Z": grid.to3d(np.array([p.Z for p in planes])),
+    }
+
+
 def write_unstructured(filename, grid, data):
     """Write the grid variables to a BOUT++ grid file.
+
+    The triangulation of every plane is written as well (``triangle_rows``,
+    ``triangle_x``, ``node_R`` and ``node_Z``, see the module docstring).
 
     Parameters
     ----------
@@ -2382,9 +2416,14 @@ def write_unstructured(filename, grid, data):
     """
     from .zoidberg import MapWriter
 
+    tri = _triangulation(grid)
     with MapWriter(filename, quiet=True) as mw:
         mw.nxyz = grid.shape
         mw.write_dict(data)
+        # Ragged per-plane lists: offsets, then the concatenated vertices
+        for name in ("triangle_rows", "triangle_x"):
+            mw.f.write(name, tri[name], dims=(name,))
+        mw.write_dict({k: tri[k] for k in ("node_R", "node_Z")})
         mw._final()
 
 
@@ -2743,7 +2782,8 @@ def add_k2_to_file(
         must be regenerated)
     grid : UnstructuredGrid
         The grid that the file was made with (e.g. from :func:`family_grid`):
-        the file stores neither the triangulations nor the field. It is
+        the file stores the triangulation (``triangle_*``) but neither the
+        poloidal grid objects nor the field. It is
         rebuilt with the file's ``wall_placement`` (absent: walls at the x
         ends), so the placement of ``grid`` does not matter. It is checked
         against the file: the unknowns' positions, the traced end points

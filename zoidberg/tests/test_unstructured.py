@@ -954,6 +954,111 @@ def test_wall_layout_written_to_file(tmp_path, dirichlet_walls):
         assert np.all(wn[1:-1] == 0) and grid.n_interior == grid.n_nodes
 
 
+def test_triangulation_written_to_file(tmp_path):
+    # The triangulation of every plane is stored as offsets plus x indices,
+    # and the node (triangle vertex) positions as node_R, node_Z
+    from boututils.datafile import DataFile
+
+    field = _TiltedSlab()
+    grid = _layout_grid()
+    pol = grid.plane(0)
+    data, _ = us.build_grid_data(grid, field, k2=False)
+    path = str(tmp_path / "g.nc")
+    us.write_unstructured(path, grid, data)
+    with DataFile(path) as f:
+        rows = np.asarray(f["triangle_rows"])
+        tx = np.asarray(f["triangle_x"])
+        node_R = np.asarray(f["node_R"])
+        node_Z = np.asarray(f["node_Z"])
+    assert rows.shape == (grid.ny + 1,)
+    assert rows[0] == 0 and rows[-1] == tx.size
+    for j in range(grid.ny):
+        triangles = tx[rows[j] : rows[j + 1]].reshape(-1, 3)
+        assert np.array_equal(triangles, grid.node_x[pol.triangles])
+        assert np.array_equal(node_R[grid.node_x, j, 0], pol.R)
+        assert np.array_equal(node_Z[grid.node_x, j, 0], pol.Z)
+
+
+def test_triangulation_node_positions_with_centroid_dofs(tmp_path):
+    # R, Z are the unknowns (the dual-cell centroids); the triangles refer
+    # to the mesh nodes, whose positions are in node_R, node_Z
+    from boututils.datafile import DataFile
+
+    pol = us.UnstructuredPoloidalGrid.slab(
+        9,
+        8,
+        1.0,
+        1.0,
+        R0=1.5,
+        jitter=0.2,
+        jitter_dirs="z",
+        periodic_R=False,
+        periodic_Z=True,
+        seed=3,
+        r_on_walls=True,
+    )
+    pol.walls = (
+        np.flatnonzero(np.isclose(pol.R, 1.5)),
+        np.flatnonzero(np.isclose(pol.R, 2.5)),
+    )
+    pol.use_centroid_dofs()
+    grid = us.UnstructuredGrid(
+        pol,
+        np.linspace(0, 2 * np.pi, 4, endpoint=False),
+        2 * np.pi,
+        multiple_of=4,
+        dirichlet_walls=False,
+    )
+    data, _ = us.build_grid_data(grid, _TiltedSlab(), k2=False)
+    path = str(tmp_path / "g.nc")
+    us.write_unstructured(path, grid, data)
+    with DataFile(path) as f:
+        node_R = np.asarray(f["node_R"])
+        R = np.asarray(f["R"])
+    assert np.array_equal(node_R[grid.node_x, 0, 0], pol.R)
+    assert np.array_equal(R[grid.node_x, 0, 0], pol.dof[:, 0])
+    assert np.max(np.abs(pol.dof[:, 0] - pol.R)) > 0
+
+
+def test_triangulation_ragged_planes(tmp_path):
+    # Planes with different triangle counts are stored with per-plane
+    # offsets into the concatenated vertices
+    pytest.importorskip("gmsh")
+    from boututils.datafile import DataFile
+
+    th = np.linspace(0.0, 2.0 * np.pi, 200, endpoint=False)
+
+    def circle(r):
+        return np.column_stack((2.0 + r * np.cos(th), r * np.sin(th)))
+
+    planes = us.gmsh_planes(
+        [circle(0.45), circle(0.45)],
+        [circle(0.15), None],
+        mesh_size=1 / 16,
+        multiple_of=8,
+        dirichlet_walls=False,
+    )
+    counts = [len(p.triangles) for p in planes]
+    assert counts[0] != counts[1]
+    grid = us.UnstructuredGrid(
+        planes, [0.0, 0.5], 1.0, multiple_of=8, dirichlet_walls=False
+    )
+    data, _ = us.build_grid_data(
+        grid, zbfield.Slab(Bz=0.05, Bzprime=0.1), k2=False, progress=False
+    )
+    path = str(tmp_path / "g.nc")
+    us.write_unstructured(path, grid, data)
+    with DataFile(path) as f:
+        rows = np.asarray(f["triangle_rows"])
+        tx = np.asarray(f["triangle_x"])
+    assert rows.shape == (grid.ny + 1,)
+    assert rows[-1] == 3 * sum(counts) == tx.size
+    for j in range(grid.ny):
+        triangles = tx[rows[j] : rows[j + 1]].reshape(-1, 3)
+        assert triangles.shape == (counts[j], 3)
+        assert np.array_equal(triangles, grid.node_x[planes[j].triangles])
+
+
 def test_gmsh_planes_node_count_wall_layout():
     # gmsh_planes rounds all nodes (the nodes in the x range, wall nodes
     # included) to multiple_of
