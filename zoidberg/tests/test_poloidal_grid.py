@@ -1,6 +1,6 @@
 import numpy as np
 
-from . import poloidal_grid, rzline
+from .. import poloidal_grid, rzline
 
 
 def test_out_of_domain():

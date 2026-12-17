@@ -1,6 +1,6 @@
 import numpy as np
 
-from . import diff
+from .. import diff
 
 
 def l2(f):

@@ -1,6 +1,6 @@
 import numpy as np
 
-from . import rzline
+from .. import rzline
 
 
 def test_circular_boundaries():
